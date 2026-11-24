@@ -1,0 +1,9 @@
+-r base.txt
+
+# Testing & Quality
+pytest>=8.2.0
+pytest-django>=4.8.0
+pytest-cov>=5.0.0
+black>=24.4.2
+flake8>=7.0.0
+isort>=5.13.2

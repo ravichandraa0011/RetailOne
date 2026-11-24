@@ -1,0 +1,31 @@
+# Core Django & DRF
+django>=5.2.0,<5.3.0
+djangorestframework>=3.15.0,<3.19.0
+django-cors-headers>=4.7.0
+django-filter>=24.3
+
+# PostgreSQL Driver (Matches PostgreSQL 17)
+psycopg[binary]>=3.2.0
+
+# Asynchronous Tasks & Caching
+celery>=5.4.0
+redis>=5.0.0
+django-celery-beat>=2.6.0
+django-celery-results>=2.5.1
+
+# Authentication & Security
+djangorestframework-simplejwt>=5.3.1
+
+# API Documentation
+drf-spectacular>=0.27.2
+
+# Image Processing (Garment photographs & thumbnails)
+pillow>=10.4.0
+
+# Barcode & QR Code Generation (Internal Code-128 & QR)
+python-barcode>=0.15.1
+qrcode[pil]>=7.4.2
+
+# Environment Variables
+python-dotenv>=1.0.1
+django-environ>=0.11.2

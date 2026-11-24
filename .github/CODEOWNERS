@@ -1,0 +1,33 @@
+# CODEOWNERS for RetailOne Modular Monolith
+
+# Default project orchestrator
+* @orchestrator
+
+# Backend Domain Ownership
+/backend/apps/accounts/ @agent-auth
+/backend/apps/organizations/ @agent-tenancy
+/backend/apps/shops/ @agent-tenancy
+/backend/apps/malls/ @agent-mall
+/backend/apps/catalog/ @agent-catalog
+/backend/apps/inventory/ @agent-inventory
+/backend/apps/purchasing/ @agent-purchasing
+/backend/apps/pos/ @agent-pos
+/backend/apps/customers/ @agent-crm
+/backend/apps/marketplace/ @agent-marketplace
+/backend/apps/orders/ @agent-orders
+/backend/apps/payments/ @agent-payments
+/backend/apps/subscriptions/ @agent-subscriptions
+/backend/apps/analytics/ @agent-analytics
+/backend/apps/notifications/ @agent-notifications
+/backend/apps/platform_admin/ @agent-platform
+
+# Infrastructure & Docker
+/docker-compose.yml @orchestrator
+/backend/Dockerfile @orchestrator
+/frontend/Dockerfile @orchestrator
+
+# Frontend Features
+/frontend/src/features/saas-store-os/ @agent-frontend-saas
+/frontend/src/features/marketplace/ @agent-frontend-marketplace
+/frontend/src/features/mall/ @agent-frontend-mall
+/frontend/src/features/platform-admin/ @agent-frontend-platform
