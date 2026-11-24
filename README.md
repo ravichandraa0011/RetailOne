@@ -118,3 +118,30 @@ Response:
   }
 }
 ```
+
+---
+
+## 6. Phase 3: Accounts, Authentication & Organizations
+
+### API Endpoints
+- `POST /api/v1/auth/register/` — User registration with UUID primary key.
+- `POST /api/v1/auth/login/` — User authentication returning JWT access & refresh tokens.
+- `POST /api/v1/auth/refresh/` — Refresh token rotation and outstanding token generation.
+- `GET, PATCH /api/v1/auth/me/` — Current user profile and memberships; safe profile updates.
+- `POST /api/v1/auth/password/change/` — Secure authenticated password change.
+- `POST /api/v1/auth/logout/` — Refresh token blacklisting.
+- `GET, POST /api/v1/organizations/` — Tenant listing and creation (creator becomes atomic `OWNER`).
+- `GET, PATCH, DELETE /api/v1/organizations/<id>/` — Tenant management with role enforcement.
+- `GET, POST /api/v1/organizations/<id>/members/` — Member roster and onboarding.
+- `PATCH, DELETE /api/v1/organizations/<id>/members/<member_id>/` — Role updates and removals with last-owner protection.
+
+### Running Automated Tests
+```bash
+cd backend
+.\.venv\Scripts\python.exe manage.py test tests
+```
+
+### Known Architecture Limitations (Phase 3)
+1. **Frontend Token Storage:** JWT access and refresh tokens are currently stored in in-memory Zustand state and remain accessible to JavaScript. Secure HttpOnly refresh-token cookies with CSRF protection must be evaluated and implemented before production deployment.
+2. **Last-Owner Concurrency:** PostgreSQL row locking (`select_for_update`) is implemented for last-owner protection. A dedicated concurrent-request integration test remains to be verified under load.
+

@@ -21,3 +21,18 @@ Accepted
    - The test suite must include dedicated cross-tenant test cases verifying that:
      - User A (Shop A) cannot read, modify, or delete resources belonging to Shop B.
      - Maliciously tampering with route parameters (e.g. `GET /api/shops/B/orders/`) returns HTTP 403 or HTTP 404.
+
+---
+
+## Known Architecture Limitations & Production Hardening Requirements (Phase 3)
+
+The following known limitations are documented and must not be considered fully resolved:
+
+1. **Frontend Token Storage & JavaScript Accessibility:**
+   - JWT access and refresh tokens are currently stored in in-memory Zustand state and remain accessible to JavaScript.
+   - Secure HttpOnly refresh-token cookies with CSRF protection must be evaluated and implemented before production deployment.
+
+2. **Last-Owner Concurrency Verification:**
+   - PostgreSQL row locking (`select_for_update()`) is implemented for last-owner protection.
+   - A dedicated concurrent-request integration test remains to be verified under load.
+

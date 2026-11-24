@@ -1,0 +1,53 @@
+import { create } from 'zustand';
+import { User, UserMembershipSummary } from './types';
+
+interface AuthState {
+  user: User | null;
+  accessToken: string | null;
+  refreshToken: string | null;
+  activeOrganization: UserMembershipSummary | null;
+  isAuthenticated: boolean;
+
+  setAuth: (user: User, accessToken: string, refreshToken: string) => void;
+  setTokens: (accessToken: string, refreshToken: string) => void;
+  setActiveOrganization: (org: UserMembershipSummary | null) => void;
+  logout: () => void;
+}
+
+export const useAuthStore = create<AuthState>((set) => ({
+  user: null,
+  accessToken: null,
+  refreshToken: null,
+  activeOrganization: null,
+  isAuthenticated: false,
+
+  setAuth: (user, accessToken, refreshToken) => {
+    // Select the first active organization by default if available
+    const activeOrg = user.memberships?.length > 0 ? user.memberships[0] : null;
+    set({
+      user,
+      accessToken,
+      refreshToken,
+      activeOrganization: activeOrg,
+      isAuthenticated: true,
+    });
+  },
+
+  setTokens: (accessToken, refreshToken) => {
+    set({ accessToken, refreshToken });
+  },
+
+  setActiveOrganization: (activeOrganization) => {
+    set({ activeOrganization });
+  },
+
+  logout: () => {
+    set({
+      user: null,
+      accessToken: null,
+      refreshToken: null,
+      activeOrganization: null,
+      isAuthenticated: false,
+    });
+  },
+}));
