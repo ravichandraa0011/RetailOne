@@ -28,10 +28,10 @@ RetailOne enforces a strict business and data boundary across four core operatio
 
 ## 2. Technology Stack
 
-- **Backend:** Python 3.11, Django, Django REST Framework
-- **Database:** PostgreSQL 17
+- **Backend:** Python 3.11, Django 5.2, Django REST Framework
+- **Database:** PostgreSQL 17 via Psycopg 3
 - **Asynchronous Tasks & Caching:** Celery, Redis
-- **Frontend:** React, TypeScript, Vite, Tailwind CSS
+- **Frontend:** React 18, TypeScript, Vite, Tailwind CSS
 - **Containerization:** Docker & Docker Compose
 - **Version Control:** Git & GitHub
 
@@ -45,7 +45,14 @@ Retailone/
 ├── backend/          # Django modular monolith backend
 │   ├── apps/         # 16 domain applications
 │   ├── config/       # Core Django and Celery settings
-│   └── requirements/ # Dependency manifests
+│   │   ├── settings/ # Base, local, and production settings
+│   │   ├── asgi.py
+│   │   ├── wsgi.py
+│   │   ├── urls.py
+│   │   ├── views.py  # Health check endpoint (/api/health/)
+│   │   └── celery.py
+│   ├── requirements/ # Dependency manifests
+│   └── manage.py
 ├── frontend/         # React + TypeScript + Tailwind frontend
 ├── docker/           # Supplementary Docker and Nginx configurations
 ├── docs/             # Architecture decision records and development standards
@@ -54,16 +61,60 @@ Retailone/
 
 ---
 
-## 4. Development Workflow
+## 4. Environment Variables
 
-### Prerequisites
-- Docker Engine & Docker Compose
-- Python 3.11+
-- Node.js 20+
+Configuration is driven through `.env` in the repository root. A template is provided in `.env.example`:
 
-### Database
-RetailOne uses PostgreSQL 17 running in Docker:
+| Variable | Description | Default / Example |
+| :--- | :--- | :--- |
+| `POSTGRES_DB` | PostgreSQL database name | `retailone_db` |
+| `POSTGRES_USER` | PostgreSQL user | `retailone_user` |
+| `POSTGRES_PASSWORD` | PostgreSQL password | (Preserved from local container) |
+| `POSTGRES_HOST` | Database host | `localhost` (dev) / `db` (Docker) |
+| `POSTGRES_PORT` | Database port | `5432` |
+| `DJANGO_SECRET_KEY` | Cryptographic signing key | (Secure random string) |
+| `DJANGO_DEBUG` | Debug toggle (`True`/`False`) | `True` (dev) / `False` (prod) |
+| `DJANGO_SETTINGS_MODULE` | Active Django settings module | `config.settings.local` |
+| `DJANGO_ALLOWED_HOSTS` | Comma-separated allowed hosts | `localhost,127.0.0.1,backend` |
+| `REDIS_URL` | Redis cache URL | `redis://localhost:6379/0` |
+| `CELERY_BROKER_URL` | Celery broker URL | `redis://localhost:6379/1` |
+| `CORS_ALLOWED_ORIGINS` | Allowed frontend origins | `http://localhost:5173` |
+
+---
+
+## 5. Development Workflow
+
+### Foundation Services
+Start backing services (PostgreSQL 17, Redis, Frontend):
 ```bash
-docker compose up -d db
+docker compose up -d
 ```
-The database credentials and configurations are loaded securely from `.env`.
+
+### Django Backend (Phase 2)
+Run Django locally using the existing virtual environment:
+```bash
+cd backend
+.\.venv\Scripts\python.exe manage.py check
+.\.venv\Scripts\python.exe manage.py runserver
+```
+
+Or run via Docker Compose with the `phase2` profile:
+```bash
+docker compose --profile phase2 up -d
+```
+
+### Health Check Endpoint
+Verify API and database connectivity:
+```bash
+curl http://localhost:8000/api/health/
+```
+Response:
+```json
+{
+  "status": "healthy",
+  "components": {
+    "application": "healthy",
+    "database": "connected"
+  }
+}
+```
