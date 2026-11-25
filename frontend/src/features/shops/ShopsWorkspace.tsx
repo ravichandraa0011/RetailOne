@@ -956,6 +956,7 @@ export const ShopsWorkspace: React.FC = () => {
               branches={branches}
               activeBranch={activeBranch}
               canOperatePOS={canOperateCurrentBranchPOS}
+              isCurrentBranchManager={isShopWideManager || isCurrentBranchManager}
               onSelectBranch={setActiveBranch}
             />
           )}

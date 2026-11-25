@@ -11,6 +11,7 @@ import {
   Printer,
   Receipt,
   RefreshCw,
+  RotateCcw,
   Search,
   ShoppingCart,
   Trash2,
@@ -19,6 +20,7 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../../services/api';
 import { Branch, Shop } from '../shops/types';
+import { POSReturnsPanel } from './POSReturnsPanel';
 import {
   PaginatedResponse,
   POSCatalogItem,
@@ -32,6 +34,7 @@ interface POSWorkspaceProps {
   branches: Branch[];
   activeBranch: Branch | null;
   canOperatePOS: boolean;
+  isCurrentBranchManager?: boolean;
   onSelectBranch: (branch: Branch) => void;
 }
 
@@ -90,6 +93,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
   branches,
   activeBranch,
   canOperatePOS,
+  isCurrentBranchManager = false,
   onSelectBranch,
 }) => {
   const activeBranches = useMemo(
@@ -97,7 +101,8 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
     [branches]
   );
 
-  const [subTab, setSubTab] = useState<'register' | 'history'>('register');
+  const [subTab, setSubTab] = useState<'register' | 'history' | 'returns'>('register');
+  const [returnSaleIdPrefill, setReturnSaleIdPrefill] = useState<string | null>(null);
   const [selectedBranchId, setSelectedBranchId] = useState<string>(
     activeBranch?.status === 'ACTIVE'
       ? activeBranch.id
@@ -604,6 +609,19 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
                 {reconciliationCount}
               </span>
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubTab('returns')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-lg border flex items-center gap-1.5 ${
+              subTab === 'returns'
+                ? 'bg-brand-600 text-white border-brand-600'
+                : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+            }`}
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Returns &amp; Refunds
           </button>
         </div>
       </div>
@@ -1196,14 +1214,32 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
                           </button>
                         )}
                         {s.status === 'COMPLETED' && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenReceipt(s.id)}
-                            className="px-2 py-1 bg-brand-600 text-white rounded inline-flex items-center gap-1"
-                          >
-                            <Receipt className="w-3 h-3" />
-                            Receipt
-                          </button>
+                          <>
+                            {canOperatePOS && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const br = activeBranches.find((b) => b.id === s.branch_id);
+                                  if (br) onSelectBranch(br);
+                                  setSelectedBranchId(s.branch_id);
+                                  setReturnSaleIdPrefill(s.id);
+                                  setSubTab('returns');
+                                }}
+                                className="px-2 py-1 border border-indigo-300 text-indigo-700 rounded hover:bg-indigo-50 inline-flex items-center gap-1"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                Start Return
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleOpenReceipt(s.id)}
+                              className="px-2 py-1 bg-brand-600 text-white rounded inline-flex items-center gap-1"
+                            >
+                              <Receipt className="w-3 h-3" />
+                              Receipt
+                            </button>
+                          </>
                         )}
                       </td>
                     </tr>
@@ -1213,6 +1249,23 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
             </div>
           )}
         </div>
+      )}
+
+      {subTab === 'returns' && (
+        <POSReturnsPanel
+          shop={shop}
+          currentBranch={currentBranch}
+          completedSales={sales}
+          canOperatePOS={canOperatePOS}
+          isCurrentBranchManager={isCurrentBranchManager}
+          initialSaleIdForReturn={returnSaleIdPrefill}
+          onClearInitialSaleId={() => setReturnSaleIdPrefill(null)}
+          onRefreshParentSales={loadSales}
+          onError={setError}
+          onNotice={setNotice}
+          makeIdempotencyKey={makeIdempotencyKey}
+          extractErr={extractErr}
+        />
       )}
 
       {/* Printable Sales Receipt Modal */}

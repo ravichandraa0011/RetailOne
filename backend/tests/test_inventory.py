@@ -846,6 +846,103 @@ class InventoryFunctionalAndSecurityTests(APITestCase):
         self.assertEqual(StockMovement.objects.filter(shop=self.shop1).count(), mov_count_before)
         self.assertEqual(InventoryOperation.objects.filter(shop=self.shop1).count(), ops_count_before)
 
+    def test_record_customer_return_service_rbac_idempotency_and_inactive_sku(self):
+        ret_ref = uuid.uuid4()
+        payload = {
+            "reference_code": "RET-00001",
+            "reason": "Customer return restock test",
+            "items": [{"variant_id": self.var1.id, "quantity": 3}],
+        }
+        # Staff and viewer cannot invoke record_customer_return
+        for non_mgr in (self.shop_staff, self.shop_viewer, self.branch_mgr_b, self.outsider):
+            with self.assertRaises(PermissionDenied):
+                inv_services.record_customer_return(
+                    self.shop1.id,
+                    self.branch_a.id,
+                    non_mgr,
+                    payload,
+                    raw_header_key="cret-1",
+                    reference_id=ret_ref,
+                )
+
+        # Branch Manager A succeeds and creates BranchInventory + CUSTOMER_RETURN movement
+        res, code = inv_services.record_customer_return(
+            self.shop1.id,
+            self.branch_a.id,
+            self.branch_mgr_a,
+            payload,
+            raw_header_key="cret-1",
+            reference_id=ret_ref,
+        )
+        self.assertEqual(code, status.HTTP_201_CREATED)
+        inv = BranchInventory.objects.get(branch=self.branch_a, variant=self.var1)
+        self.assertEqual(inv.on_hand, 3)
+        mv = StockMovement.objects.get(operation_id=res["operation_id"], variant=self.var1)
+        self.assertEqual(mv.movement_type, MovementType.CUSTOMER_RETURN)
+        self.assertEqual(mv.quantity_delta, 3)
+        self.assertEqual(mv.before_on_hand, 0)
+        self.assertEqual(mv.after_on_hand, 3)
+
+        # Idempotent replay by manager returns 201 without double-crediting
+        res_replay, code_replay = inv_services.record_customer_return(
+            self.shop1.id,
+            self.branch_a.id,
+            self.branch_mgr_a,
+            payload,
+            raw_header_key="cret-1",
+            reference_id=ret_ref,
+        )
+        self.assertEqual(code_replay, status.HTTP_201_CREATED)
+        self.assertEqual(res_replay["operation_id"], res["operation_id"])
+        inv.refresh_from_db()
+        self.assertEqual(inv.on_hand, 3)
+
+        # Auth runs BEFORE idempotency replay: staff reusing manager's key still gets 403
+        with self.assertRaises(PermissionDenied):
+            inv_services.record_customer_return(
+                self.shop1.id,
+                self.branch_a.id,
+                self.shop_staff,
+                payload,
+                raw_header_key="cret-1",
+                reference_id=ret_ref,
+            )
+
+        # Idempotency conflict raises ConflictError
+        with self.assertRaises(inv_services.ConflictError):
+            inv_services.record_customer_return(
+                self.shop1.id,
+                self.branch_a.id,
+                self.branch_mgr_a,
+                {
+                    "reference_code": "RET-00001",
+                    "reason": "Customer return restock test",
+                    "items": [{"variant_id": self.var1.id, "quantity": 4}],
+                },
+                raw_header_key="cret-1",
+                reference_id=ret_ref,
+            )
+
+        # Inactive variant or archived product cannot be restocked
+        catalog_services.deactivate_variant(self.shop1.id, self.prod1.id, self.var2.id, self.owner1)
+        with self.assertRaises(DRFValidationError):
+            inv_services.record_customer_return(
+                self.shop1.id,
+                self.branch_a.id,
+                self.owner1,
+                {"reference_code": "RET-00002", "items": [{"variant_id": self.var2.id, "quantity": 1}]},
+                raw_header_key="cret-inactive-var",
+            )
+        catalog_services.archive_product(self.shop1.id, self.prod1.id, self.owner1)
+        with self.assertRaises(DRFValidationError):
+            inv_services.record_customer_return(
+                self.shop1.id,
+                self.branch_a.id,
+                self.owner1,
+                {"reference_code": "RET-00003", "items": [{"variant_id": self.var1.id, "quantity": 1}]},
+                raw_header_key="cret-archived-prod",
+            )
+
 
 class InventoryConcurrencyTests(TransactionTestCase):
     """Real PostgreSQL concurrent row-locking, deadlock-freedom, idempotency, and race tests."""
@@ -1102,3 +1199,29 @@ class InventoryConcurrencyTests(TransactionTestCase):
             self.assertEqual(BranchTransfer.objects.get(pk=t_dis["id"]).status, TransferStatus.DISPATCHED)
         else:
             self.assertEqual(BranchTransfer.objects.get(pk=t_dis["id"]).status, TransferStatus.RECEIVED)
+
+    def test_concurrent_customer_return_restocks(self):
+        def _ret(qty, key):
+            connections.close_all()
+            try:
+                _, code = inv_services.record_customer_return(
+                    self.shop.id,
+                    self.b1.id,
+                    self.owner,
+                    {"reference_code": key, "items": [{"variant_id": self.var.id, "quantity": qty}]},
+                    raw_header_key=key,
+                )
+                return code
+            finally:
+                connections.close_all()
+
+        inv_before = BranchInventory.objects.filter(branch=self.b1, variant=self.var).first()
+        before = inv_before.on_hand if inv_before else 0
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_ret, 2, "conc-ret-1")
+            f2 = pool.submit(_ret, 3, "conc-ret-2")
+            self.assertEqual(f1.result(), status.HTTP_201_CREATED)
+            self.assertEqual(f2.result(), status.HTTP_201_CREATED)
+
+        after = BranchInventory.objects.get(branch=self.b1, variant=self.var).on_hand
+        self.assertEqual(after, before + 5)

@@ -11,6 +11,22 @@ from .views import (
     POSSalePaymentFailView,
     POSSaleReceiptView,
 )
+from .return_views import (
+    POSRefundApproveView,
+    POSRefundCancelView,
+    POSRefundConfirmExternalView,
+    POSRefundFailView,
+    POSRefundRecordManualView,
+    POSRefundRequestView,
+    POSReturnApproveView,
+    POSReturnCancelView,
+    POSReturnCompleteView,
+    POSReturnDetailView,
+    POSReturnInspectView,
+    POSReturnListCreateView,
+    POSReturnReceiptView,
+    POSSaleReturnEligibilityView,
+)
 
 urlpatterns = [
     path(
@@ -62,5 +78,75 @@ urlpatterns = [
         "<uuid:shop_id>/pos/sales/<uuid:sale_id>/receipt/",
         POSSaleReceiptView.as_view(),
         name="pos-sale-receipt",
+    ),
+    path(
+        "<uuid:shop_id>/pos/sales/<uuid:sale_id>/return-eligibility/",
+        POSSaleReturnEligibilityView.as_view(),
+        name="pos-sale-return-eligibility",
+    ),
+    path(
+        "<uuid:shop_id>/pos/returns/",
+        POSReturnListCreateView.as_view(),
+        name="pos-returns",
+    ),
+    path(
+        "<uuid:shop_id>/pos/returns/<uuid:return_id>/",
+        POSReturnDetailView.as_view(),
+        name="pos-return-detail",
+    ),
+    path(
+        "<uuid:shop_id>/pos/returns/<uuid:return_id>/cancel/",
+        POSReturnCancelView.as_view(),
+        name="pos-return-cancel",
+    ),
+    path(
+        "<uuid:shop_id>/pos/returns/<uuid:return_id>/inspect/",
+        POSReturnInspectView.as_view(),
+        name="pos-return-inspect",
+    ),
+    path(
+        "<uuid:shop_id>/pos/returns/<uuid:return_id>/approve/",
+        POSReturnApproveView.as_view(),
+        name="pos-return-approve",
+    ),
+    path(
+        "<uuid:shop_id>/pos/returns/<uuid:return_id>/refunds/",
+        POSRefundRequestView.as_view(),
+        name="pos-return-refunds",
+    ),
+    path(
+        "<uuid:shop_id>/pos/returns/<uuid:return_id>/refunds/<uuid:refund_id>/approve/",
+        POSRefundApproveView.as_view(),
+        name="pos-refund-approve",
+    ),
+    path(
+        "<uuid:shop_id>/pos/returns/<uuid:return_id>/refunds/<uuid:refund_id>/record-manual/",
+        POSRefundRecordManualView.as_view(),
+        name="pos-refund-record-manual",
+    ),
+    path(
+        "<uuid:shop_id>/pos/returns/<uuid:return_id>/refunds/<uuid:refund_id>/confirm-external/",
+        POSRefundConfirmExternalView.as_view(),
+        name="pos-refund-confirm-external",
+    ),
+    path(
+        "<uuid:shop_id>/pos/returns/<uuid:return_id>/refunds/<uuid:refund_id>/fail/",
+        POSRefundFailView.as_view(),
+        name="pos-refund-fail",
+    ),
+    path(
+        "<uuid:shop_id>/pos/returns/<uuid:return_id>/refunds/<uuid:refund_id>/cancel/",
+        POSRefundCancelView.as_view(),
+        name="pos-refund-cancel",
+    ),
+    path(
+        "<uuid:shop_id>/pos/returns/<uuid:return_id>/complete/",
+        POSReturnCompleteView.as_view(),
+        name="pos-return-complete",
+    ),
+    path(
+        "<uuid:shop_id>/pos/returns/<uuid:return_id>/receipt/",
+        POSReturnReceiptView.as_view(),
+        name="pos-return-receipt",
     ),
 ]
