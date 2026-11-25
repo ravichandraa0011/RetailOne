@@ -16,6 +16,7 @@ import { apiClient } from '../../services/api';
 import { useAuthStore } from '../auth/useAuthStore';
 import { CatalogWorkspace } from '../catalog/CatalogWorkspace';
 import { InventoryWorkspace } from '../inventory/InventoryWorkspace';
+import { PurchasingWorkspace } from '../purchasing/PurchasingWorkspace';
 import { useShopStore } from './useShopStore';
 import {
   Branch,
@@ -52,7 +53,7 @@ export const ShopsWorkspace: React.FC = () => {
   const [orgMembers, setOrgMembers] = useState<OrganizationMember[]>([]);
   const [shopMembers, setShopMembers] = useState<ShopMembership[]>([]);
   const [branchStaff, setBranchStaff] = useState<BranchAssignment[]>([]);
-  const [activeTab, setActiveTab] = useState<'overview' | 'branches' | 'staff' | 'catalog' | 'inventory'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'branches' | 'staff' | 'catalog' | 'inventory' | 'purchasing'>('overview');
   const [isLoadingShops, setIsLoadingShops] = useState(false);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -535,7 +536,7 @@ export const ShopsWorkspace: React.FC = () => {
             </div>
 
             <div className="flex items-center space-x-2">
-              {(['overview', 'branches', 'staff', 'catalog', 'inventory'] as const).map((tab) => (
+              {(['overview', 'branches', 'staff', 'catalog', 'inventory', 'purchasing'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -918,6 +919,16 @@ export const ShopsWorkspace: React.FC = () => {
               isShopWideManager={isShopWideManager}
               isCurrentBranchManager={isCurrentBranchManager}
               onSelectBranch={setActiveBranch}
+            />
+          )}
+
+          {activeTab === 'purchasing' && (
+            <PurchasingWorkspace
+              shop={activeShop}
+              branches={branches}
+              activeBranch={activeBranch}
+              isShopWideManager={isShopWideManager}
+              isCurrentBranchManager={isCurrentBranchManager}
             />
           )}
         </div>

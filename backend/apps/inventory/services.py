@@ -432,7 +432,15 @@ def _generate_next_transfer_number(shop):
 # =============================================================================
 
 
-def record_stock_receipt(shop_id, branch_id, actor, validated_data, raw_header_key=None):
+def record_stock_receipt(
+    shop_id,
+    branch_id,
+    actor,
+    validated_data,
+    raw_header_key=None,
+    reference_type="RECEIPT",
+    reference_id=None,
+):
     key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
     receipt_type = validated_data.get("receipt_type", MovementType.PURCHASE_RECEIPT)
     if receipt_type not in (MovementType.OPENING_STOCK, MovementType.PURCHASE_RECEIPT):
@@ -441,12 +449,20 @@ def record_stock_receipt(shop_id, branch_id, actor, validated_data, raw_header_k
     items = _validate_distinct_items(validated_data.get("items"))
     reference_code = (validated_data.get("reference_code") or "").strip()
     reason = (validated_data.get("reason") or "").strip()
+    norm_ref_type = (reference_type or "RECEIPT").strip().upper()
+    if not norm_ref_type or len(norm_ref_type) > 32:
+        raise ValidationError({"reference_type": "Invalid reference_type."})
+    norm_ref_id = uuid.UUID(str(reference_id)) if reference_id is not None else None
+
     canonical_payload = {
         "receipt_type": receipt_type,
         "reference_code": reference_code,
         "reason": reason,
         "items": items,
     }
+    if norm_ref_type != "RECEIPT" or norm_ref_id is not None:
+        canonical_payload["reference_type"] = norm_ref_type
+        canonical_payload["reference_id"] = str(norm_ref_id) if norm_ref_id is not None else None
 
     with transaction.atomic():
         _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
@@ -490,7 +506,8 @@ def record_stock_receipt(shop_id, branch_id, actor, validated_data, raw_header_k
             idempotency_key=key,
             request_hash=req_hash,
             response_status=status.HTTP_201_CREATED,
-            reference_type="RECEIPT",
+            reference_type=norm_ref_type,
+            reference_id=norm_ref_id,
             reference_code=reference_code,
             reason=reason,
             actor=actor,
@@ -522,8 +539,8 @@ def record_stock_receipt(shop_id, branch_id, actor, validated_data, raw_header_k
                 after_on_hand=after,
                 reason_code=reason_code,
                 reason=final_reason,
-                reference_type="RECEIPT",
-                reference_id=op_id,
+                reference_type=norm_ref_type,
+                reference_id=norm_ref_id or op_id,
                 reference_code=reference_code,
                 actor=actor,
             )
