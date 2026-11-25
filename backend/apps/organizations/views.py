@@ -122,20 +122,26 @@ class OrganizationMemberListCreateView(APIView):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     def post(self, request, pk):
-        org = self.get_organization(pk)
-        serializer = AddMemberSerializer(
-            data=request.data,
-            context={
-                'organization': org,
-                'caller_membership': request.membership,
-            },
-        )
-        serializer.is_valid(raise_exception=True)
-        membership = serializer.save()
-        return Response(
-            OrganizationMembershipSerializer(membership).data,
-            status=status.HTTP_201_CREATED,
-        )
+        with transaction.atomic():
+            org = Organization.objects.select_for_update().get(pk=pk)
+            list(
+                OrganizationMembership.objects.select_for_update()
+                .filter(organization=org)
+                .order_by("id")
+            )
+            serializer = AddMemberSerializer(
+                data=request.data,
+                context={
+                    'organization': org,
+                    'caller_membership': request.membership,
+                },
+            )
+            serializer.is_valid(raise_exception=True)
+            membership = serializer.save()
+            return Response(
+                OrganizationMembershipSerializer(membership).data,
+                status=status.HTTP_201_CREATED,
+            )
 
 
 class OrganizationMemberDetailView(APIView):
@@ -148,14 +154,16 @@ class OrganizationMemberDetailView(APIView):
 
     def get_membership(self, org_pk, member_pk):
         return get_object_or_404(
-            OrganizationMembership.objects.select_related('organization', 'user'),
+            OrganizationMembership.objects.select_for_update().select_related('organization', 'user'),
             pk=member_pk,
             organization_id=org_pk,
         )
 
     def patch(self, request, pk, member_id):
+        from apps.shops.services import validate_org_member_deactivation_locked
+
         with transaction.atomic():
-            Organization.objects.select_for_update().get(pk=pk)
+            org = Organization.objects.select_for_update().get(pk=pk)
             membership = self.get_membership(pk, member_id)
             serializer = UpdateMemberSerializer(
                 membership,
@@ -164,6 +172,9 @@ class OrganizationMemberDetailView(APIView):
                 context={'caller_membership': request.membership},
             )
             serializer.is_valid(raise_exception=True)
+            new_status = serializer.validated_data.get('status', membership.status)
+            if membership.status == MembershipStatus.ACTIVE and new_status != MembershipStatus.ACTIVE:
+                validate_org_member_deactivation_locked(org, membership)
             updated = serializer.save()
             return Response(
                 OrganizationMembershipSerializer(updated).data,
@@ -171,8 +182,10 @@ class OrganizationMemberDetailView(APIView):
             )
 
     def delete(self, request, pk, member_id):
+        from apps.shops.services import validate_org_member_deactivation_locked
+
         with transaction.atomic():
-            Organization.objects.select_for_update().get(pk=pk)
+            org = Organization.objects.select_for_update().get(pk=pk)
             membership = self.get_membership(pk, member_id)
 
             # Protect last active owner from removal
@@ -185,6 +198,9 @@ class OrganizationMemberDetailView(APIView):
 
                 if active_owners_count == 0:
                     raise ValidationError("Cannot remove the last active Owner of the organization.")
+
+            if membership.status == MembershipStatus.ACTIVE:
+                validate_org_member_deactivation_locked(org, membership)
 
             # Soft-remove
             membership.status = MembershipStatus.REMOVED

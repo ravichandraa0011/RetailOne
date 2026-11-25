@@ -1,0 +1,40 @@
+from django.urls import path
+from .views import (
+    BranchDetailView,
+    BranchListCreateView,
+    BranchReactivateView,
+    BranchSetPrimaryView,
+    BranchStaffDetailView,
+    BranchStaffListCreateView,
+    ShopActivateView,
+    ShopAssignOwnerView,
+    ShopDeactivateView,
+    ShopDetailView,
+    ShopListView,
+    ShopMemberDetailView,
+    ShopMemberListCreateView,
+    ShopReactivateView,
+    ShopTransferOwnershipView,
+)
+
+urlpatterns = [
+    path("", ShopListView.as_view(), name="shop-list"),
+    path("<uuid:shop_id>/", ShopDetailView.as_view(), name="shop-detail"),
+    path("<uuid:shop_id>/assign-owner/", ShopAssignOwnerView.as_view(), name="shop-assign-owner"),
+    path("<uuid:shop_id>/activate/", ShopActivateView.as_view(), name="shop-activate"),
+    path("<uuid:shop_id>/deactivate/", ShopDeactivateView.as_view(), name="shop-deactivate"),
+    path("<uuid:shop_id>/reactivate/", ShopReactivateView.as_view(), name="shop-reactivate"),
+    path("<uuid:shop_id>/transfer-ownership/", ShopTransferOwnershipView.as_view(), name="shop-transfer-ownership"),
+    path("<uuid:shop_id>/members/", ShopMemberListCreateView.as_view(), name="shop-members"),
+    path("<uuid:shop_id>/members/<uuid:member_id>/", ShopMemberDetailView.as_view(), name="shop-member-detail"),
+    path("<uuid:shop_id>/branches/", BranchListCreateView.as_view(), name="shop-branches"),
+    path("<uuid:shop_id>/branches/<uuid:branch_id>/", BranchDetailView.as_view(), name="branch-detail"),
+    path("<uuid:shop_id>/branches/<uuid:branch_id>/set-primary/", BranchSetPrimaryView.as_view(), name="branch-set-primary"),
+    path("<uuid:shop_id>/branches/<uuid:branch_id>/reactivate/", BranchReactivateView.as_view(), name="branch-reactivate"),
+    path("<uuid:shop_id>/branches/<uuid:branch_id>/staff/", BranchStaffListCreateView.as_view(), name="branch-staff"),
+    path(
+        "<uuid:shop_id>/branches/<uuid:branch_id>/staff/<uuid:assignment_id>/",
+        BranchStaffDetailView.as_view(),
+        name="branch-staff-detail",
+    ),
+]

@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { User, UserMembershipSummary } from './types';
+import { useShopStore } from '../shops/useShopStore';
 
 interface AuthState {
   user: User | null;
@@ -38,10 +39,12 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   setActiveOrganization: (activeOrganization) => {
+    useShopStore.getState().reset();
     set({ activeOrganization });
   },
 
   logout: () => {
+    useShopStore.getState().reset();
     set({
       user: null,
       accessToken: null,

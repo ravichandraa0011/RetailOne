@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { useAuthStore } from '../features/auth/useAuthStore';
+import { useShopStore } from '../features/shops/useShopStore';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
@@ -10,9 +11,10 @@ export const apiClient = axios.create({
   },
 });
 
-// Request interceptor injecting JWT Access Token and Active Organization Context
+// Request interceptor injecting JWT Access Token and Active Tenant Context
 apiClient.interceptors.request.use((config) => {
   const { accessToken, activeOrganization } = useAuthStore.getState();
+  const { activeShop } = useShopStore.getState();
 
   if (accessToken) {
     config.headers.Authorization = `Bearer ${accessToken}`;
@@ -20,6 +22,10 @@ apiClient.interceptors.request.use((config) => {
 
   if (activeOrganization) {
     config.headers['X-Organization-ID'] = activeOrganization.organization_id;
+  }
+
+  if (activeShop && activeOrganization && activeShop.organization === activeOrganization.organization_id) {
+    config.headers['X-Shop-ID'] = activeShop.id;
   }
 
   return config;

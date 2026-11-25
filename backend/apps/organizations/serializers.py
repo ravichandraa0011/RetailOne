@@ -92,20 +92,33 @@ class AddMemberSerializer(serializers.Serializer):
         caller_membership = self.context['caller_membership']
         requested_role = attrs.get('role', OrganizationRole.STAFF)
 
-        # Check if already a member
-        if OrganizationMembership.objects.filter(organization=organization, user=target_user).exists():
+        # Check if already a non-removed member
+        existing = OrganizationMembership.objects.filter(
+            organization=organization,
+            user=target_user,
+        ).first()
+        if existing and existing.status != MembershipStatus.REMOVED:
             raise serializers.ValidationError({"email": "This user is already a member of this organization."})
 
         # Role escalation guard: Only OWNER can assign OWNER or ADMIN roles
         if requested_role in [OrganizationRole.OWNER, OrganizationRole.ADMIN] and caller_membership.role != OrganizationRole.OWNER:
             raise serializers.ValidationError({"role": "Only Organization Owners can assign Owner or Admin roles."})
 
+        attrs['existing_removed_membership'] = existing
         return attrs
 
     def create(self, validated_data):
         organization = self.context['organization']
         target_user = self.context['target_user']
         role = validated_data.get('role', OrganizationRole.STAFF)
+        existing = validated_data.get('existing_removed_membership')
+
+        if existing:
+            # Reactivate removed OrganizationMembership without reviving old Shop/Branch memberships
+            existing.role = role
+            existing.status = MembershipStatus.ACTIVE
+            existing.save(update_fields=['role', 'status', 'updated_at'])
+            return existing
 
         return OrganizationMembership.objects.create(
             organization=organization,

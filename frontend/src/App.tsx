@@ -3,6 +3,8 @@ import { useAuthStore } from './features/auth/useAuthStore';
 import { LoginForm } from './features/auth/LoginForm';
 import { RegisterForm } from './features/auth/RegisterForm';
 import { OrganizationSwitcher } from './features/auth/OrganizationSwitcher';
+import { ShopSwitcher } from './features/shops/ShopSwitcher';
+import { ShopsWorkspace } from './features/shops/ShopsWorkspace';
 import { ShieldCheck, LogOut } from 'lucide-react';
 
 export const App: React.FC = () => {
@@ -26,6 +28,7 @@ export const App: React.FC = () => {
         {isAuthenticated && user && (
           <div className="flex items-center space-x-4">
             <OrganizationSwitcher />
+            <ShopSwitcher />
 
             <div className="text-right">
               <div className="text-sm font-semibold">{user.first_name || user.email}</div>
@@ -107,6 +110,8 @@ export const App: React.FC = () => {
                 </div>
               </div>
             </div>
+
+            {activeOrganization && <ShopsWorkspace />}
           </div>
         )}
       </main>
