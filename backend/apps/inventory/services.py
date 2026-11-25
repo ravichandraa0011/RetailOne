@@ -1,0 +1,1377 @@
+import hashlib
+import json
+import re
+import uuid
+from decimal import Decimal, InvalidOperation
+
+from django.db import IntegrityError, transaction
+from django.utils import timezone
+from rest_framework import status
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
+
+from apps.catalog.models import Product, ProductStatus, ProductVariant
+from apps.organizations.models import (
+    MembershipStatus,
+    Organization,
+    OrganizationMembership,
+    OrganizationRole,
+)
+from apps.shops.models import (
+    AssignmentStatus,
+    Branch,
+    BranchAccessScope,
+    BranchAssignment,
+    BranchRole,
+    BranchStatus,
+    SHOP_ROLE_LEVEL,
+    Shop,
+    ShopMembership,
+    ShopRole,
+    ShopStatus,
+)
+from apps.shops.permissions import get_effective_branch_role
+from .models import (
+    BranchInventory,
+    BranchTransfer,
+    BranchTransferItem,
+    InventoryOperation,
+    MovementType,
+    OperationType,
+    ReasonCode,
+    StockMovement,
+    TransferStatus,
+)
+
+
+class ConflictError(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = "Operation conflict."
+    default_code = "conflict"
+
+
+VALID_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+# =============================================================================
+# CANONICALIZATION & IDEMPOTENCY HELPERS
+# =============================================================================
+
+
+def resolve_idempotency_key(header_key=None, body_key=None) -> str:
+    """
+    Validate and normalize mandatory idempotency key from header and/or body.
+    """
+    norm_header = None
+    norm_body = None
+
+    if header_key is not None:
+        if not isinstance(header_key, str):
+            raise ValidationError({"idempotency_key": "Idempotency-Key must be a string."})
+        norm_header = header_key.strip()
+
+    if body_key is not None:
+        if not isinstance(body_key, str):
+            raise ValidationError({"idempotency_key": "idempotency_key must be a string."})
+        norm_body = body_key.strip()
+
+    if norm_header is not None and norm_body is not None and norm_header != norm_body:
+        raise ValidationError(
+            {"idempotency_key": "Idempotency-Key header does not match request body idempotency_key."}
+        )
+
+    key = norm_header if norm_header is not None else norm_body
+    if not key:
+        raise ValidationError(
+            {"idempotency_key": "A non-empty Idempotency-Key header or idempotency_key is required."}
+        )
+    if len(key) > 128:
+        raise ValidationError({"idempotency_key": "Idempotency key cannot exceed 128 characters."})
+    if VALID_CONTROL_RE.search(key):
+        raise ValidationError({"idempotency_key": "Idempotency key cannot contain control characters."})
+    return key
+
+
+def canonicalize_decimal(value) -> str:
+    """
+    Lossless fixed-point decimal canonicalization without Decimal.normalize().
+    """
+    try:
+        d = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValidationError("Invalid decimal value.") from exc
+
+    if not d.is_finite():
+        raise ValidationError("Non-finite decimal values (NaN, Infinity, -Infinity) are not allowed.")
+
+    if d.is_zero():
+        return "0"
+
+    fixed = format(d, "f")
+    if "." in fixed:
+        fixed = fixed.rstrip("0").rstrip(".")
+    return fixed
+
+
+def _canon_uuid(val) -> str:
+    return str(uuid.UUID(str(val)))
+
+
+def compute_request_hash(operation_type: str, shop_id, target_id, payload: dict) -> str:
+    envelope = {
+        "operation_type": str(operation_type),
+        "shop_id": _canon_uuid(shop_id),
+        "target_id": _canon_uuid(target_id) if target_id is not None else None,
+        "payload": payload,
+    }
+    encoded = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+# =============================================================================
+# RESPONSE SERIALIZATION HELPERS (STORED FOR IDEMPOTENT REPLAY)
+# =============================================================================
+
+
+def serialize_movement_dict(m: StockMovement) -> dict:
+    reversal_id = None
+    try:
+        reversal_id = str(m.reversal_movement.id)
+    except StockMovement.DoesNotExist:
+        reversal_id = None
+
+    return {
+        "id": str(m.id),
+        "shop": str(m.shop_id),
+        "operation": str(m.operation_id),
+        "branch": str(m.branch_id),
+        "branch_code": m.branch.code,
+        "branch_name": m.branch.name,
+        "variant": str(m.variant_id),
+        "sku": m.variant.sku,
+        "product_id": str(m.variant.product_id),
+        "product_name": m.variant.product.name,
+        "size": m.variant.size,
+        "color": m.variant.color,
+        "movement_type": m.movement_type,
+        "quantity_delta": m.quantity_delta,
+        "before_on_hand": m.before_on_hand,
+        "after_on_hand": m.after_on_hand,
+        "reversed_movement": str(m.reversed_movement_id) if m.reversed_movement_id else None,
+        "reversal_movement_id": reversal_id,
+        "reason_code": m.reason_code,
+        "reason": m.reason,
+        "reference_type": m.reference_type,
+        "reference_id": str(m.reference_id) if m.reference_id else None,
+        "reference_code": m.reference_code,
+        "actor": str(m.actor_id),
+        "actor_email": m.actor.email,
+        "created_at": m.created_at.isoformat(),
+    }
+
+
+def serialize_transfer_dict(t: BranchTransfer, items=None) -> dict:
+    item_list = list(items if items is not None else t.items.select_related("variant__product").order_by("variant__sku"))
+    return {
+        "id": str(t.id),
+        "shop": str(t.shop_id),
+        "transfer_number": t.transfer_number,
+        "source_branch": str(t.source_branch_id),
+        "source_branch_code": t.source_branch.code,
+        "source_branch_name": t.source_branch.name,
+        "destination_branch": str(t.destination_branch_id),
+        "destination_branch_code": t.destination_branch.code,
+        "destination_branch_name": t.destination_branch.name,
+        "received_branch": str(t.received_branch_id) if t.received_branch_id else None,
+        "received_branch_code": t.received_branch.code if t.received_branch else None,
+        "received_branch_name": t.received_branch.name if t.received_branch else None,
+        "status": t.status,
+        "notes": t.notes,
+        "recovery_reason": t.recovery_reason,
+        "items": [
+            {
+                "id": str(it.id),
+                "variant": str(it.variant_id),
+                "sku": it.variant.sku,
+                "product_name": it.variant.product.name,
+                "size": it.variant.size,
+                "color": it.variant.color,
+                "quantity": it.quantity,
+            }
+            for it in item_list
+        ],
+        "created_by": str(t.created_by_id),
+        "dispatched_by": str(t.dispatched_by_id) if t.dispatched_by_id else None,
+        "received_by": str(t.received_by_id) if t.received_by_id else None,
+        "returned_by": str(t.returned_by_id) if t.returned_by_id else None,
+        "cancelled_by": str(t.cancelled_by_id) if t.cancelled_by_id else None,
+        "dispatched_at": t.dispatched_at.isoformat() if t.dispatched_at else None,
+        "received_at": t.received_at.isoformat() if t.received_at else None,
+        "returned_at": t.returned_at.isoformat() if t.returned_at else None,
+        "cancelled_at": t.cancelled_at.isoformat() if t.cancelled_at else None,
+        "created_at": t.created_at.isoformat(),
+        "updated_at": t.updated_at.isoformat(),
+    }
+
+
+def serialize_operation_batch_dict(op: InventoryOperation, movements: list) -> dict:
+    return {
+        "operation_id": str(op.id),
+        "shop": str(op.shop_id),
+        "branch": str(op.branch_id) if op.branch_id else None,
+        "operation_type": op.operation_type,
+        "idempotency_key": op.idempotency_key,
+        "reference_type": op.reference_type,
+        "reference_id": str(op.reference_id) if op.reference_id else None,
+        "reference_code": op.reference_code,
+        "reason": op.reason,
+        "created_at": op.created_at.isoformat(),
+        "movements": [serialize_movement_dict(m) for m in movements],
+    }
+
+
+# =============================================================================
+# CANONICAL LOCKING & ROLE AUTHORIZATION HELPERS
+# =============================================================================
+
+
+def _resolve_shop_and_org_ids(shop_id):
+    row = Shop.objects.filter(pk=shop_id).values("id", "organization_id").first()
+    if not row:
+        raise ValidationError({"shop": "Shop not found."})
+    return row["organization_id"], row["id"]
+
+
+def _is_shop_wide_inventory_manager(org_mem, shop_mem) -> bool:
+    if not org_mem or org_mem.status != MembershipStatus.ACTIVE:
+        return False
+    if org_mem.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]:
+        return True
+    if not shop_mem or shop_mem.status != AssignmentStatus.ACTIVE:
+        return False
+    if shop_mem.role == ShopRole.SHOP_OWNER:
+        return True
+    if shop_mem.role == ShopRole.SHOP_MANAGER and shop_mem.scope == BranchAccessScope.ALL_BRANCHES:
+        return True
+    return False
+
+
+def _lock_shop_context(shop_id, actor):
+    """
+    Canonical Steps 1 -> 2 -> 3 -> 4:
+    Organization -> OrganizationMembership -> Shop -> ShopMembership.
+    Rejects inactive orgs, SUSPENDED shops, and INACTIVE shops.
+    """
+    org_id, _ = _resolve_shop_and_org_ids(shop_id)
+    org = Organization.objects.select_for_update().get(pk=org_id)
+    if not org.is_active:
+        raise PermissionDenied("Organization is inactive.")
+
+    org_memberships = list(
+        OrganizationMembership.objects.select_for_update()
+        .filter(organization=org)
+        .order_by("id")
+    )
+    caller_org_mem = next(
+        (m for m in org_memberships if m.user_id == actor.id and m.status == MembershipStatus.ACTIVE),
+        None,
+    )
+    if not caller_org_mem:
+        raise PermissionDenied("You do not hold active membership in this organization.")
+
+    shop = Shop.objects.select_for_update().get(pk=shop_id)
+    if shop.status == ShopStatus.SUSPENDED:
+        raise PermissionDenied("This shop is suspended by platform administration and cannot be modified.")
+    if shop.status == ShopStatus.INACTIVE:
+        raise PermissionDenied("This shop is inactive. Reactivate the shop before performing inventory operations.")
+
+    shop_memberships = list(
+        ShopMembership.objects.select_for_update()
+        .filter(shop=shop)
+        .order_by("id")
+    )
+    caller_shop_mem = next(
+        (
+            m
+            for m in shop_memberships
+            if m.organization_membership_id == caller_org_mem.id and m.status == AssignmentStatus.ACTIVE
+        ),
+        None,
+    )
+    return org, caller_org_mem, shop, caller_shop_mem
+
+
+def _lock_branches_and_assignments(shop, branch_ids):
+    """Canonical Step 5: Lock all target branches and their assignments in sorted ID order."""
+    unique_ids = sorted({uuid.UUID(str(bid)) for bid in branch_ids if bid is not None})
+    branches = list(
+        Branch.objects.select_for_update()
+        .filter(shop=shop, id__in=unique_ids)
+        .order_by("id")
+    )
+    branch_map = {b.id: b for b in branches}
+    for bid in unique_ids:
+        if bid not in branch_map:
+            raise ValidationError({"branch_id": f"Branch '{bid}' does not belong to this shop."})
+
+    list(
+        BranchAssignment.objects.select_for_update()
+        .filter(branch_id__in=unique_ids)
+        .order_by("id")
+    )
+    return branch_map
+
+
+def _assert_branch_manager(caller_org_mem, caller_shop_mem, branch):
+    effective_role, is_shop_wide = get_effective_branch_role(caller_org_mem, caller_shop_mem, branch)
+    if is_shop_wide:
+        return True
+    if effective_role == BranchRole.BRANCH_MANAGER:
+        return False
+    raise PermissionDenied("You do not have inventory write permission for this branch.")
+
+
+def _lock_products_and_variants(shop, variant_ids):
+    """Canonical Step 6: Lock target Products then ProductVariants in sorted ID order."""
+    unique_vids = sorted({uuid.UUID(str(vid)) for vid in variant_ids})
+    prod_rows = list(
+        ProductVariant.objects.filter(shop=shop, id__in=unique_vids).values_list("product_id", flat=True)
+    )
+    unique_pids = sorted(set(prod_rows))
+    if unique_pids:
+        list(Product.objects.select_for_update().filter(shop=shop, id__in=unique_pids).order_by("id"))
+
+    variants = list(
+        ProductVariant.objects.select_for_update()
+        .filter(shop=shop, id__in=unique_vids)
+        .select_related("product")
+        .order_by("id")
+    )
+    variant_map = {v.id: v for v in variants}
+    for vid in unique_vids:
+        if vid not in variant_map:
+            raise ValidationError({"variant_id": f"Product variant '{vid}' does not belong to this shop."})
+    return variant_map
+
+
+def _lock_and_ensure_branch_inventories(shop, pairs, create_missing=True):
+    """
+    Canonical Step 8: Lock all existing BranchInventory rows for (branch_id, variant_id) pairs
+    in one deterministic `.order_by("id")` query; lazily create missing rows in sorted order.
+    """
+    sorted_pairs = sorted({(uuid.UUID(str(b_id)), uuid.UUID(str(v_id))) for b_id, v_id in pairs})
+    branch_ids = sorted({b_id for b_id, _ in sorted_pairs})
+    variant_ids = sorted({v_id for _, v_id in sorted_pairs})
+
+    existing = list(
+        BranchInventory.objects.select_for_update()
+        .filter(shop=shop, branch_id__in=branch_ids, variant_id__in=variant_ids)
+        .order_by("id")
+    )
+    inv_map = {(inv.branch_id, inv.variant_id): inv for inv in existing}
+
+    if create_missing:
+        for b_id, v_id in sorted_pairs:
+            if (b_id, v_id) not in inv_map:
+                try:
+                    with transaction.atomic():
+                        inv = BranchInventory.objects.create(
+                            shop=shop,
+                            branch_id=b_id,
+                            variant_id=v_id,
+                            on_hand=0,
+                            reserved=0,
+                        )
+                except IntegrityError:
+                    inv = BranchInventory.objects.select_for_update().get(branch_id=b_id, variant_id=v_id)
+                inv_map[(b_id, v_id)] = inv
+    return inv_map
+
+
+def _check_idempotency(shop, op_type, target_id, key, payload):
+    req_hash = compute_request_hash(op_type, shop.id, target_id, payload)
+    existing = InventoryOperation.objects.filter(shop=shop, idempotency_key=key).first()
+    if existing:
+        if existing.request_hash == req_hash:
+            return req_hash, existing.response_status, existing.response_payload, True
+        raise ConflictError(
+            "Idempotency key has already been used with a different operation, target, or request payload."
+        )
+    return req_hash, None, None, False
+
+
+def _validate_distinct_items(raw_items):
+    if not raw_items:
+        raise ValidationError({"items": "At least one item is required."})
+    seen = set()
+    cleaned = []
+    for entry in raw_items:
+        vid = _canon_uuid(entry["variant_id"])
+        if vid in seen:
+            raise ValidationError({"items": f"Duplicate variant_id '{vid}' in items list."})
+        qty = int(entry["quantity"])
+        if qty <= 0:
+            raise ValidationError({"items": "Item quantity must be a positive integer."})
+        seen.add(vid)
+        cleaned.append({"variant_id": vid, "quantity": qty})
+    cleaned.sort(key=lambda x: x["variant_id"])
+    return cleaned
+
+
+def _generate_next_transfer_number(shop):
+    existing = set(BranchTransfer.objects.filter(shop=shop).values_list("transfer_number", flat=True))
+    seq = len(existing) + 1
+    while True:
+        candidate = f"TRF-{seq:05d}"
+        if candidate not in existing:
+            return candidate
+        seq += 1
+
+
+# =============================================================================
+# RECEIPTS & ADJUSTMENTS
+# =============================================================================
+
+
+def record_stock_receipt(shop_id, branch_id, actor, validated_data, raw_header_key=None):
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    receipt_type = validated_data.get("receipt_type", MovementType.PURCHASE_RECEIPT)
+    if receipt_type not in (MovementType.OPENING_STOCK, MovementType.PURCHASE_RECEIPT):
+        raise ValidationError({"receipt_type": "Receipt type must be OPENING_STOCK or PURCHASE_RECEIPT."})
+
+    items = _validate_distinct_items(validated_data.get("items"))
+    reference_code = (validated_data.get("reference_code") or "").strip()
+    reason = (validated_data.get("reason") or "").strip()
+    canonical_payload = {
+        "receipt_type": receipt_type,
+        "reference_code": reference_code,
+        "reason": reason,
+        "items": items,
+    }
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if shop.status == ShopStatus.PENDING_SETUP:
+            if not _is_shop_wide_inventory_manager(caller_org_mem, caller_shop_mem):
+                raise PermissionDenied("Only Shop Owners or Shop-Wide Managers can seed stock during setup.")
+            if receipt_type != MovementType.OPENING_STOCK:
+                raise PermissionDenied("Only OPENING_STOCK receipts are permitted while shop is in PENDING_SETUP.")
+
+        branch_map = _lock_branches_and_assignments(shop, [branch_id])
+        branch = branch_map[uuid.UUID(str(branch_id))]
+        _assert_branch_manager(caller_org_mem, caller_shop_mem, branch)
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.RECEIPT, branch.id, key, canonical_payload
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        if branch.status != BranchStatus.ACTIVE:
+            raise ValidationError(
+                {"branch": "Stock receipts require an ACTIVE branch."}
+            )
+
+        variant_map = _lock_products_and_variants(shop, [i["variant_id"] for i in items])
+        for i in items:
+            v = variant_map[uuid.UUID(i["variant_id"])]
+            if not v.is_active or v.product.status != ProductStatus.ACTIVE:
+                raise ValidationError(
+                    {"items": f"SKU '{v.sku}' must belong to an ACTIVE product and active variant."}
+                )
+
+        inv_map = _lock_and_ensure_branch_inventories(
+            shop, [(branch.id, uuid.UUID(i["variant_id"])) for i in items], create_missing=True
+        )
+
+        op = InventoryOperation(
+            shop=shop,
+            branch=branch,
+            operation_type=OperationType.RECEIPT,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_201_CREATED,
+            reference_type="RECEIPT",
+            reference_code=reference_code,
+            reason=reason,
+            actor=actor,
+        )
+        op_id = op.id
+        op.save()
+
+        reason_code = (
+            ReasonCode.INITIAL_LOAD if receipt_type == MovementType.OPENING_STOCK else ReasonCode.SUPPLIER_RECEIPT
+        )
+        final_reason = reason or ("Opening stock load" if receipt_type == MovementType.OPENING_STOCK else "Purchase receipt")
+        created_movements = []
+        for i in items:
+            vid = uuid.UUID(i["variant_id"])
+            inv = inv_map[(branch.id, vid)]
+            before = inv.on_hand
+            after = before + i["quantity"]
+            inv.on_hand = after
+            inv.save(update_fields=["on_hand", "updated_at"])
+
+            mv = StockMovement.objects.create(
+                shop=shop,
+                operation=op,
+                branch=branch,
+                variant=variant_map[vid],
+                movement_type=receipt_type,
+                quantity_delta=i["quantity"],
+                before_on_hand=before,
+                after_on_hand=after,
+                reason_code=reason_code,
+                reason=final_reason,
+                reference_type="RECEIPT",
+                reference_id=op_id,
+                reference_code=reference_code,
+                actor=actor,
+            )
+            created_movements.append(mv)
+
+        payload_out = serialize_operation_batch_dict(op, created_movements)
+        InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
+        return payload_out, status.HTTP_201_CREATED
+
+
+def record_stock_adjustment(shop_id, branch_id, actor, validated_data, raw_header_key=None):
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    adj_type = (validated_data.get("adjustment_type") or "").strip().upper()
+    if adj_type not in (
+        ReasonCode.PHYSICAL_COUNT,
+        ReasonCode.DAMAGE,
+        ReasonCode.LOSS,
+        ReasonCode.FOUND,
+        ReasonCode.CORRECTION,
+    ):
+        raise ValidationError({"adjustment_type": "Invalid adjustment_type."})
+
+    reason = (validated_data.get("reason") or "").strip()
+    if not reason:
+        raise ValidationError({"reason": "A non-empty reason is required for stock adjustments."})
+
+    variant_id_str = _canon_uuid(validated_data["variant_id"])
+    reference_code = (validated_data.get("reference_code") or "").strip()
+
+    if adj_type == ReasonCode.PHYSICAL_COUNT:
+        if validated_data.get("counted_quantity") is None:
+            raise ValidationError({"counted_quantity": "counted_quantity is required for PHYSICAL_COUNT."})
+        counted_qty = int(validated_data["counted_quantity"])
+        if counted_qty < 0:
+            raise ValidationError({"counted_quantity": "counted_quantity cannot be negative."})
+        canon_qty = {"counted_quantity": counted_qty}
+    else:
+        if validated_data.get("quantity") is None:
+            raise ValidationError({"quantity": "quantity is required for this adjustment_type."})
+        raw_qty = int(validated_data["quantity"])
+        if raw_qty == 0:
+            raise ValidationError({"quantity": "Adjustment quantity cannot be zero."})
+        if adj_type in (ReasonCode.DAMAGE, ReasonCode.LOSS, ReasonCode.FOUND) and raw_qty < 0:
+            raise ValidationError({"quantity": f"quantity must be positive for {adj_type}."})
+        canon_qty = {"quantity": raw_qty}
+
+    canonical_payload = {
+        "adjustment_type": adj_type,
+        "variant_id": variant_id_str,
+        "reason": reason,
+        "reference_code": reference_code,
+        **canon_qty,
+    }
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if shop.status == ShopStatus.PENDING_SETUP:
+            raise PermissionDenied("Stock adjustments are not permitted while the shop is in PENDING_SETUP.")
+
+        branch_map = _lock_branches_and_assignments(shop, [branch_id])
+        branch = branch_map[uuid.UUID(str(branch_id))]
+        is_shop_wide = _assert_branch_manager(caller_org_mem, caller_shop_mem, branch)
+
+        if branch.status == BranchStatus.INACTIVE and not is_shop_wide:
+            raise PermissionDenied(
+                "Only Shop Owners, Organization Admins, or Shop-Wide Managers may adjust stock on an INACTIVE branch."
+            )
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.ADJUSTMENT, branch.id, key, canonical_payload
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        vid = uuid.UUID(variant_id_str)
+        variant_map = _lock_products_and_variants(shop, [vid])
+        variant = variant_map[vid]
+        inv_map = _lock_and_ensure_branch_inventories(shop, [(branch.id, vid)], create_missing=True)
+        inv = inv_map[(branch.id, vid)]
+        before = inv.on_hand
+
+        if adj_type == ReasonCode.PHYSICAL_COUNT:
+            delta = counted_qty - before
+            if delta == 0:
+                raise ValidationError({"counted_quantity": "Counted quantity equals existing on_hand (no change)."})
+        elif adj_type in (ReasonCode.DAMAGE, ReasonCode.LOSS):
+            delta = -raw_qty
+        elif adj_type == ReasonCode.FOUND:
+            delta = raw_qty
+        else:  # CORRECTION
+            delta = raw_qty
+
+        if delta > 0:
+            if branch.status != BranchStatus.ACTIVE:
+                raise ValidationError(
+                    {"branch": "Positive stock increases and upward physical counts require an ACTIVE branch."}
+                )
+            if not variant.is_active or variant.product.status != ProductStatus.ACTIVE:
+                raise ValidationError(
+                    {"variant_id": "Cannot increase stock of an inactive variant or non-ACTIVE product."}
+                )
+
+        after = before + delta
+        if after < inv.reserved:
+            raise ValidationError(
+                {"quantity": f"Insufficient available stock ({inv.available}) for negative adjustment of {abs(delta)}."}
+            )
+
+        inv.on_hand = after
+        inv.save(update_fields=["on_hand", "updated_at"])
+
+        movement_type = MovementType.ADJUSTMENT_IN if delta > 0 else MovementType.ADJUSTMENT_OUT
+        op = InventoryOperation.objects.create(
+            shop=shop,
+            branch=branch,
+            operation_type=OperationType.ADJUSTMENT,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_201_CREATED,
+            reference_type="ADJUSTMENT",
+            reference_code=reference_code,
+            reason=reason,
+            actor=actor,
+        )
+        mv = StockMovement.objects.create(
+            shop=shop,
+            operation=op,
+            branch=branch,
+            variant=variant,
+            movement_type=movement_type,
+            quantity_delta=delta,
+            before_on_hand=before,
+            after_on_hand=after,
+            reason_code=adj_type,
+            reason=reason,
+            reference_type="ADJUSTMENT",
+            reference_id=op.id,
+            reference_code=reference_code,
+            actor=actor,
+        )
+        payload_out = serialize_operation_batch_dict(op, [mv])
+        InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out, reference_id=op.id)
+        return payload_out, status.HTTP_201_CREATED
+
+
+# =============================================================================
+# INTRA-SHOP TRANSFERS & RECOVERY
+# =============================================================================
+
+
+def create_transfer(shop_id, actor, validated_data, raw_header_key=None):
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    src_id = _canon_uuid(validated_data["source_branch_id"])
+    dst_id = _canon_uuid(validated_data["destination_branch_id"])
+    if src_id == dst_id:
+        raise ValidationError({"destination_branch_id": "Source and destination branches must be distinct."})
+
+    items = _validate_distinct_items(validated_data.get("items"))
+    notes = (validated_data.get("notes") or "").strip()
+    canonical_payload = {
+        "source_branch_id": src_id,
+        "destination_branch_id": dst_id,
+        "notes": notes,
+        "items": items,
+    }
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if shop.status == ShopStatus.PENDING_SETUP:
+            raise PermissionDenied("Branch transfers are not permitted while shop is in PENDING_SETUP.")
+
+        branch_map = _lock_branches_and_assignments(shop, [src_id, dst_id])
+        src_branch = branch_map[uuid.UUID(src_id)]
+        dst_branch = branch_map[uuid.UUID(dst_id)]
+        _assert_branch_manager(caller_org_mem, caller_shop_mem, src_branch)
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.TRANSFER_CREATE, None, key, canonical_payload
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        if src_branch.status != BranchStatus.ACTIVE or dst_branch.status != BranchStatus.ACTIVE:
+            raise ValidationError("Both source and destination branches must be ACTIVE to create a transfer.")
+
+        variant_map = _lock_products_and_variants(shop, [i["variant_id"] for i in items])
+        for i in items:
+            v = variant_map[uuid.UUID(i["variant_id"])]
+            if not v.is_active or v.product.status != ProductStatus.ACTIVE:
+                raise ValidationError({"items": f"SKU '{v.sku}' must be active on an ACTIVE product."})
+
+        list(BranchTransfer.objects.select_for_update().filter(shop=shop).order_by("id"))
+        transfer = BranchTransfer.objects.create(
+            shop=shop,
+            transfer_number=_generate_next_transfer_number(shop),
+            source_branch=src_branch,
+            destination_branch=dst_branch,
+            status=TransferStatus.DRAFT,
+            notes=notes,
+            created_by=actor,
+        )
+        created_items = [
+            BranchTransferItem.objects.create(
+                transfer=transfer,
+                variant=variant_map[uuid.UUID(i["variant_id"])],
+                quantity=i["quantity"],
+            )
+            for i in items
+        ]
+        payload_out = serialize_transfer_dict(transfer, items=created_items)
+        InventoryOperation.objects.create(
+            shop=shop,
+            branch=src_branch,
+            operation_type=OperationType.TRANSFER_CREATE,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_201_CREATED,
+            response_payload=payload_out,
+            reference_type="TRANSFER",
+            reference_id=transfer.id,
+            reference_code=transfer.transfer_number,
+            reason=notes,
+            actor=actor,
+        )
+        return payload_out, status.HTTP_201_CREATED
+
+
+def _preread_transfer_scope(shop, transfer_id):
+    row = (
+        BranchTransfer.objects.filter(shop=shop, pk=transfer_id)
+        .values("id", "source_branch_id", "destination_branch_id")
+        .first()
+    )
+    if not row:
+        raise ValidationError({"transfer_id": "Transfer not found in this shop."})
+    item_vids = list(
+        BranchTransferItem.objects.filter(transfer_id=row["id"]).values_list("variant_id", flat=True)
+    )
+    return row["source_branch_id"], row["destination_branch_id"], item_vids
+
+
+def edit_transfer(shop_id, transfer_id, actor, validated_data, raw_header_key=None):
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    raw_items = validated_data.get("items")
+    items = _validate_distinct_items(raw_items) if raw_items is not None else None
+    notes = (validated_data["notes"] or "").strip() if "notes" in validated_data else None
+    canon_payload = {}
+    if items is not None:
+        canon_payload["items"] = items
+    if notes is not None:
+        canon_payload["notes"] = notes
+    if not canon_payload:
+        raise ValidationError(
+            {"non_field_errors": "At least one field ('notes' or 'items') must be provided to update a transfer."}
+        )
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if shop.status == ShopStatus.PENDING_SETUP:
+            raise PermissionDenied("Branch transfers cannot be edited while the shop is in PENDING_SETUP.")
+        src_id, dst_id, existing_vids = _preread_transfer_scope(shop, transfer_id)
+        branch_map = _lock_branches_and_assignments(shop, [src_id, dst_id])
+        src_branch = branch_map[src_id]
+        dst_branch = branch_map[dst_id]
+        _assert_branch_manager(caller_org_mem, caller_shop_mem, src_branch)
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.TRANSFER_EDIT, transfer_id, key, canon_payload
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        all_vids = set(existing_vids)
+        if items is not None:
+            all_vids.update(uuid.UUID(i["variant_id"]) for i in items)
+        variant_map = _lock_products_and_variants(shop, list(all_vids))
+
+        transfer = BranchTransfer.objects.select_for_update().get(shop=shop, pk=transfer_id)
+        list(BranchTransferItem.objects.select_for_update().filter(transfer=transfer).order_by("id"))
+
+        if transfer.status != TransferStatus.DRAFT:
+            raise ValidationError("Only DRAFT transfers can be edited.")
+        if src_branch.status != BranchStatus.ACTIVE or dst_branch.status != BranchStatus.ACTIVE:
+            raise ValidationError("Both source and destination branches must remain ACTIVE.")
+
+        if notes is not None:
+            transfer.notes = notes
+            transfer.save(update_fields=["notes", "updated_at"])
+
+        if items is not None:
+            for i in items:
+                v = variant_map[uuid.UUID(i["variant_id"])]
+                if not v.is_active or v.product.status != ProductStatus.ACTIVE:
+                    raise ValidationError({"items": f"SKU '{v.sku}' must be active on an ACTIVE product."})
+            BranchTransferItem.objects.filter(transfer=transfer).delete()
+            new_items = [
+                BranchTransferItem.objects.create(
+                    transfer=transfer,
+                    variant=variant_map[uuid.UUID(i["variant_id"])],
+                    quantity=i["quantity"],
+                )
+                for i in items
+            ]
+        else:
+            new_items = list(transfer.items.select_related("variant__product").order_by("variant__sku"))
+
+        payload_out = serialize_transfer_dict(transfer, items=new_items)
+        InventoryOperation.objects.create(
+            shop=shop,
+            branch=src_branch,
+            operation_type=OperationType.TRANSFER_EDIT,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_200_OK,
+            response_payload=payload_out,
+            reference_type="TRANSFER",
+            reference_id=transfer.id,
+            reference_code=transfer.transfer_number,
+            actor=actor,
+        )
+        return payload_out, status.HTTP_200_OK
+
+
+def cancel_transfer(shop_id, transfer_id, actor, validated_data, raw_header_key=None):
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    reason = (validated_data.get("reason") or "").strip()
+    canonical_payload = {"reason": reason}
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if shop.status == ShopStatus.PENDING_SETUP:
+            raise PermissionDenied("Branch transfers cannot be cancelled while the shop is in PENDING_SETUP.")
+        src_id, dst_id, existing_vids = _preread_transfer_scope(shop, transfer_id)
+        branch_map = _lock_branches_and_assignments(shop, [src_id, dst_id])
+        src_branch = branch_map[src_id]
+        _assert_branch_manager(caller_org_mem, caller_shop_mem, src_branch)
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.TRANSFER_CANCEL, transfer_id, key, canonical_payload
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        if existing_vids:
+            _lock_products_and_variants(shop, existing_vids)
+
+        transfer = BranchTransfer.objects.select_for_update().get(shop=shop, pk=transfer_id)
+        items = list(BranchTransferItem.objects.select_for_update().filter(transfer=transfer).order_by("id"))
+        if transfer.status != TransferStatus.DRAFT:
+            raise ConflictError("Only DRAFT transfers can be cancelled.")
+
+        transfer.status = TransferStatus.CANCELLED
+        transfer.cancelled_by = actor
+        transfer.cancelled_at = timezone.now()
+        if reason:
+            transfer.recovery_reason = reason
+        transfer.save(update_fields=["status", "cancelled_by", "cancelled_at", "recovery_reason", "updated_at"])
+
+        payload_out = serialize_transfer_dict(transfer, items=items)
+        InventoryOperation.objects.create(
+            shop=shop,
+            branch=src_branch,
+            operation_type=OperationType.TRANSFER_CANCEL,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_200_OK,
+            response_payload=payload_out,
+            reference_type="TRANSFER",
+            reference_id=transfer.id,
+            reference_code=transfer.transfer_number,
+            reason=reason,
+            actor=actor,
+        )
+        return payload_out, status.HTTP_200_OK
+
+
+def dispatch_transfer(shop_id, transfer_id, actor, validated_data=None, raw_header_key=None):
+    validated_data = validated_data or {}
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if shop.status == ShopStatus.PENDING_SETUP:
+            raise PermissionDenied("Branch transfers cannot be dispatched while shop is in PENDING_SETUP.")
+
+        src_id, dst_id, item_vids = _preread_transfer_scope(shop, transfer_id)
+        branch_map = _lock_branches_and_assignments(shop, [src_id, dst_id])
+        src_branch = branch_map[src_id]
+        dst_branch = branch_map[dst_id]
+        _assert_branch_manager(caller_org_mem, caller_shop_mem, src_branch)
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.TRANSFER_DISPATCH, transfer_id, key, {}
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        variant_map = _lock_products_and_variants(shop, item_vids)
+        transfer = BranchTransfer.objects.select_for_update().get(shop=shop, pk=transfer_id)
+        items = list(BranchTransferItem.objects.select_for_update().filter(transfer=transfer).order_by("id"))
+
+        if transfer.status != TransferStatus.DRAFT:
+            raise ConflictError(f"Cannot dispatch transfer in '{transfer.status}' status.")
+        if src_branch.status != BranchStatus.ACTIVE or dst_branch.status != BranchStatus.ACTIVE:
+            raise ValidationError("Both source and destination branches must be ACTIVE to dispatch.")
+
+        for it in items:
+            v = variant_map[it.variant_id]
+            if not v.is_active or v.product.status != ProductStatus.ACTIVE:
+                raise ValidationError(f"Cannot dispatch inactive variant or non-ACTIVE product '{v.sku}'.")
+
+        inv_map = _lock_and_ensure_branch_inventories(
+            shop, [(src_branch.id, it.variant_id) for it in items], create_missing=False
+        )
+        for it in items:
+            inv = inv_map.get((src_branch.id, it.variant_id))
+            avail = inv.available if inv else 0
+            if avail < it.quantity:
+                raise ValidationError(
+                    {"items": f"Insufficient available stock for SKU '{variant_map[it.variant_id].sku}' ({avail} < {it.quantity})."}
+                )
+
+        op = InventoryOperation.objects.create(
+            shop=shop,
+            branch=src_branch,
+            operation_type=OperationType.TRANSFER_DISPATCH,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_200_OK,
+            reference_type="TRANSFER",
+            reference_id=transfer.id,
+            reference_code=transfer.transfer_number,
+            actor=actor,
+        )
+        for it in items:
+            inv = inv_map[(src_branch.id, it.variant_id)]
+            before = inv.on_hand
+            after = before - it.quantity
+            inv.on_hand = after
+            inv.save(update_fields=["on_hand", "updated_at"])
+
+            StockMovement.objects.create(
+                shop=shop,
+                operation=op,
+                branch=src_branch,
+                variant=variant_map[it.variant_id],
+                movement_type=MovementType.TRANSFER_OUT,
+                quantity_delta=-it.quantity,
+                before_on_hand=before,
+                after_on_hand=after,
+                reason_code=ReasonCode.BRANCH_TRANSFER,
+                reason=f"Transfer {transfer.transfer_number} dispatched to {dst_branch.code}",
+                reference_type="TRANSFER",
+                reference_id=transfer.id,
+                reference_code=transfer.transfer_number,
+                actor=actor,
+            )
+
+        transfer.status = TransferStatus.DISPATCHED
+        transfer.dispatched_by = actor
+        transfer.dispatched_at = timezone.now()
+        transfer.save(update_fields=["status", "dispatched_by", "dispatched_at", "updated_at"])
+
+        payload_out = serialize_transfer_dict(transfer, items=items)
+        InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
+        return payload_out, status.HTTP_200_OK
+
+
+def receive_transfer(shop_id, transfer_id, actor, validated_data=None, raw_header_key=None):
+    validated_data = validated_data or {}
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if shop.status == ShopStatus.PENDING_SETUP:
+            raise PermissionDenied("Branch transfers cannot be received while the shop is in PENDING_SETUP.")
+        src_id, dst_id, item_vids = _preread_transfer_scope(shop, transfer_id)
+        branch_map = _lock_branches_and_assignments(shop, [src_id, dst_id])
+        dst_branch = branch_map[dst_id]
+        _assert_branch_manager(caller_org_mem, caller_shop_mem, dst_branch)
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.TRANSFER_RECEIVE, transfer_id, key, {}
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        variant_map = _lock_products_and_variants(shop, item_vids)
+        transfer = BranchTransfer.objects.select_for_update().get(shop=shop, pk=transfer_id)
+        items = list(BranchTransferItem.objects.select_for_update().filter(transfer=transfer).order_by("id"))
+
+        if transfer.status != TransferStatus.DISPATCHED:
+            raise ConflictError(f"Cannot receive transfer in '{transfer.status}' status.")
+        if dst_branch.status != BranchStatus.ACTIVE:
+            raise ValidationError(
+                {
+                    "destination_branch": (
+                        f"Destination branch is {dst_branch.status}. Use return or redirect recovery instead."
+                    )
+                }
+            )
+
+        inv_map = _lock_and_ensure_branch_inventories(
+            shop, [(dst_branch.id, it.variant_id) for it in items], create_missing=True
+        )
+        op = InventoryOperation.objects.create(
+            shop=shop,
+            branch=dst_branch,
+            operation_type=OperationType.TRANSFER_RECEIVE,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_200_OK,
+            reference_type="TRANSFER",
+            reference_id=transfer.id,
+            reference_code=transfer.transfer_number,
+            actor=actor,
+        )
+        for it in items:
+            inv = inv_map[(dst_branch.id, it.variant_id)]
+            before = inv.on_hand
+            after = before + it.quantity
+            inv.on_hand = after
+            inv.save(update_fields=["on_hand", "updated_at"])
+
+            StockMovement.objects.create(
+                shop=shop,
+                operation=op,
+                branch=dst_branch,
+                variant=variant_map[it.variant_id],
+                movement_type=MovementType.TRANSFER_IN,
+                quantity_delta=it.quantity,
+                before_on_hand=before,
+                after_on_hand=after,
+                reason_code=ReasonCode.BRANCH_TRANSFER,
+                reason=f"Transfer {transfer.transfer_number} received from {branch_map[src_id].code}",
+                reference_type="TRANSFER",
+                reference_id=transfer.id,
+                reference_code=transfer.transfer_number,
+                actor=actor,
+            )
+
+        transfer.status = TransferStatus.RECEIVED
+        transfer.received_branch = dst_branch
+        transfer.received_by = actor
+        transfer.received_at = timezone.now()
+        transfer.save(update_fields=["status", "received_branch", "received_by", "received_at", "updated_at"])
+
+        payload_out = serialize_transfer_dict(transfer, items=items)
+        InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
+        return payload_out, status.HTTP_200_OK
+
+
+def return_dispatched_transfer(shop_id, transfer_id, actor, validated_data, raw_header_key=None):
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    reason = (validated_data.get("reason") or "").strip()
+    if not reason:
+        raise ValidationError({"reason": "A non-empty reason is required to return a dispatched transfer."})
+    canonical_payload = {"reason": reason}
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if not _is_shop_wide_inventory_manager(caller_org_mem, caller_shop_mem):
+            raise PermissionDenied(
+                "Only Shop Owners, Organization Admins, or Shop-Wide Managers may recover dispatched transfers."
+            )
+
+        src_id, dst_id, item_vids = _preread_transfer_scope(shop, transfer_id)
+        branch_map = _lock_branches_and_assignments(shop, [src_id, dst_id])
+        src_branch = branch_map[src_id]
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.TRANSFER_RETURN, transfer_id, key, canonical_payload
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        variant_map = _lock_products_and_variants(shop, item_vids)
+        transfer = BranchTransfer.objects.select_for_update().get(shop=shop, pk=transfer_id)
+        items = list(BranchTransferItem.objects.select_for_update().filter(transfer=transfer).order_by("id"))
+
+        if transfer.status != TransferStatus.DISPATCHED:
+            raise ConflictError(f"Cannot return transfer in '{transfer.status}' status.")
+        if src_branch.status != BranchStatus.ACTIVE:
+            raise ValidationError({"source_branch": "Source branch must be ACTIVE to return stock to source."})
+
+        inv_map = _lock_and_ensure_branch_inventories(
+            shop, [(src_branch.id, it.variant_id) for it in items], create_missing=True
+        )
+        op = InventoryOperation.objects.create(
+            shop=shop,
+            branch=src_branch,
+            operation_type=OperationType.TRANSFER_RETURN,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_200_OK,
+            reference_type="TRANSFER_RETURN",
+            reference_id=transfer.id,
+            reference_code=transfer.transfer_number,
+            reason=reason,
+            actor=actor,
+        )
+        for it in items:
+            inv = inv_map[(src_branch.id, it.variant_id)]
+            before = inv.on_hand
+            after = before + it.quantity
+            inv.on_hand = after
+            inv.save(update_fields=["on_hand", "updated_at"])
+
+            StockMovement.objects.create(
+                shop=shop,
+                operation=op,
+                branch=src_branch,
+                variant=variant_map[it.variant_id],
+                movement_type=MovementType.TRANSFER_IN,
+                quantity_delta=it.quantity,
+                before_on_hand=before,
+                after_on_hand=after,
+                reason_code=ReasonCode.TRANSFER_RECOVERY,
+                reason=f"Returned transfer {transfer.transfer_number} to source: {reason}",
+                reference_type="TRANSFER_RETURN",
+                reference_id=transfer.id,
+                reference_code=transfer.transfer_number,
+                actor=actor,
+            )
+
+        transfer.status = TransferStatus.RETURNED
+        transfer.recovery_reason = reason
+        transfer.returned_by = actor
+        transfer.returned_at = timezone.now()
+        transfer.save(update_fields=["status", "recovery_reason", "returned_by", "returned_at", "updated_at"])
+
+        payload_out = serialize_transfer_dict(transfer, items=items)
+        InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
+        return payload_out, status.HTTP_200_OK
+
+
+def redirect_dispatched_transfer(shop_id, transfer_id, actor, validated_data, raw_header_key=None):
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    target_branch_id = _canon_uuid(validated_data["target_branch_id"])
+    reason = (validated_data.get("reason") or "").strip()
+    if not reason:
+        raise ValidationError({"reason": "A non-empty reason is required to redirect a dispatched transfer."})
+    canonical_payload = {"target_branch_id": target_branch_id, "reason": reason}
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if not _is_shop_wide_inventory_manager(caller_org_mem, caller_shop_mem):
+            raise PermissionDenied(
+                "Only Shop Owners, Organization Admins, or Shop-Wide Managers may redirect dispatched transfers."
+            )
+
+        src_id, dst_id, item_vids = _preread_transfer_scope(shop, transfer_id)
+        target_uuid = uuid.UUID(target_branch_id)
+        branch_map = _lock_branches_and_assignments(shop, [src_id, dst_id, target_uuid])
+        target_branch = branch_map[target_uuid]
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.TRANSFER_REDIRECT, transfer_id, key, canonical_payload
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        variant_map = _lock_products_and_variants(shop, item_vids)
+        transfer = BranchTransfer.objects.select_for_update().get(shop=shop, pk=transfer_id)
+        items = list(BranchTransferItem.objects.select_for_update().filter(transfer=transfer).order_by("id"))
+
+        if transfer.status != TransferStatus.DISPATCHED:
+            raise ConflictError(f"Cannot redirect transfer in '{transfer.status}' status.")
+        if target_branch.status != BranchStatus.ACTIVE:
+            raise ValidationError({"target_branch_id": "Redirect target branch must be ACTIVE."})
+
+        inv_map = _lock_and_ensure_branch_inventories(
+            shop, [(target_branch.id, it.variant_id) for it in items], create_missing=True
+        )
+        op = InventoryOperation.objects.create(
+            shop=shop,
+            branch=target_branch,
+            operation_type=OperationType.TRANSFER_REDIRECT,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_200_OK,
+            reference_type="TRANSFER_REDIRECT",
+            reference_id=transfer.id,
+            reference_code=transfer.transfer_number,
+            reason=reason,
+            actor=actor,
+        )
+        for it in items:
+            inv = inv_map[(target_branch.id, it.variant_id)]
+            before = inv.on_hand
+            after = before + it.quantity
+            inv.on_hand = after
+            inv.save(update_fields=["on_hand", "updated_at"])
+
+            StockMovement.objects.create(
+                shop=shop,
+                operation=op,
+                branch=target_branch,
+                variant=variant_map[it.variant_id],
+                movement_type=MovementType.TRANSFER_IN,
+                quantity_delta=it.quantity,
+                before_on_hand=before,
+                after_on_hand=after,
+                reason_code=ReasonCode.TRANSFER_RECOVERY,
+                reason=f"Redirected transfer {transfer.transfer_number} to {target_branch.code}: {reason}",
+                reference_type="TRANSFER_REDIRECT",
+                reference_id=transfer.id,
+                reference_code=transfer.transfer_number,
+                actor=actor,
+            )
+
+        transfer.status = TransferStatus.RECEIVED
+        transfer.received_branch = target_branch
+        transfer.recovery_reason = reason
+        transfer.received_by = actor
+        transfer.received_at = timezone.now()
+        transfer.save(
+            update_fields=[
+                "status",
+                "received_branch",
+                "recovery_reason",
+                "received_by",
+                "received_at",
+                "updated_at",
+            ]
+        )
+
+        payload_out = serialize_transfer_dict(transfer, items=items)
+        InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
+        return payload_out, status.HTTP_200_OK
+
+
+# =============================================================================
+# MOVEMENT REVERSAL SERVICE
+# =============================================================================
+
+
+def reverse_stock_movement(shop_id, movement_id, actor, validated_data, raw_header_key=None):
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    reason = (validated_data.get("reason") or "").strip()
+    if not reason:
+        raise ValidationError({"reason": "A non-empty reason is required to reverse a stock movement."})
+    canonical_payload = {"reason": reason}
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        mov_row = (
+            StockMovement.objects.filter(shop=shop, pk=movement_id)
+            .values("id", "branch_id", "variant_id", "movement_type", "quantity_delta")
+            .first()
+        )
+        if not mov_row:
+            raise ValidationError({"movement_id": "Stock movement not found in this shop."})
+
+        branch_map = _lock_branches_and_assignments(shop, [mov_row["branch_id"]])
+        branch = branch_map[mov_row["branch_id"]]
+        is_shop_wide = _assert_branch_manager(caller_org_mem, caller_shop_mem, branch)
+
+        if shop.status == ShopStatus.PENDING_SETUP:
+            if not is_shop_wide or mov_row["movement_type"] != MovementType.OPENING_STOCK:
+                raise PermissionDenied(
+                    "Only Shop-Wide Managers may reverse OPENING_STOCK during PENDING_SETUP."
+                )
+
+        if not is_shop_wide:
+            # BRANCH_MANAGER rules: ONLY branch-local ADJUSTMENT_IN/OUT on assigned ACTIVE branch
+            if branch.status != BranchStatus.ACTIVE:
+                raise PermissionDenied("Branch Managers cannot reverse movements on non-ACTIVE branches.")
+            if mov_row["movement_type"] not in (MovementType.ADJUSTMENT_IN, MovementType.ADJUSTMENT_OUT):
+                raise PermissionDenied("Branch Managers can only reverse branch-local stock adjustments.")
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.REVERSAL, movement_id, key, canonical_payload
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        if mov_row["movement_type"] in (
+            MovementType.TRANSFER_OUT,
+            MovementType.TRANSFER_IN,
+            MovementType.REVERSAL_IN,
+            MovementType.REVERSAL_OUT,
+        ):
+            raise ValidationError(
+                {"movement_id": f"Movements of type '{mov_row['movement_type']}' cannot be reversed directly."}
+            )
+
+        variant_map = _lock_products_and_variants(shop, [mov_row["variant_id"]])
+        variant = variant_map[mov_row["variant_id"]]
+
+        # Check duplicate reversal under locks
+        target_mv = StockMovement.objects.select_related("reversal_movement").get(shop=shop, pk=movement_id)
+        try:
+            _ = target_mv.reversal_movement
+            raise ConflictError("This stock movement has already been reversed.")
+        except StockMovement.DoesNotExist:
+            pass
+
+        inv_map = _lock_and_ensure_branch_inventories(shop, [(branch.id, variant.id)], create_missing=True)
+        inv = inv_map[(branch.id, variant.id)]
+        before = inv.on_hand
+        rev_delta = -target_mv.quantity_delta
+        after = before + rev_delta
+
+        if after < inv.reserved:
+            raise ValidationError(
+                {
+                    "movement_id": (
+                        f"Cannot reverse movement (+{target_mv.quantity_delta}): "
+                        f"only {inv.available} available units remain at branch {branch.code}."
+                    )
+                }
+            )
+
+        inv.on_hand = after
+        inv.save(update_fields=["on_hand", "updated_at"])
+
+        rev_type = MovementType.REVERSAL_IN if rev_delta > 0 else MovementType.REVERSAL_OUT
+        op = InventoryOperation.objects.create(
+            shop=shop,
+            branch=branch,
+            operation_type=OperationType.REVERSAL,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_201_CREATED,
+            reference_type="MOVEMENT_REVERSAL",
+            reference_id=target_mv.id,
+            reference_code=target_mv.reference_code,
+            reason=reason,
+            actor=actor,
+        )
+        rev_mv = StockMovement.objects.create(
+            shop=shop,
+            operation=op,
+            branch=branch,
+            variant=variant,
+            movement_type=rev_type,
+            quantity_delta=rev_delta,
+            before_on_hand=before,
+            after_on_hand=after,
+            reversed_movement=target_mv,
+            reason_code=ReasonCode.MOVEMENT_REVERSAL,
+            reason=reason,
+            reference_type="MOVEMENT_REVERSAL",
+            reference_id=target_mv.id,
+            reference_code=target_mv.reference_code,
+            actor=actor,
+        )
+        payload_out = serialize_operation_batch_dict(op, [rev_mv])
+        InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
+        return payload_out, status.HTTP_201_CREATED
