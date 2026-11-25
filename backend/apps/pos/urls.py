@@ -1,0 +1,66 @@
+from django.urls import path
+from .views import (
+    POSBranchCatalogLookupView,
+    POSBranchCheckoutView,
+    POSSaleCancelView,
+    POSSaleCompleteView,
+    POSSaleDetailView,
+    POSSaleListCreateView,
+    POSSalePaymentConfirmView,
+    POSSalePaymentCreateView,
+    POSSalePaymentFailView,
+    POSSaleReceiptView,
+)
+
+urlpatterns = [
+    path(
+        "<uuid:shop_id>/pos/branches/<uuid:branch_id>/catalog/",
+        POSBranchCatalogLookupView.as_view(),
+        name="pos-branch-catalog",
+    ),
+    path(
+        "<uuid:shop_id>/pos/branches/<uuid:branch_id>/checkout/",
+        POSBranchCheckoutView.as_view(),
+        name="pos-branch-checkout",
+    ),
+    path(
+        "<uuid:shop_id>/pos/sales/",
+        POSSaleListCreateView.as_view(),
+        name="pos-sales",
+    ),
+    path(
+        "<uuid:shop_id>/pos/sales/<uuid:sale_id>/",
+        POSSaleDetailView.as_view(),
+        name="pos-sale-detail",
+    ),
+    path(
+        "<uuid:shop_id>/pos/sales/<uuid:sale_id>/cancel/",
+        POSSaleCancelView.as_view(),
+        name="pos-sale-cancel",
+    ),
+    path(
+        "<uuid:shop_id>/pos/sales/<uuid:sale_id>/payments/",
+        POSSalePaymentCreateView.as_view(),
+        name="pos-sale-payments",
+    ),
+    path(
+        "<uuid:shop_id>/pos/sales/<uuid:sale_id>/payments/<uuid:payment_id>/confirm/",
+        POSSalePaymentConfirmView.as_view(),
+        name="pos-sale-payment-confirm",
+    ),
+    path(
+        "<uuid:shop_id>/pos/sales/<uuid:sale_id>/payments/<uuid:payment_id>/fail/",
+        POSSalePaymentFailView.as_view(),
+        name="pos-sale-payment-fail",
+    ),
+    path(
+        "<uuid:shop_id>/pos/sales/<uuid:sale_id>/complete/",
+        POSSaleCompleteView.as_view(),
+        name="pos-sale-complete",
+    ),
+    path(
+        "<uuid:shop_id>/pos/sales/<uuid:sale_id>/receipt/",
+        POSSaleReceiptView.as_view(),
+        name="pos-sale-receipt",
+    ),
+]

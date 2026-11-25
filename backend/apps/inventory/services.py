@@ -330,6 +330,15 @@ def _assert_branch_manager(caller_org_mem, caller_shop_mem, branch):
     raise PermissionDenied("You do not have inventory write permission for this branch.")
 
 
+def _assert_branch_pos_operator(caller_org_mem, caller_shop_mem, branch):
+    effective_role, is_shop_wide = get_effective_branch_role(caller_org_mem, caller_shop_mem, branch)
+    if is_shop_wide:
+        return True
+    if effective_role in (BranchRole.BRANCH_MANAGER, BranchRole.BRANCH_STAFF):
+        return False
+    raise PermissionDenied("You do not have POS operation permission for this branch.")
+
+
 def _lock_products_and_variants(shop, variant_ids):
     """Canonical Step 6: Lock target Products then ProductVariants in sorted ID order."""
     unique_vids = sorted({uuid.UUID(str(vid)) for vid in variant_ids})
@@ -1392,3 +1401,130 @@ def reverse_stock_movement(shop_id, movement_id, actor, validated_data, raw_head
         payload_out = serialize_operation_batch_dict(op, [rev_mv])
         InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
         return payload_out, status.HTTP_201_CREATED
+
+
+def record_sale_deduction(
+    shop_id,
+    branch_id,
+    actor,
+    validated_data,
+    raw_header_key=None,
+    reference_type="POS_SALE",
+    reference_id=None,
+):
+    """
+    Atomically deduct branch stock for a completed POS counter sale.
+    Validates branch POS operator permission, branch & product active status,
+    idempotency replay/conflict, and sufficient available inventory.
+    """
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    items = _validate_distinct_items(validated_data.get("items"))
+    reference_code = (validated_data.get("reference_code") or "").strip()
+    reason = (validated_data.get("reason") or "").strip()
+    norm_ref_type = (reference_type or "POS_SALE").strip().upper()
+    if not norm_ref_type or len(norm_ref_type) > 32:
+        raise ValidationError({"reference_type": "Invalid reference_type."})
+    norm_ref_id = uuid.UUID(str(reference_id)) if reference_id is not None else None
+
+    canonical_payload = {
+        "movement_type": MovementType.SALE_DEDUCTION,
+        "reference_code": reference_code,
+        "reason": reason,
+        "items": items,
+        "reference_type": norm_ref_type,
+        "reference_id": str(norm_ref_id) if norm_ref_id is not None else None,
+    }
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if shop.status != ShopStatus.ACTIVE:
+            raise ValidationError({"shop": "POS sale stock deductions require an ACTIVE shop."})
+
+        branch_map = _lock_branches_and_assignments(shop, [branch_id])
+        branch = branch_map[uuid.UUID(str(branch_id))]
+        _assert_branch_pos_operator(caller_org_mem, caller_shop_mem, branch)
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.SALE_DEDUCTION, branch.id, key, canonical_payload
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        if branch.status != BranchStatus.ACTIVE:
+            raise ValidationError({"branch": "POS sales require an ACTIVE branch."})
+
+        variant_map = _lock_products_and_variants(shop, [i["variant_id"] for i in items])
+        for i in items:
+            v = variant_map[uuid.UUID(i["variant_id"])]
+            if not v.is_active or v.product.status != ProductStatus.ACTIVE:
+                raise ValidationError(
+                    {"items": f"SKU '{v.sku}' must belong to an ACTIVE product and active variant."}
+                )
+
+        inv_map = _lock_and_ensure_branch_inventories(
+            shop, [(branch.id, uuid.UUID(i["variant_id"])) for i in items], create_missing=False
+        )
+        for i in items:
+            vid = uuid.UUID(i["variant_id"])
+            v = variant_map[vid]
+            inv = inv_map.get((branch.id, vid))
+            avail = inv.available if inv else 0
+            if avail < i["quantity"]:
+                raise ValidationError(
+                    {
+                        "items": (
+                            f"Insufficient available stock for SKU '{v.sku}' at branch {branch.code}: "
+                            f"requested {i['quantity']}, available {avail}."
+                        )
+                    }
+                )
+
+        op = InventoryOperation(
+            shop=shop,
+            branch=branch,
+            operation_type=OperationType.SALE_DEDUCTION,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_201_CREATED,
+            reference_type=norm_ref_type,
+            reference_id=norm_ref_id,
+            reference_code=reference_code,
+            reason=reason,
+            actor=actor,
+        )
+        op_id = op.id
+        op.save()
+
+        final_reason = reason or f"POS sale deduction {reference_code}".strip()
+        created_movements = []
+        for i in items:
+            vid = uuid.UUID(i["variant_id"])
+            qty = i["quantity"]
+            inv = inv_map[(branch.id, vid)]
+            before = inv.on_hand
+            after = before - qty
+            inv.on_hand = after
+            inv.save(update_fields=["on_hand", "updated_at"])
+
+            mv = StockMovement.objects.create(
+                shop=shop,
+                operation=op,
+                branch=branch,
+                variant=variant_map[vid],
+                movement_type=MovementType.SALE_DEDUCTION,
+                quantity_delta=-qty,
+                before_on_hand=before,
+                after_on_hand=after,
+                reason_code="",
+                reason=final_reason,
+                reference_type=norm_ref_type,
+                reference_id=norm_ref_id or op_id,
+                reference_code=reference_code,
+                actor=actor,
+            )
+            created_movements.append(mv)
+
+        payload_out = serialize_operation_batch_dict(op, created_movements)
+        InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
+        return payload_out, status.HTTP_201_CREATED
+

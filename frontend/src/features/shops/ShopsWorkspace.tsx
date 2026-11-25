@@ -17,6 +17,7 @@ import { useAuthStore } from '../auth/useAuthStore';
 import { CatalogWorkspace } from '../catalog/CatalogWorkspace';
 import { InventoryWorkspace } from '../inventory/InventoryWorkspace';
 import { PurchasingWorkspace } from '../purchasing/PurchasingWorkspace';
+import { POSWorkspace } from '../pos/POSWorkspace';
 import { useShopStore } from './useShopStore';
 import {
   Branch,
@@ -53,7 +54,7 @@ export const ShopsWorkspace: React.FC = () => {
   const [orgMembers, setOrgMembers] = useState<OrganizationMember[]>([]);
   const [shopMembers, setShopMembers] = useState<ShopMembership[]>([]);
   const [branchStaff, setBranchStaff] = useState<BranchAssignment[]>([]);
-  const [activeTab, setActiveTab] = useState<'overview' | 'branches' | 'staff' | 'catalog' | 'inventory' | 'purchasing'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'branches' | 'staff' | 'catalog' | 'inventory' | 'purchasing' | 'pos'>('overview');
   const [isLoadingShops, setIsLoadingShops] = useState(false);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -364,6 +365,23 @@ export const ShopsWorkspace: React.FC = () => {
     activeBranch && isShopOperational && (isShopWideManager || isCurrentBranchManager)
   );
 
+  const isAllBranchesShopStaff =
+    activeShop?.my_shop_role === 'SHOP_STAFF' && activeShop?.my_shop_scope === 'ALL_BRANCHES';
+  const canOperateCurrentBranchPOS = Boolean(
+    activeShop?.status === 'ACTIVE' &&
+      activeBranch?.status === 'ACTIVE' &&
+      (isShopWideManager ||
+        isAllBranchesShopStaff ||
+        (branchStaff.some(
+          (ba) =>
+            ba.user_id === user?.id &&
+            ba.status === 'ACTIVE' &&
+            (ba.role === 'BRANCH_MANAGER' || ba.role === 'BRANCH_STAFF')
+        ) &&
+          (activeShop?.my_shop_role === 'SHOP_MANAGER' ||
+            activeShop?.my_shop_role === 'SHOP_STAFF')))
+  );
+
   // Assignable role lists gated by caller privilege tier
   const assignableShopRoles: ShopRole[] = isOwnerTier
     ? ['SHOP_STAFF', 'SHOP_VIEWER', 'SHOP_MANAGER', 'SHOP_OWNER']
@@ -536,7 +554,7 @@ export const ShopsWorkspace: React.FC = () => {
             </div>
 
             <div className="flex items-center space-x-2">
-              {(['overview', 'branches', 'staff', 'catalog', 'inventory', 'purchasing'] as const).map((tab) => (
+              {(['overview', 'branches', 'staff', 'catalog', 'inventory', 'purchasing', 'pos'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -547,7 +565,7 @@ export const ShopsWorkspace: React.FC = () => {
                       : 'text-gray-600 hover:bg-gray-100'
                   }`}
                 >
-                  {tab}
+                  {tab === 'pos' ? 'POS' : tab}
                 </button>
               ))}
             </div>
@@ -929,6 +947,16 @@ export const ShopsWorkspace: React.FC = () => {
               activeBranch={activeBranch}
               isShopWideManager={isShopWideManager}
               isCurrentBranchManager={isCurrentBranchManager}
+            />
+          )}
+
+          {activeTab === 'pos' && (
+            <POSWorkspace
+              shop={activeShop}
+              branches={branches}
+              activeBranch={activeBranch}
+              canOperatePOS={canOperateCurrentBranchPOS}
+              onSelectBranch={setActiveBranch}
             />
           )}
         </div>
