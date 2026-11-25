@@ -21,6 +21,7 @@ class POSActionReasonSerializer(serializers.Serializer):
 class POSDraftCreateSerializer(serializers.Serializer):
     idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True)
     branch_id = serializers.UUIDField()
+    customer_id = serializers.UUIDField(required=False, allow_null=True)
     customer_name = serializers.CharField(max_length=120, required=False, allow_blank=True, default="")
     customer_phone = serializers.CharField(max_length=30, required=False, allow_blank=True, default="")
     notes = serializers.CharField(max_length=1000, required=False, allow_blank=True, default="")
@@ -29,6 +30,7 @@ class POSDraftCreateSerializer(serializers.Serializer):
 
 class POSDraftUpdateSerializer(serializers.Serializer):
     idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True)
+    customer_id = serializers.UUIDField(required=False, allow_null=True)
     customer_name = serializers.CharField(max_length=120, required=False, allow_blank=True)
     customer_phone = serializers.CharField(max_length=30, required=False, allow_blank=True)
     notes = serializers.CharField(max_length=1000, required=False, allow_blank=True)
@@ -69,6 +71,7 @@ class POSCheckoutPaymentInputSerializer(serializers.Serializer):
 
 class POSCheckoutSerializer(serializers.Serializer):
     idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True)
+    customer_id = serializers.UUIDField(required=False, allow_null=True)
     customer_name = serializers.CharField(max_length=120, required=False, allow_blank=True, default="")
     customer_phone = serializers.CharField(max_length=30, required=False, allow_blank=True, default="")
     notes = serializers.CharField(max_length=1000, required=False, allow_blank=True, default="")
@@ -92,16 +95,18 @@ class POSReturnDraftCreateSerializer(serializers.Serializer):
     original_sale_id = serializers.UUIDField()
     override_return_window = serializers.BooleanField(required=False, default=False)
     window_override_reason = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
+    customer_id = serializers.UUIDField(required=False, allow_null=True)
     customer_name = serializers.CharField(max_length=120, required=False, allow_blank=True, default="")
     customer_phone = serializers.CharField(max_length=30, required=False, allow_blank=True, default="")
     return_reason = serializers.CharField(max_length=1000, required=False, allow_blank=True, default="")
     notes = serializers.CharField(max_length=1000, required=False, allow_blank=True, default="")
-    items = POSReturnItemInputSerializer(many=True, min_length=1, max_length=200, required=False)
+    items = POSReturnItemInputSerializer(many=True, min_length=1, max_length=200)
 
 
 class POSReturnDraftUpdateSerializer(serializers.Serializer):
     idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True)
     branch_id = serializers.UUIDField(required=False)
+    customer_id = serializers.UUIDField(required=False, allow_null=True)
     customer_name = serializers.CharField(max_length=120, required=False, allow_blank=True)
     customer_phone = serializers.CharField(max_length=30, required=False, allow_blank=True)
     return_reason = serializers.CharField(max_length=1000, required=False, allow_blank=True)

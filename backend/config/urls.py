@@ -14,6 +14,7 @@ urlpatterns = [
     path('api/v1/shops/', include('apps.inventory.urls')),
     path('api/v1/shops/', include('apps.purchasing.urls')),
     path('api/v1/shops/', include('apps.pos.urls')),
+    path('api/v1/shops/', include('apps.customers.urls')),
 ]
 
 if settings.DEBUG:

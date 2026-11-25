@@ -82,6 +82,8 @@ export interface POSSale {
   tax_disclaimer: string;
   reconciliation_required: boolean;
   reconciliation_reason: string;
+  customer_id: string | null;
+  customer_code: string;
   customer_name: string;
   customer_phone: string;
   notes: string;
@@ -132,6 +134,8 @@ export interface POSReceipt {
   };
   cashier_email: string;
   completed_by_email: string | null;
+  customer_id: string | null;
+  customer_code: string;
   customer_name: string;
   customer_phone: string;
   subtotal_amount: string;
@@ -301,6 +305,8 @@ export interface POSReturn {
   window_override_reason: string;
   reconciliation_required: boolean;
   reconciliation_reason: string;
+  customer_id: string | null;
+  customer_code: string;
   customer_name: string;
   customer_phone: string;
   return_reason: string;
@@ -366,6 +372,8 @@ export interface POSSaleReturnEligibility {
   eligible_until: string | null;
   is_within_return_window: boolean;
   requires_manager_window_override: boolean;
+  customer_id: string | null;
+  customer_code: string;
   customer_name: string;
   customer_phone: string;
   total_remaining_returnable_quantity: number;
@@ -409,6 +417,8 @@ export interface POSReturnReceipt {
   created_by_email: string;
   approved_by_email: string | null;
   completed_by_email: string | null;
+  customer_id: string | null;
+  customer_code: string;
   customer_name: string;
   customer_phone: string;
   return_reason: string;

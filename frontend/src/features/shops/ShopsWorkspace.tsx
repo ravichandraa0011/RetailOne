@@ -18,6 +18,7 @@ import { CatalogWorkspace } from '../catalog/CatalogWorkspace';
 import { InventoryWorkspace } from '../inventory/InventoryWorkspace';
 import { PurchasingWorkspace } from '../purchasing/PurchasingWorkspace';
 import { POSWorkspace } from '../pos/POSWorkspace';
+import { CustomersWorkspace } from '../customers/CustomersWorkspace';
 import { useShopStore } from './useShopStore';
 import {
   Branch,
@@ -54,7 +55,7 @@ export const ShopsWorkspace: React.FC = () => {
   const [orgMembers, setOrgMembers] = useState<OrganizationMember[]>([]);
   const [shopMembers, setShopMembers] = useState<ShopMembership[]>([]);
   const [branchStaff, setBranchStaff] = useState<BranchAssignment[]>([]);
-  const [activeTab, setActiveTab] = useState<'overview' | 'branches' | 'staff' | 'catalog' | 'inventory' | 'purchasing' | 'pos'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'branches' | 'staff' | 'catalog' | 'inventory' | 'purchasing' | 'pos' | 'customers'>('overview');
   const [isLoadingShops, setIsLoadingShops] = useState(false);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -553,8 +554,8 @@ export const ShopsWorkspace: React.FC = () => {
               </p>
             </div>
 
-            <div className="flex items-center space-x-2">
-              {(['overview', 'branches', 'staff', 'catalog', 'inventory', 'purchasing', 'pos'] as const).map((tab) => (
+            <div className="flex flex-wrap items-center gap-2">
+              {(['overview', 'branches', 'staff', 'catalog', 'inventory', 'purchasing', 'pos', 'customers'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -958,6 +959,21 @@ export const ShopsWorkspace: React.FC = () => {
               canOperatePOS={canOperateCurrentBranchPOS}
               isCurrentBranchManager={isShopWideManager || isCurrentBranchManager}
               onSelectBranch={setActiveBranch}
+            />
+          )}
+
+          {activeTab === 'customers' && (
+            <CustomersWorkspace
+              shop={activeShop}
+              branches={branches}
+              activeBranch={activeBranch}
+              canOperateCustomers={Boolean(
+                activeShop.status === 'ACTIVE' &&
+                  (isShopWideManager ||
+                    isAllBranchesShopStaff ||
+                    canOperateCurrentBranchPOS)
+              )}
+              isCustomerManager={Boolean(isShopWideManager || isCurrentBranchManager)}
             />
           )}
         </div>

@@ -9,6 +9,7 @@ from rest_framework import status
 from rest_framework.exceptions import ValidationError
 
 from apps.catalog.models import ProductStatus
+from apps.customers import services as customer_services
 from apps.inventory import services as inv_services
 from apps.shops.models import BranchStatus, ShopStatus
 
@@ -340,6 +341,8 @@ def serialize_return_dict(pos_return: POSReturn, include_logs=True) -> dict:
         "window_override_reason": pos_return.window_override_reason,
         "reconciliation_required": pos_return.reconciliation_required,
         "reconciliation_reason": pos_return.reconciliation_reason,
+        "customer_id": str(pos_return.customer_id) if pos_return.customer_id else None,
+        "customer_code": pos_return.customer.customer_code if pos_return.customer_id else "",
         "customer_name": pos_return.customer_name,
         "customer_phone": pos_return.customer_phone,
         "return_reason": pos_return.return_reason,
@@ -422,6 +425,8 @@ def serialize_return_receipt_dict(pos_return: POSReturn) -> dict:
         "created_by_email": pos_return.created_by.email,
         "approved_by_email": pos_return.approved_by.email if pos_return.approved_by else None,
         "completed_by_email": pos_return.completed_by.email if pos_return.completed_by else None,
+        "customer_id": str(pos_return.customer_id) if pos_return.customer_id else None,
+        "customer_code": pos_return.customer.customer_code if pos_return.customer_id else "",
         "customer_name": pos_return.customer_name,
         "customer_phone": pos_return.customer_phone,
         "return_reason": pos_return.return_reason,
@@ -592,6 +597,8 @@ def get_sale_return_eligibility(shop, branch, sale: POSSale) -> dict:
         "eligible_until": eligible_until.isoformat() if eligible_until else None,
         "is_within_return_window": is_within_window,
         "requires_manager_window_override": not is_within_window,
+        "customer_id": str(sale.customer_id) if sale.customer_id else None,
+        "customer_code": sale.customer.customer_code if sale.customer_id else "",
         "customer_name": sale.customer_name,
         "customer_phone": sale.customer_phone,
         "total_remaining_returnable_quantity": total_remaining_qty,
@@ -612,6 +619,8 @@ def create_draft_return(shop_id, branch_id, actor, validated_data, raw_header_ke
     override_reason = (validated_data.get("window_override_reason") or "").strip()
     return_reason = (validated_data.get("return_reason") or "").strip()
     notes = (validated_data.get("notes") or "").strip()
+    raw_customer_id = validated_data.get("customer_id")
+    explicit_customer_uuid = uuid.UUID(str(raw_customer_id)) if raw_customer_id else None
     raw_customer_name = (validated_data.get("customer_name") or "").strip()
     raw_customer_phone = (validated_data.get("customer_phone") or "").strip()
 
@@ -625,6 +634,8 @@ def create_draft_return(shop_id, branch_id, actor, validated_data, raw_header_ke
         "notes": notes,
         "items": items,
     }
+    if explicit_customer_uuid is not None:
+        canonical_payload["customer_id"] = str(explicit_customer_uuid)
 
     with transaction.atomic():
         _, caller_org_mem, shop, caller_shop_mem = inv_services._lock_shop_context(shop_id, actor)
@@ -715,6 +726,14 @@ def create_draft_return(shop_id, branch_id, actor, validated_data, raw_header_ke
             subtotal += line_refund
             resolved_lines.append((si, row["quantity"], line_refund))
 
+        linked_customer = None
+        if explicit_customer_uuid is not None:
+            linked_customer = customer_services.resolve_shop_customer_for_pos(
+                shop, explicit_customer_uuid, require_active=True
+            )
+        elif sale.customer_id is not None:
+            linked_customer = sale.customer
+
         return_number = _allocate_return_number(shop)
         pos_return = POSReturn.objects.create(
             shop=shop,
@@ -734,8 +753,9 @@ def create_draft_return(shop_id, branch_id, actor, validated_data, raw_header_ke
             restock_total_quantity=0,
             window_override_used=override_window,
             window_override_reason=override_reason if override_window else "",
-            customer_name=raw_customer_name or sale.customer_name,
-            customer_phone=raw_customer_phone or sale.customer_phone,
+            customer=linked_customer,
+            customer_name=raw_customer_name or sale.customer_name or (linked_customer.full_name if linked_customer else ""),
+            customer_phone=raw_customer_phone or sale.customer_phone or (linked_customer.phone if linked_customer else ""),
             return_reason=return_reason,
             notes=notes,
             created_by=actor,
@@ -786,6 +806,7 @@ def update_draft_return(shop_id, branch_id, return_id, actor, validated_data, ra
     has_items = raw_items is not None
     items = _validate_and_normalize_return_items(raw_items) if has_items else None
     ret_uuid = uuid.UUID(str(return_id))
+    has_customer_id = "customer_id" in validated_data
     has_customer_name = "customer_name" in validated_data
     has_customer_phone = "customer_phone" in validated_data
     has_return_reason = "return_reason" in validated_data
@@ -799,6 +820,9 @@ def update_draft_return(shop_id, branch_id, return_id, actor, validated_data, ra
         "notes": (validated_data.get("notes") or "").strip() if has_notes else None,
         "items": items,
     }
+    if has_customer_id:
+        raw_cid = validated_data.get("customer_id")
+        canonical_payload["customer_id"] = str(uuid.UUID(str(raw_cid))) if raw_cid else None
 
     with transaction.atomic():
         _, caller_org_mem, shop, caller_shop_mem = inv_services._lock_shop_context(shop_id, actor)
@@ -887,9 +911,25 @@ def update_draft_return(shop_id, branch_id, return_id, actor, validated_data, ra
                 )
 
             pos_return.return_subtotal_amount = subtotal
-        if has_customer_name:
+        if has_customer_id:
+            cid = canonical_payload["customer_id"]
+            if cid is None:
+                pos_return.customer = None
+            else:
+                cust = customer_services.resolve_shop_customer_for_pos(shop, cid, require_active=True)
+                pos_return.customer = cust
+                if not has_customer_name or not (validated_data.get("customer_name") or "").strip():
+                    pos_return.customer_name = cust.full_name
+                if not has_customer_phone or not (validated_data.get("customer_phone") or "").strip():
+                    pos_return.customer_phone = cust.phone
+
+        if has_customer_name and (
+            (validated_data.get("customer_name") or "").strip() or pos_return.customer_id is None
+        ):
             pos_return.customer_name = (validated_data.get("customer_name") or "").strip() or sale.customer_name
-        if has_customer_phone:
+        if has_customer_phone and (
+            (validated_data.get("customer_phone") or "").strip() or pos_return.customer_id is None
+        ):
             pos_return.customer_phone = (validated_data.get("customer_phone") or "").strip() or sale.customer_phone
         if has_return_reason:
             pos_return.return_reason = (validated_data.get("return_reason") or "").strip()

@@ -34,7 +34,7 @@ from .serializers import (
 def _get_scoped_sale_queryset(request):
     permitted = get_permitted_branch_ids(request.shop, request.org_membership, request.shop_membership)
     qs = POSSale.objects.filter(shop=request.shop).select_related(
-        "shop", "branch", "cashier", "completed_by", "cancelled_by"
+        "shop", "branch", "customer", "cashier", "completed_by", "cancelled_by"
     ).prefetch_related("items__variant", "payments__recorded_by", "payments__confirmed_by")
     if permitted is not None:
         qs = qs.filter(branch_id__in=permitted)

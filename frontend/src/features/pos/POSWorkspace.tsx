@@ -19,6 +19,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiClient } from '../../services/api';
+import { CustomerSummary } from '../customers/types';
 import { Branch, Shop } from '../shops/types';
 import { POSReturnsPanel } from './POSReturnsPanel';
 import {
@@ -110,6 +111,19 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
   );
 
   useEffect(() => {
+    setCustomerId(null);
+    setSelectedCustomerCode('');
+    setCustomerName('');
+    setCustomerPhone('');
+    setCustomerLookupQuery('');
+    setCustomerResults([]);
+    setShowQuickCustomer(false);
+    setActiveDraft(null);
+    setCart([]);
+    setReturnSaleIdPrefill(null);
+  }, [shop.id]);
+
+  useEffect(() => {
     if (activeBranch && activeBranch.status === 'ACTIVE') {
       setSelectedBranchId(activeBranch.id);
     } else if (!activeBranches.some((b) => b.id === selectedBranchId)) {
@@ -135,9 +149,18 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
   // Local Cart + Active Draft state
   const [cart, setCart] = useState<LocalCartLine[]>([]);
   const [activeDraft, setActiveDraft] = useState<POSSale | null>(null);
+  const [customerId, setCustomerId] = useState<string | null>(null);
+  const [selectedCustomerCode, setSelectedCustomerCode] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [saleNotes, setSaleNotes] = useState('');
+  const [customerLookupQuery, setCustomerLookupQuery] = useState('');
+  const [customerResults, setCustomerResults] = useState<CustomerSummary[]>([]);
+  const [customerSearching, setCustomerSearching] = useState(false);
+  const [showQuickCustomer, setShowQuickCustomer] = useState(false);
+  const [quickCustName, setQuickCustName] = useState('');
+  const [quickCustPhone, setQuickCustPhone] = useState('');
+  const [quickCustEmail, setQuickCustEmail] = useState('');
 
   // Payment form state
   const [paymentMethod, setPaymentMethod] = useState<POSPaymentMethod>('CASH');
@@ -276,8 +299,13 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
   const resetRegister = () => {
     setCart([]);
     setActiveDraft(null);
+    setCustomerId(null);
+    setSelectedCustomerCode('');
     setCustomerName('');
     setCustomerPhone('');
+    setCustomerLookupQuery('');
+    setCustomerResults([]);
+    setShowQuickCustomer(false);
     setSaleNotes('');
     setTenderedAmount('');
     setExternalConfirmed(false);
@@ -287,6 +315,8 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
 
   const syncDraftFromResponse = (sale: POSSale) => {
     setActiveDraft(sale);
+    setCustomerId(sale.customer_id || null);
+    setSelectedCustomerCode(sale.customer_code || '');
     setCustomerName(sale.customer_name || '');
     setCustomerPhone(sale.customer_phone || '');
     setSaleNotes(sale.notes || '');
@@ -306,6 +336,69 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
     );
   };
 
+  const handleSearchCustomers = async (q: string) => {
+    setCustomerLookupQuery(q);
+    const trimmed = q.trim();
+    if (!trimmed) {
+      setCustomerResults([]);
+      return;
+    }
+    setCustomerSearching(true);
+    try {
+      const res = await apiClient.get<PaginatedResponse<CustomerSummary>>(
+        `/api/v1/shops/${shop.id}/customers/`,
+        { params: { status: 'ACTIVE', search: trimmed } }
+      );
+      setCustomerResults(res.data.results || []);
+    } catch {
+      setCustomerResults([]);
+    } finally {
+      setCustomerSearching(false);
+    }
+  };
+
+  const handleSelectCustomer = (cust: CustomerSummary) => {
+    setCustomerId(cust.id);
+    setSelectedCustomerCode(cust.customer_code);
+    setCustomerName(cust.full_name);
+    setCustomerPhone(cust.phone);
+    setCustomerResults([]);
+    setCustomerLookupQuery('');
+  };
+
+  const handleClearCustomer = () => {
+    setCustomerId(null);
+    setSelectedCustomerCode('');
+  };
+
+  const handleQuickCreateCustomer = async () => {
+    if (!quickCustName.trim() || isBusy) return;
+    setError(null);
+    setIsBusy(true);
+    try {
+      const res = await apiClient.post<CustomerSummary>(
+        `/api/v1/shops/${shop.id}/customers/`,
+        {
+          full_name: quickCustName.trim(),
+          phone: quickCustPhone.trim(),
+          email: quickCustEmail.trim(),
+          home_branch_id: currentBranch?.id || null,
+        },
+        { headers: { 'Idempotency-Key': makeIdempotencyKey() } }
+      );
+      handleSelectCustomer(res.data);
+      setQuickCustName('');
+      setQuickCustPhone('');
+      setQuickCustEmail('');
+      setShowQuickCustomer(false);
+      setNotice(`Linked new customer ${res.data.customer_code} · ${res.data.full_name}`);
+    } catch (err) {
+      setError(extractErr(err, 'Unable to create customer profile.'));
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   const handleSaveOrUpdateDraft = async (): Promise<POSSale | null> => {
     if (!currentBranch || cart.length === 0) return null;
     setError(null);
@@ -313,6 +406,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
     try {
       const payload = {
         branch_id: currentBranch.id,
+        customer_id: customerId,
         customer_name: customerName,
         customer_phone: customerPhone,
         notes: saleNotes,
@@ -363,6 +457,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
       const res = await apiClient.post<{ sale: POSSale; receipt: POSReceipt }>(
         `/api/v1/shops/${shop.id}/pos/branches/${currentBranch.id}/checkout/`,
         {
+          customer_id: customerId || undefined,
           customer_name: customerName,
           customer_phone: customerPhone,
           notes: saleNotes,
@@ -808,21 +903,115 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                type="text"
-                value={customerName}
-                onChange={(e) => setCustomerName(e.target.value)}
-                placeholder="Customer name (optional)"
-                className="px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg"
-              />
-              <input
-                type="text"
-                value={customerPhone}
-                onChange={(e) => setCustomerPhone(e.target.value)}
-                placeholder="Phone (optional)"
-                className="px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg"
-              />
+            <div className="space-y-2 border border-gray-200 rounded-lg p-2.5 bg-gray-50">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-gray-700">
+                  Customer Profile {customerId ? `(${selectedCustomerCode})` : '(Walk-In / Optional)'}
+                </span>
+                <div className="flex items-center gap-2">
+                  {customerId && (
+                    <button
+                      type="button"
+                      onClick={handleClearCustomer}
+                      className="text-[11px] text-red-600 hover:underline"
+                    >
+                      Clear Link
+                    </button>
+                  )}
+                  {canOperatePOS && (
+                    <button
+                      type="button"
+                      onClick={() => setShowQuickCustomer((v) => !v)}
+                      className="text-[11px] text-brand-700 hover:underline"
+                    >
+                      {showQuickCustomer ? 'Close Quick Add' : '+ Quick Add Customer'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="relative">
+                <input
+                  type="text"
+                  value={customerLookupQuery}
+                  onChange={(e) => handleSearchCustomers(e.target.value)}
+                  placeholder="Lookup saved customer by name, phone, CUS-#..."
+                  className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white"
+                />
+                {customerSearching && (
+                  <span className="absolute right-2.5 top-1.5 text-[11px] text-gray-400">
+                    Searching...
+                  </span>
+                )}
+                {customerResults.length > 0 && (
+                  <div className="mt-1 border border-gray-200 rounded-lg bg-white divide-y divide-gray-100 max-h-32 overflow-y-auto shadow-sm">
+                    {customerResults.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => handleSelectCustomer(c)}
+                        className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-brand-50 flex justify-between"
+                      >
+                        <span>
+                          <strong>{c.full_name}</strong> ({c.customer_code})
+                        </span>
+                        <span className="text-gray-500">{c.phone || c.email}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {showQuickCustomer && (
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-1.5 pt-1 text-xs">
+                  <input
+                    type="text"
+                    value={quickCustName}
+                    onChange={(e) => setQuickCustName(e.target.value)}
+                    placeholder="Full name *"
+                    className="px-2 py-1 border border-gray-300 rounded bg-white"
+                  />
+                  <input
+                    type="text"
+                    value={quickCustPhone}
+                    onChange={(e) => setQuickCustPhone(e.target.value)}
+                    placeholder="Phone"
+                    className="px-2 py-1 border border-gray-300 rounded bg-white"
+                  />
+                  <input
+                    type="email"
+                    value={quickCustEmail}
+                    onChange={(e) => setQuickCustEmail(e.target.value)}
+                    placeholder="Email"
+                    className="px-2 py-1 border border-gray-300 rounded bg-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={isBusy || !quickCustName.trim()}
+                    onClick={handleQuickCreateCustomer}
+                    className="px-2 py-1 bg-brand-600 text-white rounded font-medium disabled:opacity-50"
+                  >
+                    Save &amp; Link
+                  </button>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  placeholder="Customer name (optional)"
+                  className="px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white"
+                />
+                <input
+                  type="text"
+                  value={customerPhone}
+                  onChange={(e) => setCustomerPhone(e.target.value)}
+                  placeholder="Phone (optional)"
+                  className="px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white"
+                />
+              </div>
             </div>
 
             {cart.length === 0 ? (
@@ -1308,7 +1497,10 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
               {receiptModal.customer_name && (
                 <div className="flex justify-between">
                   <span>Customer</span>
-                  <span>{receiptModal.customer_name}</span>
+                  <span>
+                    {receiptModal.customer_name}
+                    {receiptModal.customer_code ? ` (${receiptModal.customer_code})` : ''}
+                  </span>
                 </div>
               )}
             </div>

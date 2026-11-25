@@ -7,15 +7,20 @@ from rest_framework import status
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
 from apps.catalog.models import ProductStatus, ProductVariant
+from apps.customers import services as customer_services
 from apps.inventory import services as inv_services
 from apps.inventory.models import BranchInventory, InventoryOperation
-from apps.shops.models import BranchStatus, ShopStatus
+from apps.inventory.permissions import get_permitted_branch_ids
+from apps.shops.models import Branch, BranchStatus, ShopStatus
+from apps.shops.permissions import get_effective_branch_role
 from .models import (
     POSOperation,
     POSOperationType,
     POSPayment,
     POSPaymentMethod,
     POSPaymentStatus,
+    POSReturn,
+    POSReturnStatus,
     POSSale,
     POSSaleItem,
     POSSaleStatus,
@@ -242,6 +247,8 @@ def serialize_sale_dict(sale: POSSale, items=None, payments=None) -> dict:
         "tax_disclaimer": TAX_DISCLAIMER_TEXT,
         "reconciliation_required": sale.reconciliation_required,
         "reconciliation_reason": sale.reconciliation_reason,
+        "customer_id": str(sale.customer_id) if sale.customer_id else None,
+        "customer_code": sale.customer.customer_code if sale.customer_id else "",
         "customer_name": sale.customer_name,
         "customer_phone": sale.customer_phone,
         "notes": sale.notes,
@@ -302,6 +309,8 @@ def serialize_receipt_dict(sale: POSSale) -> dict:
         },
         "cashier_email": sale.cashier.email,
         "completed_by_email": sale.completed_by.email if sale.completed_by else None,
+        "customer_id": str(sale.customer_id) if sale.customer_id else None,
+        "customer_code": sale.customer.customer_code if sale.customer_id else "",
         "customer_name": sale.customer_name,
         "customer_phone": sale.customer_phone,
         "subtotal_amount": f"{sale.subtotal_amount:.2f}",
@@ -531,6 +540,8 @@ def _validate_and_prepare_payment_attrs(sale: POSSale, payment_method: str, amou
 def create_draft_sale(shop_id, actor, validated_data, raw_header_key=None):
     key = _resolve_optional_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
     branch_id = uuid.UUID(str(validated_data["branch_id"]))
+    raw_customer_id = validated_data.get("customer_id")
+    customer_uuid = uuid.UUID(str(raw_customer_id)) if raw_customer_id else None
     customer_name = (validated_data.get("customer_name") or "").strip()
     customer_phone = (validated_data.get("customer_phone") or "").strip()
     notes = (validated_data.get("notes") or "").strip()
@@ -546,6 +557,8 @@ def create_draft_sale(shop_id, actor, validated_data, raw_header_key=None):
         "notes": notes,
         "items": canon_items,
     }
+    if customer_uuid is not None:
+        canonical_payload["customer_id"] = str(customer_uuid)
 
     with transaction.atomic():
         _, caller_org_mem, shop, caller_shop_mem = inv_services._lock_shop_context(shop_id, actor)
@@ -563,6 +576,14 @@ def create_draft_sale(shop_id, actor, validated_data, raw_header_key=None):
         )
         if is_replay:
             return replay_payload, replay_status
+
+        customer = (
+            customer_services.resolve_shop_customer_for_pos(shop, customer_uuid, require_active=True)
+            if customer_uuid is not None
+            else None
+        )
+        final_customer_name = customer_name or (customer.full_name if customer else "")
+        final_customer_phone = customer_phone or (customer.phone if customer else "")
 
         resolved_items, _, subtotal = _validate_and_resolve_items(shop, validated_data.get("items"))
         if subtotal <= ZERO_MONEY:
@@ -583,8 +604,9 @@ def create_draft_sale(shop_id, actor, validated_data, raw_header_key=None):
             confirmed_paid_amount=ZERO_MONEY,
             cash_change_given=ZERO_MONEY,
             tax_configured=False,
-            customer_name=customer_name,
-            customer_phone=customer_phone,
+            customer=customer,
+            customer_name=final_customer_name,
+            customer_phone=final_customer_phone,
             notes=notes,
             cashier=actor,
         )
@@ -640,6 +662,9 @@ def update_draft_sale(shop_id, sale_id, actor, validated_data, raw_header_key=No
         ).get(shop=shop, pk=sale_id)
 
         canonical_payload = {}
+        if "customer_id" in validated_data:
+            raw_cid = validated_data.get("customer_id")
+            canonical_payload["customer_id"] = str(uuid.UUID(str(raw_cid))) if raw_cid else None
         if "customer_name" in validated_data:
             canonical_payload["customer_name"] = (validated_data["customer_name"] or "").strip()
         if "customer_phone" in validated_data:
@@ -694,9 +719,25 @@ def update_draft_sale(shop_id, sale_id, actor, validated_data, raw_header_key=No
             sale.tax_amount = ZERO_MONEY
             sale.total_amount = subtotal
 
-        if "customer_name" in validated_data:
+        if "customer_id" in canonical_payload:
+            cid = canonical_payload["customer_id"]
+            if cid is None:
+                sale.customer = None
+            else:
+                cust = customer_services.resolve_shop_customer_for_pos(shop, cid, require_active=True)
+                sale.customer = cust
+                if "customer_name" not in validated_data or not (validated_data.get("customer_name") or "").strip():
+                    sale.customer_name = cust.full_name
+                if "customer_phone" not in validated_data or not (validated_data.get("customer_phone") or "").strip():
+                    sale.customer_phone = cust.phone
+
+        if "customer_name" in validated_data and (
+            (validated_data["customer_name"] or "").strip() or sale.customer_id is None
+        ):
             sale.customer_name = (validated_data["customer_name"] or "").strip()
-        if "customer_phone" in validated_data:
+        if "customer_phone" in validated_data and (
+            (validated_data["customer_phone"] or "").strip() or sale.customer_id is None
+        ):
             sale.customer_phone = (validated_data["customer_phone"] or "").strip()
         if "notes" in validated_data:
             sale.notes = (validated_data["notes"] or "").strip()
@@ -1162,6 +1203,8 @@ def complete_sale(shop_id, sale_id, actor, validated_data=None, raw_header_key=N
 def atomic_checkout(shop_id, branch_id, actor, validated_data, raw_header_key=None):
     key = _resolve_optional_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
     branch_uuid = uuid.UUID(str(branch_id))
+    raw_customer_id = validated_data.get("customer_id")
+    customer_uuid = uuid.UUID(str(raw_customer_id)) if raw_customer_id else None
     customer_name = (validated_data.get("customer_name") or "").strip()
     customer_phone = (validated_data.get("customer_phone") or "").strip()
     notes = (validated_data.get("notes") or "").strip()
@@ -1201,6 +1244,8 @@ def atomic_checkout(shop_id, branch_id, actor, validated_data, raw_header_key=No
             "confirmation_notes": confirmation_notes,
         },
     }
+    if customer_uuid is not None:
+        canonical_payload["customer_id"] = str(customer_uuid)
 
     with transaction.atomic():
         _, caller_org_mem, shop, caller_shop_mem = inv_services._lock_shop_context(shop_id, actor)
@@ -1218,6 +1263,14 @@ def atomic_checkout(shop_id, branch_id, actor, validated_data, raw_header_key=No
         )
         if is_replay:
             return replay_payload, replay_status
+
+        customer = (
+            customer_services.resolve_shop_customer_for_pos(shop, customer_uuid, require_active=True)
+            if customer_uuid is not None
+            else None
+        )
+        final_customer_name = customer_name or (customer.full_name if customer else "")
+        final_customer_phone = customer_phone or (customer.phone if customer else "")
 
         resolved_items, _, subtotal = _validate_and_resolve_items(shop, validated_data.get("items"))
         if subtotal <= ZERO_MONEY:
@@ -1295,8 +1348,9 @@ def atomic_checkout(shop_id, branch_id, actor, validated_data, raw_header_key=No
             cash_change_given=change_given,
             tax_configured=False,
             reconciliation_required=False,
-            customer_name=customer_name,
-            customer_phone=customer_phone,
+            customer=customer,
+            customer_name=final_customer_name,
+            customer_phone=final_customer_phone,
             notes=notes,
             cashier=actor,
             completed_by=actor,
@@ -1354,3 +1408,97 @@ def atomic_checkout(shop_id, branch_id, actor, validated_data, raw_header_key=No
             reference_code=sale.receipt_number,
         )
         return payload_out, status.HTTP_201_CREATED
+
+
+def get_customer_pos_history(shop, customer, org_mem, shop_mem, branch_id=None) -> dict:
+    """
+    Return shop-scoped POS sales and returns history for a customer,
+    strictly filtered to branches the caller is permitted to view.
+    """
+    permitted = get_permitted_branch_ids(shop, org_mem, shop_mem)
+    sales_qs = POSSale.objects.filter(shop=shop, customer=customer).select_related("branch").order_by("-created_at", "-id")
+    returns_qs = (
+        POSReturn.objects.filter(shop=shop)
+        .filter(Q(customer=customer) | Q(original_sale__customer=customer))
+        .select_related("return_branch", "original_sale")
+        .order_by("-created_at", "-id")
+    )
+
+    if permitted is not None:
+        sales_qs = sales_qs.filter(branch_id__in=permitted)
+        returns_qs = returns_qs.filter(return_branch_id__in=permitted)
+
+    if branch_id is not None:
+        branch = Branch.objects.filter(pk=branch_id, shop=shop).first()
+        if branch is None:
+            raise ValidationError({"branch_id": "Branch was not found in this shop."})
+        effective_role, _ = get_effective_branch_role(org_mem, shop_mem, branch)
+        if not effective_role:
+            raise PermissionDenied("You do not have access to this branch's customer history.")
+        sales_qs = sales_qs.filter(branch_id=branch.id)
+        returns_qs = returns_qs.filter(return_branch_id=branch.id)
+
+    sales_list = list(sales_qs)
+    returns_list = list(returns_qs)
+
+    completed_sales = [s for s in sales_list if s.status == POSSaleStatus.COMPLETED]
+    completed_returns = [r for r in returns_list if r.status == POSReturnStatus.COMPLETED]
+    total_spent = sum((s.total_amount for s in completed_sales), ZERO_MONEY).quantize(
+        MONEY_QUANTUM, rounding=ROUND_HALF_UP
+    )
+    total_refunded = sum((r.settled_refund_amount for r in returns_list), ZERO_MONEY).quantize(
+        MONEY_QUANTUM, rounding=ROUND_HALF_UP
+    )
+
+    return {
+        "customer_id": str(customer.id),
+        "customer_code": customer.customer_code,
+        "full_name": customer.full_name,
+        "status": customer.status,
+        "currency": shop.currency,
+        "summary": {
+            "sales_count": len(sales_list),
+            "completed_sales_count": len(completed_sales),
+            "total_spent": f"{total_spent:.2f}",
+            "returns_count": len(returns_list),
+            "completed_returns_count": len(completed_returns),
+            "settled_refund_total": f"{total_refunded:.2f}",
+        },
+        "sales": [
+            {
+                "id": str(s.id),
+                "sale_number": s.sale_number,
+                "receipt_number": s.receipt_number,
+                "branch_id": str(s.branch_id),
+                "branch_name": s.branch.name,
+                "branch_code": s.branch.code,
+                "status": s.status,
+                "payment_status": s.payment_status,
+                "currency": s.currency,
+                "total_amount": f"{s.total_amount:.2f}",
+                "completed_at": s.completed_at.isoformat() if s.completed_at else None,
+                "created_at": s.created_at.isoformat() if s.created_at else None,
+            }
+            for s in sales_list
+        ],
+        "returns": [
+            {
+                "id": str(r.id),
+                "return_number": r.return_number,
+                "return_receipt_number": r.return_receipt_number,
+                "original_sale_id": str(r.original_sale_id),
+                "original_sale_number": r.original_sale.sale_number,
+                "return_branch_id": str(r.return_branch_id),
+                "return_branch_name": r.return_branch.name,
+                "return_branch_code": r.return_branch.code,
+                "status": r.status,
+                "refund_status": r.refund_status,
+                "currency": r.currency,
+                "return_subtotal_amount": f"{r.return_subtotal_amount:.2f}",
+                "settled_refund_amount": f"{r.settled_refund_amount:.2f}",
+                "completed_at": r.completed_at.isoformat() if r.completed_at else None,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in returns_list
+        ],
+    }

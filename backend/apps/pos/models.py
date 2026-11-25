@@ -206,6 +206,13 @@ class POSSale(models.Model):
     tax_configured = models.BooleanField(default=False)
     reconciliation_required = models.BooleanField(default=False, db_index=True)
     reconciliation_reason = models.TextField(blank=True)
+    customer = models.ForeignKey(
+        "customers.Customer",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="pos_sales",
+    )
     customer_name = models.CharField(max_length=120, blank=True)
     customer_phone = models.CharField(max_length=30, blank=True)
     notes = models.TextField(blank=True)
@@ -531,6 +538,13 @@ class POSReturn(models.Model):
     window_override_reason = models.TextField(blank=True)
     reconciliation_required = models.BooleanField(default=False, db_index=True)
     reconciliation_reason = models.TextField(blank=True)
+    customer = models.ForeignKey(
+        "customers.Customer",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="pos_returns",
+    )
     customer_name = models.CharField(max_length=120, blank=True)
     customer_phone = models.CharField(max_length=30, blank=True)
     return_reason = models.TextField(blank=True)

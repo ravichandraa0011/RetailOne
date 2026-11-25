@@ -37,6 +37,7 @@ def _get_scoped_return_queryset(request):
             "original_sale",
             "sale_branch",
             "return_branch",
+            "customer",
             "created_by",
             "inspected_by",
             "approved_by",
