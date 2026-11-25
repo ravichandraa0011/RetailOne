@@ -1,0 +1,70 @@
+from django.urls import path
+from .views import (
+    CategoryDetailView,
+    CategoryListCreateView,
+    ProductActivateView,
+    ProductArchiveView,
+    ProductDetailView,
+    ProductImageDetailView,
+    ProductImageListCreateView,
+    ProductImageReorderView,
+    ProductImageSetPrimaryView,
+    ProductListCreateView,
+    VariantDetailView,
+    VariantListCreateView,
+)
+
+urlpatterns = [
+    path("<uuid:shop_id>/categories/", CategoryListCreateView.as_view(), name="catalog-categories"),
+    path(
+        "<uuid:shop_id>/categories/<uuid:category_id>/",
+        CategoryDetailView.as_view(),
+        name="catalog-category-detail",
+    ),
+    path("<uuid:shop_id>/products/", ProductListCreateView.as_view(), name="catalog-products"),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/",
+        ProductDetailView.as_view(),
+        name="catalog-product-detail",
+    ),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/activate/",
+        ProductActivateView.as_view(),
+        name="catalog-product-activate",
+    ),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/archive/",
+        ProductArchiveView.as_view(),
+        name="catalog-product-archive",
+    ),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/variants/",
+        VariantListCreateView.as_view(),
+        name="catalog-variants",
+    ),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/variants/<uuid:variant_id>/",
+        VariantDetailView.as_view(),
+        name="catalog-variant-detail",
+    ),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/images/",
+        ProductImageListCreateView.as_view(),
+        name="catalog-product-images",
+    ),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/images/reorder/",
+        ProductImageReorderView.as_view(),
+        name="catalog-product-images-reorder",
+    ),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/images/<uuid:image_id>/",
+        ProductImageDetailView.as_view(),
+        name="catalog-product-image-detail",
+    ),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/images/<uuid:image_id>/set-primary/",
+        ProductImageSetPrimaryView.as_view(),
+        name="catalog-product-image-set-primary",
+    ),
+]

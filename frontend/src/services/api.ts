@@ -28,6 +28,10 @@ apiClient.interceptors.request.use((config) => {
     config.headers['X-Shop-ID'] = activeShop.id;
   }
 
+  if (config.data instanceof FormData) {
+    delete config.headers['Content-Type'];
+  }
+
   return config;
 });
 

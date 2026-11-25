@@ -1,0 +1,963 @@
+import io
+import os
+import shutil
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+from unittest.mock import patch
+from PIL import Image
+from django.contrib.auth import get_user_model
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import IntegrityError, connections
+from django.test import TransactionTestCase, override_settings
+from rest_framework import status
+from rest_framework.exceptions import ValidationError as DRFValidationError
+from rest_framework.test import APIClient, APITestCase
+
+from apps.catalog import services as catalog_services
+from apps.catalog.models import (
+    BarcodeType,
+    GenderAudience,
+    Product,
+    ProductCategory,
+    ProductImage,
+    ProductStatus,
+    ProductVariant,
+)
+from apps.organizations.models import (
+    MembershipStatus,
+    Organization,
+    OrganizationMembership,
+    OrganizationRole,
+)
+from apps.shops import services as shop_services
+from apps.shops.models import (
+    AssignmentStatus,
+    BranchAccessScope,
+    ShopRole,
+    ShopStatus,
+)
+
+User = get_user_model()
+
+
+def _make_image_file(name="shirt.png", fmt="PNG", size=(64, 64), color=(30, 80, 160), content_type="image/png"):
+    buf = io.BytesIO()
+    img = Image.new("RGB", size, color=color)
+    img.save(buf, format=fmt)
+    buf.seek(0)
+    return SimpleUploadedFile(name, buf.read(), content_type=content_type)
+
+
+class CatalogAndVariantTests(APITestCase):
+    """Comprehensive Phase 5 verification across catalog models, RBAC, images, pricing, and isolation."""
+
+    def setUp(self):
+        self.media_dir = tempfile.mkdtemp(prefix="retailone_catalog_test_")
+        self.addCleanup(lambda: shutil.rmtree(self.media_dir, ignore_errors=True))
+
+        self.owner1 = User.objects.create_user(email="cat_owner1@r1.test", password="Password123!")
+        self.admin1 = User.objects.create_user(email="cat_admin1@r1.test", password="Password123!")
+        self.shop_mgr_all = User.objects.create_user(email="cat_mgr_all@r1.test", password="Password123!")
+        self.branch_mgr = User.objects.create_user(email="cat_branch_mgr@r1.test", password="Password123!")
+        self.shop_staff = User.objects.create_user(email="cat_staff@r1.test", password="Password123!")
+        self.shop_viewer = User.objects.create_user(email="cat_viewer@r1.test", password="Password123!")
+        self.outsider = User.objects.create_user(email="cat_outsider@r2.test", password="Password123!")
+
+        self.org1 = Organization.objects.create(name="Knitwear Collective")
+        self.org2 = Organization.objects.create(name="Other Merchant Co")
+
+        self.mem_owner1 = OrganizationMembership.objects.create(
+            organization=self.org1, user=self.owner1, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+        self.mem_admin1 = OrganizationMembership.objects.create(
+            organization=self.org1, user=self.admin1, role=OrganizationRole.ADMIN, status=MembershipStatus.ACTIVE
+        )
+        self.mem_mgr_all = OrganizationMembership.objects.create(
+            organization=self.org1, user=self.shop_mgr_all, role=OrganizationRole.MANAGER, status=MembershipStatus.ACTIVE
+        )
+        self.mem_branch_mgr = OrganizationMembership.objects.create(
+            organization=self.org1, user=self.branch_mgr, role=OrganizationRole.MANAGER, status=MembershipStatus.ACTIVE
+        )
+        self.mem_staff = OrganizationMembership.objects.create(
+            organization=self.org1, user=self.shop_staff, role=OrganizationRole.STAFF, status=MembershipStatus.ACTIVE
+        )
+        self.mem_viewer = OrganizationMembership.objects.create(
+            organization=self.org1, user=self.shop_viewer, role=OrganizationRole.VIEWER, status=MembershipStatus.ACTIVE
+        )
+        self.mem_outsider = OrganizationMembership.objects.create(
+            organization=self.org2, user=self.outsider, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+
+        # Shop 1: ACTIVE
+        self.shop1 = shop_services.create_shop(
+            self.org1.id, self.owner1, {"name": "Downtown Flagship", "code": "DTWN"}, owner_membership_id=self.mem_owner1.id
+        )
+        self.branch1 = shop_services.create_branch(
+            self.shop1.id, self.owner1, {"name": "Main Floor", "code": "MAIN"}
+        )
+        shop_services.activate_shop(self.shop1.id, self.owner1)
+        self.shop1.refresh_from_db()
+
+        shop_services.assign_shop_member(
+            self.shop1.id,
+            self.owner1,
+            self.mem_mgr_all.id,
+            ShopRole.SHOP_MANAGER,
+            scope=BranchAccessScope.ALL_BRANCHES,
+        )
+        shop_services.assign_shop_member(
+            self.shop1.id,
+            self.owner1,
+            self.mem_branch_mgr.id,
+            ShopRole.SHOP_MANAGER,
+            scope=BranchAccessScope.ASSIGNED_BRANCHES,
+        )
+        shop_services.assign_shop_member(
+            self.shop1.id,
+            self.owner1,
+            self.mem_staff.id,
+            ShopRole.SHOP_STAFF,
+            scope=BranchAccessScope.ALL_BRANCHES,
+        )
+        shop_services.assign_shop_member(
+            self.shop1.id,
+            self.owner1,
+            self.mem_viewer.id,
+            ShopRole.SHOP_VIEWER,
+            scope=BranchAccessScope.ALL_BRANCHES,
+        )
+
+        # Shop 2: Other tenant shop (for isolation and SKU scoping tests)
+        self.shop2 = shop_services.create_shop(
+            self.org2.id, self.outsider, {"name": "External Boutique", "code": "EXTB"}, owner_membership_id=self.mem_outsider.id
+        )
+        shop_services.create_branch(self.shop2.id, self.outsider, {"name": "Ext Main", "code": "EXTM"})
+        shop_services.activate_shop(self.shop2.id, self.outsider)
+
+    def _client(self, user, org=None, shop=None):
+        client = APIClient()
+        client.force_authenticate(user=user)
+        if org:
+            client.credentials(
+                **({"HTTP_X_ORGANIZATION_ID": str(org.id)} | ({"HTTP_X_SHOP_ID": str(shop.id)} if shop else {}))
+            )
+        return client
+
+    def test_product_defaults_to_draft_and_requires_explicit_activation(self):
+        client = self._client(self.shop_mgr_all, self.org1, self.shop1)
+
+        # Attempting to force ACTIVE on create is rejected
+        bad_res = client.post(
+            f"/api/v1/shops/{self.shop1.id}/products/",
+            {"name": "Sneaky Shirt", "status": "ACTIVE"},
+            format="json",
+        )
+        self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Normal creation produces DRAFT product
+        res = client.post(
+            f"/api/v1/shops/{self.shop1.id}/products/",
+            {
+                "name": "Oxford Button Down",
+                "brand": "RetailOne",
+                "gender_audience": GenderAudience.MEN,
+                "fabric": "100% Cotton",
+                "fit": "Slim",
+                "season": "SS26",
+                "base_price": "49.99",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res.data["status"], ProductStatus.DRAFT)
+        self.assertEqual(res.data["base_price"], "49.99")
+        product_id = res.data["id"]
+
+        # STAFF / VIEWER / BRANCH_MANAGER cannot see DRAFT products in list or detail
+        for restricted_user in (self.shop_staff, self.shop_viewer, self.branch_mgr):
+            rc = self._client(restricted_user, self.org1, self.shop1)
+            list_res = rc.get(f"/api/v1/shops/{self.shop1.id}/products/?status=DRAFT")
+            self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(len(list_res.data), 0)
+            det_res = rc.get(f"/api/v1/shops/{self.shop1.id}/products/{product_id}/")
+            self.assertEqual(det_res.status_code, status.HTTP_404_NOT_FOUND)
+
+        # Explicit activation makes product ACTIVE and visible to staff/viewer/branch_mgr
+        act_res = client.post(f"/api/v1/shops/{self.shop1.id}/products/{product_id}/activate/", {}, format="json")
+        self.assertEqual(act_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(act_res.data["status"], ProductStatus.ACTIVE)
+
+        staff_client = self._client(self.shop_staff, self.org1, self.shop1)
+        staff_list = staff_client.get(f"/api/v1/shops/{self.shop1.id}/products/")
+        self.assertEqual(len(staff_list.data), 1)
+
+    def test_categories_variants_skus_barcodes_and_immutability(self):
+        client = self._client(self.admin1, self.org1, self.shop1)
+        cat_res = client.post(
+            f"/api/v1/shops/{self.shop1.id}/categories/",
+            {"name": "Mens Shirts"},
+            format="json",
+        )
+        self.assertEqual(cat_res.status_code, status.HTTP_201_CREATED)
+        cat_id = cat_res.data["id"]
+
+        prod_res = client.post(
+            f"/api/v1/shops/{self.shop1.id}/products/",
+            {"name": "Linen Resort Shirt", "category_id": cat_id, "product_code": "LIN-001", "base_price": "60.00"},
+            format="json",
+        )
+        self.assertEqual(prod_res.status_code, status.HTTP_201_CREATED)
+        prod_id = prod_res.data["id"]
+
+        # Product code, slug, and status cannot be edited via PATCH
+        self.assertEqual(
+            client.patch(f"/api/v1/shops/{self.shop1.id}/products/{prod_id}/", {"product_code": "OTHER"}, format="json").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            client.patch(f"/api/v1/shops/{self.shop1.id}/products/{prod_id}/", {"status": "ACTIVE"}, format="json").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Reject non-approved external barcode types
+        bad_bc = client.post(
+            f"/api/v1/shops/{self.shop1.id}/products/{prod_id}/variants/",
+            {"size": "M", "color": "White", "barcode_type": "EAN13"},
+            format="json",
+        )
+        self.assertEqual(bad_bc.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Reject negative prices
+        self.assertEqual(
+            client.post(
+                f"/api/v1/shops/{self.shop1.id}/products/{prod_id}/variants/",
+                {"size": "M", "color": "White", "price_override": "-5.00"},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Valid variant with internal Code-128 barcode + custom SKU
+        var_res = client.post(
+            f"/api/v1/shops/{self.shop1.id}/products/{prod_id}/variants/",
+            {"size": "M", "color": "White", "sku": "LIN001-WHT-M", "price_override": "65.00"},
+            format="json",
+        )
+        self.assertEqual(var_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(var_res.data["barcode_type"], BarcodeType.INTERNAL_CODE128)
+        self.assertTrue(var_res.data["internal_barcode"].startswith("INT-DTWN-"))
+        var_id = var_res.data["id"]
+
+        # Case-insensitive duplicate size+color rejected on same product
+        dup_combo = client.post(
+            f"/api/v1/shops/{self.shop1.id}/products/{prod_id}/variants/",
+            {"size": "m", "color": "white", "sku": "LIN001-WHT-M2"},
+            format="json",
+        )
+        self.assertEqual(dup_combo.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Duplicate SKU within same shop rejected
+        dup_sku = client.post(
+            f"/api/v1/shops/{self.shop1.id}/products/{prod_id}/variants/",
+            {"size": "L", "color": "White", "sku": "lin001-wht-m"},
+            format="json",
+        )
+        self.assertEqual(dup_sku.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Different shop CAN reuse the same SKU (shop-scoped uniqueness)
+        ext_prod = catalog_services.create_product(self.shop2.id, self.outsider, {"name": "Other Shirt"})
+        ext_var = catalog_services.create_variant(
+            self.shop2.id, ext_prod.id, self.outsider, {"size": "M", "color": "White", "sku": "LIN001-WHT-M"}
+        )
+        self.assertEqual(ext_var.sku, "LIN001-WHT-M")
+
+        # Variant SKU and barcode immutable on PATCH
+        self.assertEqual(
+            client.patch(
+                f"/api/v1/shops/{self.shop1.id}/products/{prod_id}/variants/{var_id}/",
+                {"sku": "NEW-SKU"},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            client.patch(
+                f"/api/v1/shops/{self.shop1.id}/products/{prod_id}/variants/{var_id}/",
+                {"internal_barcode": "INT-HACK"},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Update price_override succeeds and deactivate variant works
+        upd_var = client.patch(
+            f"/api/v1/shops/{self.shop1.id}/products/{prod_id}/variants/{var_id}/",
+            {"price_override": "58.50"},
+            format="json",
+        )
+        self.assertEqual(upd_var.status_code, status.HTTP_200_OK)
+        self.assertEqual(upd_var.data["price_override"], "58.50")
+
+        del_var = client.delete(f"/api/v1/shops/{self.shop1.id}/products/{prod_id}/variants/{var_id}/")
+        self.assertEqual(del_var.status_code, status.HTTP_200_OK)
+        self.assertFalse(del_var.data["is_active"])
+
+        # Archiving product blocks further product, variant, and image writes
+        arch = client.post(f"/api/v1/shops/{self.shop1.id}/products/{prod_id}/archive/", {}, format="json")
+        self.assertEqual(arch.status_code, status.HTTP_200_OK)
+        self.assertEqual(arch.data["status"], ProductStatus.ARCHIVED)
+        self.assertEqual(
+            client.patch(
+                f"/api/v1/shops/{self.shop1.id}/products/{prod_id}/",
+                {"name": "Edited After Archive"},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_shop_staff_branch_manager_and_viewer_rbac_boundaries(self):
+        draft_prod = catalog_services.create_product(self.shop1.id, self.owner1, {"name": "Draft Coat"})
+        active_prod = catalog_services.create_product(self.shop1.id, self.owner1, {"name": "Active Jacket", "base_price": "120.00"})
+        catalog_services.activate_product(self.shop1.id, active_prod.id, self.owner1)
+
+        with override_settings(MEDIA_ROOT=self.media_dir):
+            # SHOP_STAFF cannot create/edit/activate/archive products, categories, or variants
+            staff_c = self._client(self.shop_staff, self.org1, self.shop1)
+            self.assertEqual(
+                staff_c.post(f"/api/v1/shops/{self.shop1.id}/categories/", {"name": "StaffCat"}, format="json").status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+            self.assertEqual(
+                staff_c.post(f"/api/v1/shops/{self.shop1.id}/products/", {"name": "StaffProd"}, format="json").status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+            self.assertEqual(
+                staff_c.patch(f"/api/v1/shops/{self.shop1.id}/products/{active_prod.id}/", {"base_price": "1.00"}, format="json").status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+            self.assertEqual(
+                staff_c.post(
+                    f"/api/v1/shops/{self.shop1.id}/products/{active_prod.id}/variants/",
+                    {"size": "S", "color": "Black"},
+                    format="json",
+                ).status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+            self.assertEqual(
+                staff_c.post(f"/api/v1/shops/{self.shop1.id}/products/{draft_prod.id}/activate/", {}, format="json").status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+            self.assertEqual(
+                staff_c.post(f"/api/v1/shops/{self.shop1.id}/products/{active_prod.id}/archive/", {}, format="json").status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+
+            # SHOP_STAFF cannot upload images to DRAFT product
+            staff_draft_upload = staff_c.post(
+                f"/api/v1/shops/{self.shop1.id}/products/{draft_prod.id}/images/",
+                {"image": _make_image_file()},
+                format="multipart",
+            )
+            self.assertEqual(staff_draft_upload.status_code, status.HTTP_403_FORBIDDEN)
+
+            # SHOP_STAFF CAN upload, reorder, set primary, and delete images on ACTIVE product in ACTIVE shop
+            up1 = staff_c.post(
+                f"/api/v1/shops/{self.shop1.id}/products/{active_prod.id}/images/",
+                {"image": _make_image_file("front.jpg", "JPEG", content_type="image/jpeg"), "alt_text": "Front view"},
+                format="multipart",
+            )
+            self.assertEqual(up1.status_code, status.HTTP_201_CREATED)
+            self.assertTrue(up1.data["is_primary"])
+            img1_id = up1.data["id"]
+
+            up2 = staff_c.post(
+                f"/api/v1/shops/{self.shop1.id}/products/{active_prod.id}/images/",
+                {"image": _make_image_file("back.webp", "WEBP", content_type="image/webp"), "alt_text": "Back view"},
+                format="multipart",
+            )
+            self.assertEqual(up2.status_code, status.HTTP_201_CREATED)
+            img2_id = up2.data["id"]
+
+            reord = staff_c.post(
+                f"/api/v1/shops/{self.shop1.id}/products/{active_prod.id}/images/reorder/",
+                {"image_ids": [img2_id, img1_id]},
+                format="json",
+            )
+            self.assertEqual(reord.status_code, status.HTTP_200_OK)
+
+            prim = staff_c.post(
+                f"/api/v1/shops/{self.shop1.id}/products/{active_prod.id}/images/{img2_id}/set-primary/",
+                {},
+                format="json",
+            )
+            self.assertEqual(prim.status_code, status.HTTP_200_OK)
+            self.assertTrue(prim.data["is_primary"])
+
+            # BRANCH_MANAGER (ASSIGNED_BRANCHES) and SHOP_VIEWER cannot edit catalog OR upload images
+            for denied_user in (self.branch_mgr, self.shop_viewer):
+                dc = self._client(denied_user, self.org1, self.shop1)
+                self.assertEqual(
+                    dc.post(
+                        f"/api/v1/shops/{self.shop1.id}/products/{active_prod.id}/images/",
+                        {"image": _make_image_file()},
+                        format="multipart",
+                    ).status_code,
+                    status.HTTP_403_FORBIDDEN,
+                )
+                self.assertEqual(
+                    dc.delete(
+                        f"/api/v1/shops/{self.shop1.id}/products/{active_prod.id}/images/{img2_id}/"
+                    ).status_code,
+                    status.HTTP_403_FORBIDDEN,
+                )
+                self.assertEqual(
+                    dc.post(f"/api/v1/shops/{self.shop1.id}/products/", {"name": "Blocked"}, format="json").status_code,
+                    status.HTTP_403_FORBIDDEN,
+                )
+
+    def test_image_validation_limits_storage_cleanup_and_no_path_leak(self):
+        client = self._client(self.owner1, self.org1, self.shop1)
+        prod = catalog_services.create_product(self.shop1.id, self.owner1, {"name": "Silk Scarf"})
+
+        with override_settings(MEDIA_ROOT=self.media_dir):
+            # Spoofed extension with invalid bytes rejected
+            fake = SimpleUploadedFile("fake.jpg", b"not-a-real-image", content_type="image/jpeg")
+            self.assertEqual(
+                client.post(f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/images/", {"image": fake}, format="multipart").status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+
+            # Unsupported format (GIF) rejected
+            gif = _make_image_file("anim.gif", "GIF", content_type="image/gif")
+            self.assertEqual(
+                client.post(f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/images/", {"image": gif}, format="multipart").status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+
+            # Exceeding 5 MB rejected
+            oversized = SimpleUploadedFile("huge.jpg", b"\xff\xd8\xff" + (b"0" * (5 * 1024 * 1024 + 10)), content_type="image/jpeg")
+            self.assertEqual(
+                client.post(f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/images/", {"image": oversized}, format="multipart").status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+
+            # Upload 10 valid images and enforce limit of 10
+            uploaded_ids = []
+            for idx in range(10):
+                res = client.post(
+                    f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/images/",
+                    {"image": _make_image_file(f"img{idx}.png")},
+                    format="multipart",
+                )
+                self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+                # Ensure no OS filesystem path is exposed
+                self.assertNotIn("path", res.data)
+                self.assertTrue(res.data["image_url"].startswith("/media/"))
+                self.assertNotIn(self.media_dir, str(res.data))
+                uploaded_ids.append(res.data["id"])
+
+            res11 = client.post(
+                f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/images/",
+                {"image": _make_image_file("img10.png")},
+                format="multipart",
+            )
+            self.assertEqual(res11.status_code, status.HTTP_400_BAD_REQUEST)
+
+            # Deleting primary promotes next image and cleans up file on commit
+            first_img = ProductImage.objects.get(pk=uploaded_ids[0])
+            stored_rel_path = first_img.image.name
+            stored_abs_path = os.path.join(self.media_dir, stored_rel_path)
+            self.assertTrue(os.path.exists(stored_abs_path))
+
+            with self.captureOnCommitCallbacks(execute=True):
+                del_res = client.delete(f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/images/{uploaded_ids[0]}/")
+            self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
+            self.assertFalse(os.path.exists(stored_abs_path))
+            self.assertTrue(ProductImage.objects.get(pk=uploaded_ids[1]).is_primary)
+
+    def test_cross_tenant_header_tampering_and_shop_status_blocks(self):
+        prod = catalog_services.create_product(self.shop1.id, self.owner1, {"name": "Wool Coat"})
+        catalog_services.activate_product(self.shop1.id, prod.id, self.owner1)
+
+        # Cross-org access rejected
+        outsider_client = self._client(self.outsider, self.org2, self.shop2)
+        self.assertEqual(
+            outsider_client.get(f"/api/v1/shops/{self.shop1.id}/products/").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # Header tampering (org1 owner sending X-Shop-ID of shop2 while querying shop1) rejected
+        tampered = self._client(self.owner1, self.org1, self.shop2)
+        self.assertEqual(
+            tampered.get(f"/api/v1/shops/{self.shop1.id}/products/").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # INACTIVE shop blocks writes even for Owner, and blocks reads for staff
+        shop_services.deactivate_shop(self.shop1.id, self.owner1)
+        owner_c = self._client(self.owner1, self.org1, self.shop1)
+        self.assertEqual(
+            owner_c.post(f"/api/v1/shops/{self.shop1.id}/products/", {"name": "Blocked Inactive"}, format="json").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        staff_c = self._client(self.shop_staff, self.org1, self.shop1)
+        self.assertEqual(
+            staff_c.get(f"/api/v1/shops/{self.shop1.id}/products/").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # SUSPENDED shop blocks all reads and writes
+        self.shop1.status = ShopStatus.SUSPENDED
+        self.shop1.save(update_fields=["status"])
+        self.assertEqual(
+            owner_c.get(f"/api/v1/shops/{self.shop1.id}/products/").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+    def test_category_filters_hierarchy_cycles_and_inactive_reassignment(self):
+        client = self._client(self.owner1, self.org1, self.shop1)
+
+        # Create 3 categories: A -> B -> C in shop1, and an external category in shop2
+        cat_a = client.post(
+            f"/api/v1/shops/{self.shop1.id}/categories/",
+            {"name": "Apparel"},
+            format="json",
+        ).data
+        cat_b = client.post(
+            f"/api/v1/shops/{self.shop1.id}/categories/",
+            {"name": "Topwear", "parent_id": cat_a["id"]},
+            format="json",
+        ).data
+        cat_c = client.post(
+            f"/api/v1/shops/{self.shop1.id}/categories/",
+            {"name": "Shirts", "parent_id": cat_b["id"]},
+            format="json",
+        ).data
+        cat_active2 = client.post(
+            f"/api/v1/shops/{self.shop1.id}/categories/",
+            {"name": "Outerwear"},
+            format="json",
+        ).data
+        ext_cat = catalog_services.create_category(self.shop2.id, self.outsider, {"name": "Ext Category"})
+
+        # Fix 2 tests: direct self-parenting, multi-hop cycle (A -> B -> C -> A), cross-shop parent
+        self.assertEqual(
+            client.patch(
+                f"/api/v1/shops/{self.shop1.id}/categories/{cat_a['id']}/",
+                {"parent_id": cat_a["id"]},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            client.patch(
+                f"/api/v1/shops/{self.shop1.id}/categories/{cat_a['id']}/",
+                {"parent_id": cat_c["id"]},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            client.patch(
+                f"/api/v1/shops/{self.shop1.id}/categories/{cat_b['id']}/",
+                {"parent_id": str(ext_cat.id)},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Fix 1 tests: valid & invalid ?category= filter on product list
+        p1 = catalog_services.create_product(
+            self.shop1.id, self.owner1, {"name": "Poplin Shirt", "category_id": cat_c["id"]}
+        )
+        catalog_services.create_product(
+            self.shop1.id, self.owner1, {"name": "Trench Coat", "category_id": cat_active2["id"]}
+        )
+
+        valid_filter = client.get(f"/api/v1/shops/{self.shop1.id}/products/?category={cat_c['id']}")
+        self.assertEqual(valid_filter.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(valid_filter.data), 1)
+        self.assertEqual(valid_filter.data[0]["id"], str(p1.id))
+
+        other_shop_cat_filter = client.get(f"/api/v1/shops/{self.shop1.id}/products/?category={ext_cat.id}")
+        self.assertEqual(other_shop_cat_filter.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(other_shop_cat_filter.data), 0)
+
+        invalid_filter = client.get(f"/api/v1/shops/{self.shop1.id}/products/?category=not-a-valid-uuid")
+        self.assertEqual(invalid_filter.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Fix 3 tests: deactivate category then block reassigning product to inactive or cross-shop category
+        deact_res = client.delete(f"/api/v1/shops/{self.shop1.id}/categories/{cat_active2['id']}/")
+        self.assertEqual(deact_res.status_code, status.HTTP_200_OK)
+        self.assertFalse(deact_res.data["is_active"])
+
+        self.assertEqual(
+            client.patch(
+                f"/api/v1/shops/{self.shop1.id}/products/{p1.id}/",
+                {"category_id": cat_active2["id"]},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            client.patch(
+                f"/api/v1/shops/{self.shop1.id}/products/{p1.id}/",
+                {"category_id": str(ext_cat.id)},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Deactivating p1's current category still lets p1 keep its unchanged category on unrelated updates
+        client.delete(f"/api/v1/shops/{self.shop1.id}/categories/{cat_c['id']}/")
+        keep_res = client.patch(
+            f"/api/v1/shops/{self.shop1.id}/products/{p1.id}/",
+            {"category_id": cat_c["id"], "brand": "Heritage"},
+            format="json",
+        )
+        self.assertEqual(keep_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(keep_res.data["brand"], "Heritage")
+
+    def test_upload_rollback_cleans_only_new_file_and_pending_setup_archived_checks(self):
+        # PENDING_SETUP shop: catalog managers can read/create/upload, while STAFF/VIEWER/BRANCH_MANAGER are denied (403)
+        pending_shop = shop_services.create_shop(
+            self.org1.id, self.owner1, {"name": "New Branch Launch", "code": "PEND"}, owner_membership_id=self.mem_owner1.id
+        )
+        for mem, role, scope in (
+            (self.mem_mgr_all, ShopRole.SHOP_MANAGER, BranchAccessScope.ALL_BRANCHES),
+            (self.mem_branch_mgr, ShopRole.SHOP_MANAGER, BranchAccessScope.ASSIGNED_BRANCHES),
+            (self.mem_staff, ShopRole.SHOP_STAFF, BranchAccessScope.ALL_BRANCHES),
+            (self.mem_viewer, ShopRole.SHOP_VIEWER, BranchAccessScope.ALL_BRANCHES),
+        ):
+            shop_services.assign_shop_member(pending_shop.id, self.owner1, mem.id, role, scope=scope)
+
+        pending_prod = catalog_services.create_product(pending_shop.id, self.shop_mgr_all, {"name": "Launch Blazer"})
+        catalog_services.activate_product(pending_shop.id, pending_prod.id, self.owner1)
+
+        mgr_pending_c = self._client(self.shop_mgr_all, self.org1, pending_shop)
+        self.assertEqual(mgr_pending_c.get(f"/api/v1/shops/{pending_shop.id}/products/").status_code, status.HTTP_200_OK)
+
+        for denied_user in (self.branch_mgr, self.shop_staff, self.shop_viewer):
+            dc = self._client(denied_user, self.org1, pending_shop)
+            self.assertEqual(dc.get(f"/api/v1/shops/{pending_shop.id}/products/").status_code, status.HTTP_403_FORBIDDEN)
+            self.assertEqual(
+                dc.post(f"/api/v1/shops/{pending_shop.id}/products/", {"name": "Blocked"}, format="json").status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+
+        with override_settings(MEDIA_ROOT=self.media_dir):
+            self.assertEqual(
+                self._client(self.shop_staff, self.org1, pending_shop)
+                .post(
+                    f"/api/v1/shops/{pending_shop.id}/products/{pending_prod.id}/images/",
+                    {"image": _make_image_file("pending_staff.png")},
+                    format="multipart",
+                )
+                .status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+            self.assertEqual(
+                mgr_pending_c.post(
+                    f"/api/v1/shops/{pending_shop.id}/products/{pending_prod.id}/images/",
+                    {"image": _make_image_file("pending_mgr.png")},
+                    format="multipart",
+                ).status_code,
+                status.HTTP_201_CREATED,
+            )
+
+        # Fix 4 test: failed DB save during upload cleans up ONLY newly written file
+        client = self._client(self.owner1, self.org1, self.shop1)
+        prod = catalog_services.create_product(self.shop1.id, self.owner1, {"name": "Cashmere Sweater"})
+        prod_var = catalog_services.create_variant(
+            self.shop1.id, prod.id, self.owner1, {"size": "L", "color": "Camel"}
+        )
+        with override_settings(MEDIA_ROOT=self.media_dir):
+            existing_res = client.post(
+                f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/images/",
+                {"image": _make_image_file("keep.png")},
+                format="multipart",
+            )
+            self.assertEqual(existing_res.status_code, status.HTTP_201_CREATED)
+            existing_img = ProductImage.objects.get(pk=existing_res.data["id"])
+            existing_abs = os.path.join(self.media_dir, existing_img.image.name)
+            self.assertTrue(os.path.exists(existing_abs))
+
+            prod_dir = os.path.dirname(existing_abs)
+            before_files = set(os.listdir(prod_dir))
+
+            with patch.object(ProductImage, "save", side_effect=IntegrityError("Simulated DB failure")):
+                with self.assertRaises(IntegrityError):
+                    catalog_services.upload_product_image(
+                        self.shop1.id,
+                        prod.id,
+                        self.owner1,
+                        _make_image_file("rollback.png"),
+                        {"is_primary": False},
+                    )
+
+            after_files = set(os.listdir(prod_dir))
+            self.assertTrue(os.path.exists(existing_abs))
+            self.assertEqual(after_files, before_files)
+            self.assertEqual(ProductImage.objects.filter(product=prod).count(), 1)
+
+        # Archived product rejects variant and image writes (create, update, delete, reorder, set-primary)
+        catalog_services.archive_product(self.shop1.id, prod.id, self.owner1)
+        self.assertEqual(
+            client.post(
+                f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/variants/",
+                {"size": "M", "color": "Camel"},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            client.patch(
+                f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/variants/{prod_var.id}/",
+                {"price_override": "99.00"},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            client.delete(
+                f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/variants/{prod_var.id}/"
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        with override_settings(MEDIA_ROOT=self.media_dir):
+            self.assertEqual(
+                client.post(
+                    f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/images/",
+                    {"image": _make_image_file("blocked.png")},
+                    format="multipart",
+                ).status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+            self.assertEqual(
+                client.patch(
+                    f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/images/{existing_img.id}/",
+                    {"alt_text": "Should fail"},
+                    format="json",
+                ).status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+            self.assertEqual(
+                client.post(
+                    f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/images/reorder/",
+                    {"image_ids": [str(existing_img.id)]},
+                    format="json",
+                ).status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+            self.assertEqual(
+                client.post(
+                    f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/images/{existing_img.id}/set-primary/",
+                    {},
+                    format="json",
+                ).status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+            self.assertEqual(
+                client.delete(
+                    f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/images/{existing_img.id}/"
+                ).status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+
+    def test_foreign_variant_attachment_invalid_reorders_and_search_filter(self):
+        client = self._client(self.owner1, self.org1, self.shop1)
+        cat_shirts = catalog_services.create_category(self.shop1.id, self.owner1, {"name": "Casual Shirts"})
+        cat_denim = catalog_services.create_category(self.shop1.id, self.owner1, {"name": "Denim"})
+
+        p_a = catalog_services.create_product(
+            self.shop1.id,
+            self.owner1,
+            {"name": "chambray Workshirt", "category_id": cat_shirts.id, "brand": "BlueLoom", "product_code": "SRCH-100"},
+        )
+        p_b = catalog_services.create_product(
+            self.shop1.id,
+            self.owner1,
+            {"name": "Selvedge Jean", "category_id": cat_denim.id, "brand": "BlueLoom", "product_code": "DEN-200"},
+        )
+        var_a = catalog_services.create_variant(
+            self.shop1.id, p_a.id, self.owner1, {"size": "M", "color": "Indigo", "sku": "WORK-IND-M"}
+        )
+        var_b = catalog_services.create_variant(
+            self.shop1.id, p_b.id, self.owner1, {"size": "32", "color": "Raw", "sku": "JEAN-RAW-32"}
+        )
+
+        # Same SKU in external shop must not leak into shop1 searches
+        ext_p = catalog_services.create_product(self.shop2.id, self.outsider, {"name": "Foreign Shirt"})
+        catalog_services.create_variant(
+            self.shop2.id, ext_p.id, self.outsider, {"size": "M", "color": "Indigo", "sku": "WORK-IND-M"}
+        )
+
+        with override_settings(MEDIA_ROOT=self.media_dir):
+            # Attaching another product's variant on upload or PATCH is rejected
+            bad_upload = client.post(
+                f"/api/v1/shops/{self.shop1.id}/products/{p_a.id}/images/",
+                {"image": _make_image_file("wrong_var.png"), "variant_id": str(var_b.id)},
+                format="multipart",
+            )
+            self.assertEqual(bad_upload.status_code, status.HTTP_400_BAD_REQUEST)
+
+            img_a1 = client.post(
+                f"/api/v1/shops/{self.shop1.id}/products/{p_a.id}/images/",
+                {"image": _make_image_file("a1.png"), "variant_id": str(var_a.id)},
+                format="multipart",
+            ).data
+            img_a2 = client.post(
+                f"/api/v1/shops/{self.shop1.id}/products/{p_a.id}/images/",
+                {"image": _make_image_file("a2.png")},
+                format="multipart",
+            ).data
+            img_b1 = client.post(
+                f"/api/v1/shops/{self.shop1.id}/products/{p_b.id}/images/",
+                {"image": _make_image_file("b1.png")},
+                format="multipart",
+            ).data
+
+            self.assertEqual(
+                client.patch(
+                    f"/api/v1/shops/{self.shop1.id}/products/{p_a.id}/images/{img_a2['id']}/",
+                    {"variant_id": str(var_b.id)},
+                    format="json",
+                ).status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+
+            # Invalid reorder payloads: missing ID, duplicate IDs, foreign image ID
+            self.assertEqual(
+                client.post(
+                    f"/api/v1/shops/{self.shop1.id}/products/{p_a.id}/images/reorder/",
+                    {"image_ids": [img_a1["id"]]},
+                    format="json",
+                ).status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+            self.assertEqual(
+                client.post(
+                    f"/api/v1/shops/{self.shop1.id}/products/{p_a.id}/images/reorder/",
+                    {"image_ids": [img_a1["id"], img_a1["id"]]},
+                    format="json",
+                ).status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+            self.assertEqual(
+                client.post(
+                    f"/api/v1/shops/{self.shop1.id}/products/{p_a.id}/images/reorder/",
+                    {"image_ids": [img_a1["id"], img_b1["id"]]},
+                    format="json",
+                ).status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Search by name, code, brand, SKU, and barcode + combined category filter
+        r_sku = client.get(f"/api/v1/shops/{self.shop1.id}/products/?search=WORK-IND-M")
+        self.assertEqual(r_sku.status_code, status.HTTP_200_OK)
+        self.assertEqual([p["id"] for p in r_sku.data], [str(p_a.id)])
+
+        r_bc = client.get(f"/api/v1/shops/{self.shop1.id}/products/?search={var_b.internal_barcode}")
+        self.assertEqual(r_bc.status_code, status.HTTP_200_OK)
+        self.assertEqual([p["id"] for p in r_bc.data], [str(p_b.id)])
+
+        r_brand = client.get(f"/api/v1/shops/{self.shop1.id}/products/?search=BlueLoom")
+        self.assertEqual(r_brand.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(r_brand.data), 2)
+
+        r_combined = client.get(
+            f"/api/v1/shops/{self.shop1.id}/products/?search=BlueLoom&category={cat_denim.id}"
+        )
+        self.assertEqual(r_combined.status_code, status.HTTP_200_OK)
+        self.assertEqual([p["id"] for p in r_combined.data], [str(p_b.id)])
+
+
+class CatalogConcurrencyTests(TransactionTestCase):
+    """PostgreSQL locking and constraint verification under concurrent catalog writes."""
+
+    def setUp(self):
+        self.media_dir = tempfile.mkdtemp(prefix="retailone_catalog_conc_")
+        self.addCleanup(lambda: shutil.rmtree(self.media_dir, ignore_errors=True))
+
+        self.owner = User.objects.create_user(email="conc_cat_owner@r1.test", password="Password123!")
+        self.org = Organization.objects.create(name="Concurrent Apparel Org")
+        self.mem = OrganizationMembership.objects.create(
+            organization=self.org, user=self.owner, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+        self.shop = shop_services.create_shop(
+            self.org.id, self.owner, {"name": "Concurrency Shop", "code": "CONC"}, owner_membership_id=self.mem.id
+        )
+        shop_services.create_branch(self.shop.id, self.owner, {"name": "Conc Branch", "code": "CONCB"})
+        shop_services.activate_shop(self.shop.id, self.owner)
+
+    def test_parallel_product_sku_and_primary_image_operations(self):
+        # 1. Parallel auto-generated product_code & slug allocation
+        def _create_prod(idx):
+            connections.close_all()
+            try:
+                return catalog_services.create_product(
+                    self.shop.id, self.owner, {"name": "Classic Crew Tee"}
+                )
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_create_prod, 1)
+            f2 = pool.submit(_create_prod, 2)
+            p1 = f1.result()
+            p2 = f2.result()
+
+        self.assertNotEqual(p1.product_code, p2.product_code)
+        self.assertNotEqual(p1.slug, p2.slug)
+
+        # 2. Parallel duplicate SKU creation on same shop -> exactly one succeeds
+        def _create_dup_sku(size_label):
+            connections.close_all()
+            try:
+                catalog_services.create_variant(
+                    self.shop.id,
+                    p1.id,
+                    self.owner,
+                    {"size": size_label, "color": "Black", "sku": "RACE-SKU-1"},
+                )
+                return "ok"
+            except DRFValidationError:
+                return "rejected"
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            r1 = pool.submit(_create_dup_sku, "S")
+            r2 = pool.submit(_create_dup_sku, "M")
+            outcomes = sorted([r1.result(), r2.result()])
+
+        self.assertEqual(outcomes, ["ok", "rejected"])
+        self.assertEqual(ProductVariant.objects.filter(shop=self.shop, sku="RACE-SKU-1").count(), 1)
+
+        # 3. Concurrent set_primary_product_image -> strictly one primary remains
+        with override_settings(MEDIA_ROOT=self.media_dir):
+            img1 = catalog_services.upload_product_image(
+                self.shop.id, p1.id, self.owner, _make_image_file("p1.png"), {"is_primary": True}
+            )
+            img2 = catalog_services.upload_product_image(
+                self.shop.id, p1.id, self.owner, _make_image_file("p2.png"), {"is_primary": False}
+            )
+            img3 = catalog_services.upload_product_image(
+                self.shop.id, p1.id, self.owner, _make_image_file("p3.png"), {"is_primary": False}
+            )
+
+        def _set_prim(img_id):
+            connections.close_all()
+            try:
+                return catalog_services.set_primary_product_image(self.shop.id, p1.id, img_id, self.owner)
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pa = pool.submit(_set_prim, img2.id)
+            pb = pool.submit(_set_prim, img3.id)
+            pa.result()
+            pb.result()
+
+        self.assertEqual(ProductImage.objects.filter(product=p1, is_primary=True).count(), 1)

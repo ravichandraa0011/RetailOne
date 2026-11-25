@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../../services/api';
 import { useAuthStore } from '../auth/useAuthStore';
+import { CatalogWorkspace } from '../catalog/CatalogWorkspace';
 import { useShopStore } from './useShopStore';
 import {
   Branch,
@@ -50,7 +51,7 @@ export const ShopsWorkspace: React.FC = () => {
   const [orgMembers, setOrgMembers] = useState<OrganizationMember[]>([]);
   const [shopMembers, setShopMembers] = useState<ShopMembership[]>([]);
   const [branchStaff, setBranchStaff] = useState<BranchAssignment[]>([]);
-  const [activeTab, setActiveTab] = useState<'overview' | 'branches' | 'staff'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'branches' | 'staff' | 'catalog'>('overview');
   const [isLoadingShops, setIsLoadingShops] = useState(false);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -533,7 +534,7 @@ export const ShopsWorkspace: React.FC = () => {
             </div>
 
             <div className="flex items-center space-x-2">
-              {(['overview', 'branches', 'staff'] as const).map((tab) => (
+              {(['overview', 'branches', 'staff', 'catalog'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -883,6 +884,29 @@ export const ShopsWorkspace: React.FC = () => {
                 )}
               </div>
             </div>
+          )}
+
+          {activeTab === 'catalog' && (
+            <CatalogWorkspace
+              shop={activeShop}
+              canManageCatalog={Boolean(
+                isShopWideManager &&
+                  activeShop.status !== 'INACTIVE' &&
+                  activeShop.status !== 'SUSPENDED'
+              )}
+              canManageImages={Boolean(
+                (isShopWideManager &&
+                  activeShop.status !== 'INACTIVE' &&
+                  activeShop.status !== 'SUSPENDED') ||
+                  (activeShop.status === 'ACTIVE' &&
+                    shopMembers.some(
+                      (m) =>
+                        m.email === user?.email &&
+                        m.status === 'ACTIVE' &&
+                        m.role === 'SHOP_STAFF'
+                    ))
+              )}
+            />
           )}
         </div>
       )}
