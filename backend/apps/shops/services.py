@@ -1,7 +1,14 @@
 import uuid
 from django.db import IntegrityError, transaction
 from django.utils.text import slugify
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework import status
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
+
+
+class ShopConflictError(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = "Operation conflicts with current shop or lease state."
+    default_code = "shop_conflict"
 
 from apps.organizations.models import (
     MembershipStatus,
@@ -408,6 +415,12 @@ def deactivate_shop(shop_id, actor):
 
         if shop.status == ShopStatus.INACTIVE:
             raise ValidationError("Shop is already inactive.")
+
+        from apps.malls.models import MallLease, MallLeaseStatus
+        if MallLease.objects.select_for_update().filter(shop=shop, status=MallLeaseStatus.ACTIVE).exists():
+            raise ShopConflictError(
+                "Cannot deactivate shop while active mall leases exist. Terminate or vacate active leases first."
+            )
 
         shop.status = ShopStatus.INACTIVE
         shop.save(update_fields=["status", "updated_at"])
@@ -1050,7 +1063,13 @@ def update_branch(shop_id, branch_id, actor, validated_data):
         if shop.status == ShopStatus.INACTIVE and new_status == BranchStatus.ACTIVE:
             raise ValidationError("Cannot activate a branch while its parent shop is INACTIVE.")
 
-        # Handle status transitions for primary branch invariant
+        # Handle status transitions for primary branch invariant and active mall leases
+        if target.status == BranchStatus.ACTIVE and new_status == BranchStatus.INACTIVE:
+            from apps.malls.models import MallLease, MallLeaseStatus
+            if MallLease.objects.select_for_update().filter(branch=target, status=MallLeaseStatus.ACTIVE).exists():
+                raise ShopConflictError(
+                    "Cannot deactivate branch while active mall leases exist. Terminate or vacate active leases first."
+                )
         if target.status == BranchStatus.ACTIVE and new_status != BranchStatus.ACTIVE:
             if target.is_primary:
                 other_active = [b for b in branches if b.id != target.id and b.status == BranchStatus.ACTIVE]
@@ -1121,6 +1140,12 @@ def deactivate_branch(shop_id, branch_id, actor):
         target = next((b for b in branches if str(b.id) == str(branch_id)), None)
         if not target:
             raise ValidationError({"branch_id": "Branch does not belong to this shop."})
+
+        from apps.malls.models import MallLease, MallLeaseStatus
+        if MallLease.objects.select_for_update().filter(branch=target, status=MallLeaseStatus.ACTIVE).exists():
+            raise ShopConflictError(
+                "Cannot deactivate branch while active mall leases exist. Terminate or vacate active leases first."
+            )
 
         if target.is_primary:
             other_active = [b for b in branches if b.id != target.id and b.status == BranchStatus.ACTIVE]

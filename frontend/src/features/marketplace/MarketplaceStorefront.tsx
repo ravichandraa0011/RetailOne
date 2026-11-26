@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
+  Building2,
   CheckCircle2,
   CreditCard,
   Loader2,
@@ -28,6 +29,7 @@ import {
   PaginatedResponse,
   PublicShopSummary,
 } from './types';
+import { PublicMallDetail, PublicMallSummary } from '../mall/types';
 import { useCartStore } from './useCartStore';
 
 interface MarketplaceStorefrontProps {
@@ -58,8 +60,10 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({ on
   const { user, isAuthenticated } = useAuthStore();
   const { cart, fetchCart, addItem, updateItemQuantity, clearCart } = useCartStore();
 
-  const [view, setView] = useState<'browse' | 'cart' | 'orders'>('browse');
+  const [view, setView] = useState<'browse' | 'malls' | 'cart' | 'orders'>('browse');
   const [shops, setShops] = useState<PublicShopSummary[]>([]);
+  const [malls, setMalls] = useState<PublicMallSummary[]>([]);
+  const [selectedMallDetail, setSelectedMallDetail] = useState<PublicMallDetail | null>(null);
   const [listings, setListings] = useState<MarketplaceListing[]>([]);
   const [orders, setOrders] = useState<MarketplaceOrder[]>([]);
   const [selectedListing, setSelectedListing] = useState<MarketplaceListing | null>(null);
@@ -68,6 +72,7 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({ on
 
   const [search, setSearch] = useState('');
   const [selectedShopSlug, setSelectedShopSlug] = useState('');
+  const [selectedMallSlug, setSelectedMallSlug] = useState('');
   const [inStockOnly, setInStockOnly] = useState(false);
 
   const [loading, setLoading] = useState(false);
@@ -99,23 +104,42 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({ on
     setLoading(true);
     setError(null);
     try {
-      const params: Record<string, string> = {};
-      if (search.trim()) params.q = search.trim();
-      if (selectedShopSlug) params.shop_slug = selectedShopSlug;
-      if (inStockOnly) params.in_stock_only = 'true';
+      const prodParams: Record<string, string> = {};
+      if (search.trim()) prodParams.q = search.trim();
+      if (selectedShopSlug) prodParams.shop_slug = selectedShopSlug;
+      if (selectedMallSlug) prodParams.mall_slug = selectedMallSlug;
+      if (inStockOnly) prodParams.in_stock_only = 'true';
 
-      const [shopsRes, prodRes] = await Promise.all([
-        apiClient.get<PaginatedResponse<PublicShopSummary>>('/api/v1/marketplace/shops/'),
-        apiClient.get<PaginatedResponse<MarketplaceListing>>('/api/v1/marketplace/products/', { params }),
+      const shopParams: Record<string, string> = {};
+      if (selectedMallSlug) shopParams.mall_slug = selectedMallSlug;
+
+      const [shopsRes, prodRes, mallsRes] = await Promise.all([
+        apiClient.get<PaginatedResponse<PublicShopSummary>>('/api/v1/marketplace/shops/', { params: shopParams }),
+        apiClient.get<PaginatedResponse<MarketplaceListing>>('/api/v1/marketplace/products/', { params: prodParams }),
+        apiClient.get<PaginatedResponse<PublicMallSummary>>('/api/v1/marketplace/malls/'),
       ]);
       setShops(shopsRes.data.results || []);
       setListings(prodRes.data.results || []);
+      setMalls(mallsRes.data.results || []);
     } catch (err) {
       setError(extractErr(err, 'Failed to load marketplace catalog.'));
     } finally {
       setLoading(false);
     }
-  }, [search, selectedShopSlug, inStockOnly]);
+  }, [search, selectedShopSlug, selectedMallSlug, inStockOnly]);
+
+  const loadMallDirectoryDetail = async (mallSlug: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiClient.get<PublicMallDetail>(`/api/v1/marketplace/malls/${mallSlug}/`);
+      setSelectedMallDetail(res.data);
+    } catch (err) {
+      setError(extractErr(err, 'Failed to load mall directory details.'));
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const loadBuyerOrders = useCallback(async () => {
     if (!isAuthenticated) return;
@@ -421,6 +445,19 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({ on
           <button
             type="button"
             onClick={() => {
+              setSelectedMallDetail(null);
+              setView('malls');
+            }}
+            className={`inline-flex items-center px-3 py-1.5 text-sm font-medium rounded-lg ${
+              view === 'malls' ? 'bg-brand-600 text-white' : 'text-gray-700 hover:bg-gray-100'
+            }`}
+          >
+            <Building2 className="w-4 h-4 mr-1.5" />
+            Mall Directory ({malls.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
               if (!isAuthenticated) {
                 onRequireAuth();
                 return;
@@ -483,6 +520,21 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({ on
                 className="w-full pl-9 pr-3 py-2 border border-gray-300 rounded-lg text-sm"
               />
             </div>
+            <select
+              value={selectedMallSlug}
+              onChange={(e) => {
+                setSelectedMallSlug(e.target.value);
+                setSelectedShopSlug('');
+              }}
+              className="px-3 py-2 border border-gray-300 rounded-lg text-sm bg-white"
+            >
+              <option value="">All Malls ({malls.length})</option>
+              {malls.map((m) => (
+                <option key={m.slug} value={m.slug}>
+                  {m.name} {m.city ? `(${m.city})` : ''}
+                </option>
+              ))}
+            </select>
             <select
               value={selectedShopSlug}
               onChange={(e) => setSelectedShopSlug(e.target.value)}
@@ -560,6 +612,133 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({ on
                       </span>
                     </div>
                   </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* PUBLIC MALL DIRECTORY */}
+      {view === 'malls' && (
+        <div className="space-y-5">
+          {selectedMallDetail ? (
+            <div className="bg-white border border-gray-200 rounded-xl p-5 space-y-5 shadow-sm">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-gray-100 pb-3">
+                <div>
+                  <h3 className="text-lg font-bold text-gray-900">{selectedMallDetail.name}</h3>
+                  <p className="text-xs text-gray-500">
+                    {[selectedMallDetail.address_line1, selectedMallDetail.city, selectedMallDetail.state]
+                      .filter(Boolean)
+                      .join(', ')}
+                    {selectedMallDetail.operating_hours ? ` · ${selectedMallDetail.operating_hours}` : ''}
+                  </p>
+                  {selectedMallDetail.description && (
+                    <p className="text-sm text-gray-600 mt-1">{selectedMallDetail.description}</p>
+                  )}
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedMallSlug(selectedMallDetail.slug);
+                      setSelectedShopSlug('');
+                      setView('browse');
+                    }}
+                    className="px-3 py-1.5 bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold rounded-lg"
+                  >
+                    Filter Catalog by this Mall
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedMallDetail(null)}
+                    className="px-3 py-1.5 border border-gray-300 text-gray-700 text-xs font-medium rounded-lg hover:bg-gray-50"
+                  >
+                    All Malls
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2 text-xs">
+                {selectedMallDetail.floors.map((fl) => (
+                  <span key={fl.code} className="px-2.5 py-1 bg-gray-100 rounded-full font-medium text-gray-700">
+                    {fl.code}: {fl.name}
+                  </span>
+                ))}
+              </div>
+
+              {selectedMallDetail.directory_stores.length === 0 ? (
+                <div className="p-6 text-center bg-gray-50 rounded-lg text-xs text-gray-500">
+                  No active stores currently listed in this mall directory.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {selectedMallDetail.directory_stores.map((st, idx) => (
+                    <div key={`${st.display_name}-${idx}`} className="p-4 border border-gray-200 rounded-xl space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="font-bold text-sm text-gray-900">{st.display_name}</div>
+                          <div className="text-xs text-gray-500">
+                            {st.branch_name} · Floor {st.floor_code}
+                          </div>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 text-[10px] font-semibold rounded-full ${
+                            st.is_marketplace_enabled
+                              ? 'bg-green-50 text-green-700 border border-green-200'
+                              : 'bg-gray-100 text-gray-600'
+                          }`}
+                        >
+                          {st.is_marketplace_enabled ? 'Online Store' : 'In-Mall Only'}
+                        </span>
+                      </div>
+                      <div className="text-xs text-gray-600 font-mono">
+                        Unit(s): {st.units.map((u) => u.unit_number).join(', ')}
+                      </div>
+                      {st.marketplace_shop_slug && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedMallSlug(selectedMallDetail.slug);
+                            setSelectedShopSlug(st.marketplace_shop_slug || '');
+                            setView('browse');
+                          }}
+                          className="text-xs font-semibold text-brand-700 hover:underline"
+                        >
+                          Browse Store Products →
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : malls.length === 0 ? (
+            <div className="p-10 text-center bg-white border border-dashed border-gray-300 rounded-xl text-sm text-gray-500">
+              No public malls available in the directory yet.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {malls.map((m) => (
+                <div
+                  key={m.slug}
+                  onClick={() => loadMallDirectoryDetail(m.slug)}
+                  className="bg-white border border-gray-200 rounded-xl p-5 shadow-sm hover:border-brand-400 cursor-pointer space-y-2"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-base text-gray-900 flex items-center gap-1.5">
+                      <Building2 className="w-4 h-4 text-brand-600" />
+                      {m.name}
+                    </span>
+                    <span className="text-xs px-2 py-0.5 bg-brand-50 text-brand-700 rounded-full font-medium">
+                      {m.active_store_count} stores
+                    </span>
+                  </div>
+                  <div className="text-xs text-gray-500 flex items-center gap-1">
+                    <MapPin className="w-3.5 h-3.5" />
+                    {[m.city, m.state].filter(Boolean).join(', ') || 'Location listed inside'}
+                  </div>
+                  {m.operating_hours && <div className="text-xs text-gray-600">Hours: {m.operating_hours}</div>}
                 </div>
               ))}
             </div>

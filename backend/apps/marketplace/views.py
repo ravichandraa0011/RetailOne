@@ -57,7 +57,8 @@ class PublicMarketplaceShopListView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        qs = services.public_eligible_shops_queryset()
+        mall_slug = (request.query_params.get("mall_slug") or "").strip() or None
+        qs = services.public_eligible_shops_queryset(mall_slug=mall_slug)
         search = (request.query_params.get("q") or "").strip()
         if search:
             qs = qs.filter(Q(name__icontains=search) | Q(code__icontains=search))
@@ -78,7 +79,8 @@ class PublicMarketplaceProductListView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        qs = services.public_listings_queryset()
+        mall_slug = (request.query_params.get("mall_slug") or "").strip() or None
+        qs = services.public_listings_queryset(mall_slug=mall_slug)
 
         q = (request.query_params.get("q") or "").strip()
         if q:

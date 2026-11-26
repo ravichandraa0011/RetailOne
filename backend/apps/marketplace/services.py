@@ -404,7 +404,7 @@ def transition_marketplace_listing_status(shop_id, listing_id, actor, target_sta
         return listing
 
 
-def public_eligible_shops_queryset():
+def public_eligible_shops_queryset(mall_slug: str | None = None):
     """Shops that are ACTIVE, opted into marketplace, and have an ACTIVE default fulfillment branch."""
     has_configured_active = Q(
         marketplace_settings__isnull=False,
@@ -421,16 +421,47 @@ def public_eligible_shops_queryset():
         status=ShopStatus.ACTIVE,
         is_marketplace_enabled=True,
     ).filter(has_configured_active | has_primary_fallback)
-    return (
+    qs = (
         Shop.objects.filter(status=ShopStatus.ACTIVE, is_marketplace_enabled=True)
         .filter(Exists(valid_settings_shops))
         .select_related("marketplace_settings", "marketplace_settings__default_fulfillment_branch")
         .order_by("name")
     )
+    clean_mall_slug = (mall_slug or "").strip()
+    if clean_mall_slug:
+        from apps.malls.models import MallLease, MallLeaseStatus, MallStatus, MallUnitStatus
+
+        base_lease_q = dict(
+            mall__slug=clean_mall_slug,
+            mall__status=MallStatus.ACTIVE,
+            mall__is_public_directory_enabled=True,
+            mall__organization__is_active=True,
+            status=MallLeaseStatus.ACTIVE,
+            unit__status=MallUnitStatus.OCCUPIED,
+            shop_id=OuterRef("pk"),
+            branch__status=BranchStatus.ACTIVE,
+        )
+        configured_branch_match = Exists(
+            MallLease.objects.filter(
+                branch_id=OuterRef("marketplace_settings__default_fulfillment_branch_id"),
+                **base_lease_q,
+            )
+        )
+        primary_branch_match = Exists(
+            MallLease.objects.filter(
+                branch__is_primary=True,
+                **base_lease_q,
+            )
+        )
+        qs = qs.filter(
+            Q(marketplace_settings__default_fulfillment_branch__isnull=False) & configured_branch_match
+            | Q(marketplace_settings__default_fulfillment_branch__isnull=True) & primary_branch_match
+        )
+    return qs
 
 
-def public_listings_queryset():
-    eligible_shops = public_eligible_shops_queryset().values("pk")
+def public_listings_queryset(mall_slug: str | None = None):
+    eligible_shops = public_eligible_shops_queryset(mall_slug=mall_slug).values("pk")
     active_offer_subq = MarketplaceListingVariant.objects.filter(
         listing_id=OuterRef("pk"),
         is_listed=True,

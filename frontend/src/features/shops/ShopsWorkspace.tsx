@@ -22,6 +22,7 @@ import { CustomersWorkspace } from '../customers/CustomersWorkspace';
 import { SellerMarketplaceWorkspace } from '../marketplace/SellerMarketplaceWorkspace';
 import { SellerOrdersWorkspace } from '../marketplace/SellerOrdersWorkspace';
 import { SellerPaymentsWorkspace } from '../marketplace/SellerPaymentsWorkspace';
+import { ShopMallLeasesPanel } from '../marketplace/ShopMallLeasesPanel';
 import { useShopStore } from './useShopStore';
 import {
   Branch,
@@ -58,7 +59,7 @@ export const ShopsWorkspace: React.FC = () => {
   const [orgMembers, setOrgMembers] = useState<OrganizationMember[]>([]);
   const [shopMembers, setShopMembers] = useState<ShopMembership[]>([]);
   const [branchStaff, setBranchStaff] = useState<BranchAssignment[]>([]);
-  const [activeTab, setActiveTab] = useState<'overview' | 'branches' | 'staff' | 'catalog' | 'inventory' | 'purchasing' | 'pos' | 'customers' | 'marketplace' | 'orders' | 'payments'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'branches' | 'staff' | 'catalog' | 'inventory' | 'purchasing' | 'pos' | 'customers' | 'marketplace' | 'orders' | 'payments' | 'mall-leases'>('overview');
   const [isLoadingShops, setIsLoadingShops] = useState(false);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -555,7 +556,7 @@ export const ShopsWorkspace: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {(['overview', 'branches', 'staff', 'catalog', 'inventory', 'purchasing', 'pos', 'customers', 'marketplace', 'orders', 'payments'] as const).map((tab) => (
+              {(['overview', 'branches', 'staff', 'catalog', 'inventory', 'purchasing', 'pos', 'customers', 'marketplace', 'orders', 'payments', 'mall-leases'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -565,7 +566,7 @@ export const ShopsWorkspace: React.FC = () => {
                       : 'text-gray-600 hover:bg-gray-100'
                     }`}
                 >
-                  {tab === 'pos' ? 'POS' : tab === 'orders' ? 'Online Orders' : tab}
+                  {tab === 'pos' ? 'POS' : tab === 'orders' ? 'Online Orders' : tab === 'mall-leases' ? 'Mall Leases' : tab}
                 </button>
               ))}
             </div>
@@ -1003,6 +1004,14 @@ export const ShopsWorkspace: React.FC = () => {
             <SellerPaymentsWorkspace
               shop={activeShop}
               canManageShop={Boolean(isShopWideManager || isOwnerTier)}
+            />
+          )}
+
+          {activeTab === 'mall-leases' && (
+            <ShopMallLeasesPanel
+              shop={activeShop}
+              branches={branches}
+              canManageLeases={Boolean(isShopWideManager || isOwnerTier)}
             />
           )}
         </div>

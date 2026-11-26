@@ -5,23 +5,26 @@ import { RegisterForm } from './features/auth/RegisterForm';
 import { OrganizationSwitcher } from './features/auth/OrganizationSwitcher';
 import { ShopSwitcher } from './features/shops/ShopSwitcher';
 import { ShopsWorkspace } from './features/shops/ShopsWorkspace';
+import { MallWorkspace } from './features/mall/MallWorkspace';
 import { MarketplaceStorefront } from './features/marketplace/MarketplaceStorefront';
 import { useCartStore } from './features/marketplace/useCartStore';
-import { ShieldCheck, LogOut, Store, Briefcase } from 'lucide-react';
+import { ShieldCheck, LogOut, Store, Briefcase, Building2 } from 'lucide-react';
 
 export const App: React.FC = () => {
   const { user, isAuthenticated, logout, activeOrganization } = useAuthStore();
   const resetCart = useCartStore((s) => s.reset);
   const [isRegister, setIsRegister] = useState(false);
-  const [mode, setMode] = useState<'saas' | 'marketplace'>(() =>
-    window.location.pathname.startsWith('/marketplace') ? 'marketplace' : 'saas'
-  );
+  const [mode, setMode] = useState<'saas' | 'malls' | 'marketplace'>(() => {
+    if (window.location.pathname.startsWith('/marketplace')) return 'marketplace';
+    if (window.location.pathname.startsWith('/malls')) return 'malls';
+    return 'saas';
+  });
   const [showAuthPrompt, setShowAuthPrompt] = useState(false);
 
-  const handleSwitchMode = (next: 'saas' | 'marketplace') => {
+  const handleSwitchMode = (next: 'saas' | 'malls' | 'marketplace') => {
     setMode(next);
     setShowAuthPrompt(false);
-    const targetPath = next === 'marketplace' ? '/marketplace' : '/';
+    const targetPath = next === 'marketplace' ? '/marketplace' : next === 'malls' ? '/malls' : '/';
     if (window.location.pathname !== targetPath) {
       window.history.pushState({}, '', targetPath);
     }
@@ -71,14 +74,26 @@ export const App: React.FC = () => {
             <Briefcase className="w-4 h-4 mr-1.5" />
             Business SaaS
           </button>
+          <button
+            type="button"
+            onClick={() => handleSwitchMode('malls')}
+            className={`inline-flex items-center px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
+              mode === 'malls'
+                ? 'bg-brand-600 text-white'
+                : 'text-gray-700 hover:bg-gray-100 border border-gray-200'
+            }`}
+          >
+            <Building2 className="w-4 h-4 mr-1.5" />
+            Malls
+          </button>
         </div>
 
         {isAuthenticated && user ? (
           <div className="flex items-center space-x-4">
-            {mode === 'saas' && (
+            {(mode === 'saas' || mode === 'malls') && (
               <>
                 <OrganizationSwitcher />
-                <ShopSwitcher />
+                {mode === 'saas' && <ShopSwitcher />}
               </>
             )}
 
@@ -184,7 +199,7 @@ export const App: React.FC = () => {
               </div>
             </div>
 
-            {activeOrganization && <ShopsWorkspace />}
+            {activeOrganization && (mode === 'malls' ? <MallWorkspace /> : <ShopsWorkspace />)}
           </div>
         )}
       </main>
