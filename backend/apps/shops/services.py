@@ -197,6 +197,9 @@ def create_shop(organization_id, actor, validated_data, owner_membership_id=None
         if Shop.objects.filter(organization=org, name=name).exists():
             raise ValidationError({"name": "A shop with this name already exists in this organization."})
 
+        from apps.subscriptions import services as sub_services
+        sub_services.enforce_shop_quota_locked(org)
+
         owner_org_mem = None
         if caller_org_mem.role == OrganizationRole.OWNER:
             if owner_membership_id:
@@ -477,6 +480,9 @@ def reactivate_shop(shop_id, actor, primary_branch_id=None):
         if shop.status != ShopStatus.INACTIVE:
             raise ValidationError("Only INACTIVE shops can be reactivated.")
 
+        from apps.subscriptions import services as sub_services
+        sub_services.enforce_shop_quota_locked(org)
+
         shop.status = ShopStatus.PENDING_SETUP
         shop.save(update_fields=["status", "updated_at"])
 
@@ -484,6 +490,8 @@ def reactivate_shop(shop_id, actor, primary_branch_id=None):
             target_branch = next((b for b in branches if str(b.id) == str(primary_branch_id)), None)
             if not target_branch:
                 raise ValidationError({"primary_branch_id": "Branch does not belong to this shop."})
+            if target_branch.status == BranchStatus.INACTIVE:
+                sub_services.enforce_branch_quota_locked(org)
             target_branch.status = BranchStatus.ACTIVE
             target_branch.is_primary = True
             target_branch.save(update_fields=["status", "is_primary", "updated_at"])
@@ -494,10 +502,14 @@ def reactivate_shop(shop_id, actor, primary_branch_id=None):
 
 def platform_suspend_shop(shop_id, actor):
     """
-    Platform-enforced suspension. Strictly restricted to platform superuser.
+    Platform-enforced suspension. Strictly restricted to active platform admins/superusers.
     Lock hierarchy: 1 -> 3 -> 5.
     """
-    if not getattr(actor, "is_superuser", False):
+    from apps.platform_admin.permissions import resolve_platform_operator
+    from apps.platform_admin.models import PlatformOperatorRole
+
+    allowed, role = resolve_platform_operator(actor)
+    if not allowed or role != PlatformOperatorRole.PLATFORM_ADMIN:
         raise PermissionDenied("Only platform administration can enforce a shop suspension.")
     org_id, _ = _resolve_shop_and_org_ids(shop_id)
     with transaction.atomic():
@@ -517,17 +529,26 @@ def platform_suspend_shop(shop_id, actor):
         return shop
 
 
-def platform_unsuspend_shop(shop_id, actor):
+def platform_unsuspend_shop(shop_id, actor, *, target_status=ShopStatus.PENDING_SETUP):
     """
-    Platform-admin clearance lifting SUSPENDED -> PENDING_SETUP.
-    Strictly restricted to platform superuser; shop/org owners cannot invoke this.
+    Platform-admin clearance lifting SUSPENDED -> PENDING_SETUP or INACTIVE.
+    Strictly restricted to active platform admins/superusers; shop/org owners cannot invoke this.
+    Never sets ShopStatus.ACTIVE directly while branches are inactive.
     Lock hierarchy: 1 -> 3 -> 5.
     """
-    if not getattr(actor, "is_superuser", False):
+    from apps.platform_admin.permissions import resolve_platform_operator
+    from apps.platform_admin.models import PlatformOperatorRole
+
+    allowed, role = resolve_platform_operator(actor)
+    if not allowed or role != PlatformOperatorRole.PLATFORM_ADMIN:
         raise PermissionDenied("Only platform administration can lift a platform suspension.")
+    if target_status not in (ShopStatus.PENDING_SETUP, ShopStatus.INACTIVE):
+        raise ValidationError("Reinstating a suspended shop can only transition to PENDING_SETUP or INACTIVE.")
     org_id, _ = _resolve_shop_and_org_ids(shop_id)
     with transaction.atomic():
-        Organization.objects.select_for_update().get(pk=org_id)
+        org = Organization.objects.select_for_update().get(pk=org_id)
+        if not org.is_active:
+            raise ValidationError("Cannot reinstate a shop while its organization is inactive.")
         shop = Shop.objects.select_for_update().get(pk=shop_id)
         branches = _get_locked_shop_branches(shop.id)
 
@@ -541,7 +562,7 @@ def platform_unsuspend_shop(shop_id, actor):
                     branch.status = BranchStatus.INACTIVE
                 branch.save(update_fields=["is_primary", "status", "updated_at"])
 
-        shop.status = ShopStatus.PENDING_SETUP
+        shop.status = target_status
         shop.save(update_fields=["status", "updated_at"])
         return shop
 
@@ -926,6 +947,10 @@ def create_branch(shop_id, actor, validated_data):
         if req_status != BranchStatus.ACTIVE and req_is_primary:
             raise ValidationError({"is_primary": "Only an ACTIVE branch can be designated as primary."})
 
+        if req_status != BranchStatus.INACTIVE:
+            from apps.subscriptions import services as sub_services
+            sub_services.enforce_branch_quota_locked(org)
+
         has_active_primary = any(b.status == BranchStatus.ACTIVE and b.is_primary for b in branches)
 
         if req_status == BranchStatus.ACTIVE:
@@ -1062,6 +1087,10 @@ def update_branch(shop_id, branch_id, actor, validated_data):
 
         if shop.status == ShopStatus.INACTIVE and new_status == BranchStatus.ACTIVE:
             raise ValidationError("Cannot activate a branch while its parent shop is INACTIVE.")
+
+        if target.status == BranchStatus.INACTIVE and new_status != BranchStatus.INACTIVE:
+            from apps.subscriptions import services as sub_services
+            sub_services.enforce_branch_quota_locked(org)
 
         # Handle status transitions for primary branch invariant and active mall leases
         if target.status == BranchStatus.ACTIVE and new_status == BranchStatus.INACTIVE:

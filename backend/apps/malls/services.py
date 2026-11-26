@@ -359,6 +359,9 @@ def create_mall(actor, validated_data: dict):
         if not org_mem or org_mem.role not in (OrganizationRole.OWNER, OrganizationRole.ADMIN):
             raise PermissionDenied("Only Organization Owners or Administrators can create malls.")
 
+        from apps.subscriptions import services as sub_services
+        sub_services.enforce_mall_quota_locked(org)
+
         code = validated_data["code"].strip().upper()
         name = validated_data["name"].strip()
         try:
@@ -401,6 +404,10 @@ def create_mall(actor, validated_data: dict):
 def update_mall(mall_id, actor, validated_data: dict, *, request=None):
     _authorize_mall_actor_read_only(request, mall_id, actor, require_role="admin")
     with transaction.atomic():
+        mall_row = Mall.objects.filter(pk=mall_id).values("organization_id").first()
+        if mall_row is None:
+            raise Http404("Mall not found.")
+        org = Organization.objects.select_for_update().get(pk=mall_row["organization_id"])
         mall = Mall.objects.select_for_update().get(pk=mall_id)
         if mall.status == MallStatus.SUSPENDED:
             raise PermissionDenied("Suspended malls cannot be modified by tenant users.")
@@ -408,6 +415,10 @@ def update_mall(mall_id, actor, validated_data: dict, *, request=None):
         new_status = validated_data.get("status", mall.status)
         if new_status == MallStatus.SUSPENDED and mall.status != MallStatus.SUSPENDED:
             raise PermissionDenied("Malls cannot self-suspend through tenant endpoints.")
+
+        if mall.status == MallStatus.INACTIVE and new_status != MallStatus.INACTIVE:
+            from apps.subscriptions import services as sub_services
+            sub_services.enforce_mall_quota_locked(org)
 
         # Do not silently terminate or hide active leases when moving out of ACTIVE status
         if mall.status == MallStatus.ACTIVE and new_status != MallStatus.ACTIVE:

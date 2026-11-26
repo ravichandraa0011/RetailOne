@@ -25,6 +25,7 @@ urlpatterns = [
     path('api/v1/marketplace/', include('apps.orders.buyer_urls')),
     path('api/v1/marketplace/', include('apps.payments.buyer_urls')),
     path('api/v1/payments/', include('apps.payments.urls')),
+    path('api/v1/platform/', include('apps.platform_admin.urls')),
 ]
 
 if settings.DEBUG:

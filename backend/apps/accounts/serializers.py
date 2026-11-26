@@ -106,9 +106,12 @@ class UserMembershipSummarySerializer(serializers.Serializer):
 
 class UserDetailSerializer(serializers.ModelSerializer):
     """
-    Detailed user profile serializer including active organization memberships.
+    Detailed user profile serializer including active organization memberships
+    and authoritative server-derived platform operator status.
     """
     memberships = serializers.SerializerMethodField()
+    is_platform_operator = serializers.SerializerMethodField()
+    platform_role = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -121,8 +124,24 @@ class UserDetailSerializer(serializers.ModelSerializer):
             'is_active',
             'date_joined',
             'memberships',
+            'is_platform_operator',
+            'platform_role',
         ]
         read_only_fields = fields
+
+    def _get_platform_status(self, obj):
+        if not hasattr(obj, '_cached_platform_status'):
+            from apps.platform_admin.permissions import resolve_platform_operator
+            obj._cached_platform_status = resolve_platform_operator(obj)
+        return obj._cached_platform_status
+
+    def get_is_platform_operator(self, obj):
+        allowed, _ = self._get_platform_status(obj)
+        return allowed
+
+    def get_platform_role(self, obj):
+        allowed, role = self._get_platform_status(obj)
+        return role if allowed else None
 
     def get_memberships(self, obj):
         memberships = obj.organization_memberships.filter(

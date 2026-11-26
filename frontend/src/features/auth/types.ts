@@ -1,3 +1,5 @@
+export type PlatformRole = 'PLATFORM_ADMIN' | 'COMPLIANCE_REVIEWER';
+
 export interface User {
   id: string;
   email: string;
@@ -7,6 +9,8 @@ export interface User {
   is_active: boolean;
   date_joined: string;
   memberships: UserMembershipSummary[];
+  is_platform_operator?: boolean;
+  platform_role?: PlatformRole | null;
 }
 
 export interface UserMembershipSummary {

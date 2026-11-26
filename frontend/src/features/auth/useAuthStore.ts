@@ -10,6 +10,7 @@ interface AuthState {
   isAuthenticated: boolean;
 
   setAuth: (user: User, accessToken: string, refreshToken: string) => void;
+  setUser: (user: User) => void;
   setTokens: (accessToken: string, refreshToken: string) => void;
   setActiveOrganization: (org: UserMembershipSummary | null) => void;
   logout: () => void;
@@ -31,6 +32,18 @@ export const useAuthStore = create<AuthState>((set) => ({
       refreshToken,
       activeOrganization: activeOrg,
       isAuthenticated: true,
+    });
+  },
+
+  setUser: (user) => {
+    set((state) => {
+      const stillValidOrg =
+        state.activeOrganization &&
+        user.memberships?.find((m) => m.organization_id === state.activeOrganization?.organization_id);
+      return {
+        user,
+        activeOrganization: stillValidOrg || (user.memberships?.length > 0 ? user.memberships[0] : null),
+      };
     });
   },
 
