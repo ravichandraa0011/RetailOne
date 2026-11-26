@@ -13,6 +13,7 @@ import { apiClient } from '../../services/api';
 import { useAuthStore } from '../auth/useAuthStore';
 import { PaginatedResponse } from '../marketplace/types';
 import { OrganizationMember } from '../shops/types';
+import { MallAnalyticsDashboard } from '../analytics/MallAnalyticsDashboard';
 import {
   Mall,
   MallFloor,
@@ -49,7 +50,7 @@ export const MallWorkspace: React.FC = () => {
   const { user, activeOrganization } = useAuthStore();
   const [malls, setMalls] = useState<Mall[]>([]);
   const [activeMall, setActiveMall] = useState<Mall | null>(null);
-  const [activeTab, setActiveTab] = useState<'overview' | 'topology' | 'leases' | 'members'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'analytics' | 'topology' | 'leases' | 'members'>('overview');
 
   const [summary, setSummary] = useState<MallSummary | null>(null);
   const [floors, setFloors] = useState<MallFloor[]>([]);
@@ -508,7 +509,7 @@ export const MallWorkspace: React.FC = () => {
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
-              {(['overview', 'topology', 'leases', 'members'] as const).map((tab) => (
+              {(['overview', 'analytics', 'topology', 'leases', 'members'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -621,6 +622,9 @@ export const MallWorkspace: React.FC = () => {
               </form>
             </div>
           )}
+
+          {/* ANALYTICS */}
+          {activeTab === 'analytics' && <MallAnalyticsDashboard key={activeMall.id} mall={activeMall} />}
 
           {/* FLOORS & UNITS */}
           {activeTab === 'topology' && (

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  BarChart3,
   Building2,
   CheckCircle2,
   ChevronLeft,
@@ -21,6 +22,7 @@ import { User } from '../auth/types';
 import { useAuthStore } from '../auth/useAuthStore';
 import { PaginatedResponse } from '../marketplace/types';
 import { GovernanceConfirmDialog } from './GovernanceConfirmDialog';
+import { PlatformAnalyticsDashboard } from '../analytics/PlatformAnalyticsDashboard';
 import {
   PlatformAuditLog,
   PlatformHealthSummary,
@@ -36,6 +38,7 @@ import {
 
 type PlatformTab =
   | 'overview'
+  | 'analytics'
   | 'organizations'
   | 'shops'
   | 'malls'
@@ -116,6 +119,7 @@ export const PlatformAdminWorkspace: React.FC = () => {
   const isPlatformAdmin = user?.platform_role === 'PLATFORM_ADMIN';
 
   const [tab, setTab] = useState<PlatformTab>('overview');
+  const [analyticsRefreshKey, setAnalyticsRefreshKey] = useState(0);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -306,6 +310,9 @@ export const PlatformAdminWorkspace: React.FC = () => {
   }, [auditPage, auditTargetFilter]);
 
   const refreshActiveTab = useCallback(async () => {
+    if (tab === 'analytics') {
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
@@ -568,7 +575,13 @@ export const PlatformAdminWorkspace: React.FC = () => {
         </div>
         <button
           type="button"
-          onClick={refreshActiveTab}
+          onClick={() => {
+            if (tab === 'analytics') {
+              setAnalyticsRefreshKey((k) => k + 1);
+            } else {
+              void refreshActiveTab();
+            }
+          }}
           disabled={loading || busy}
           className="inline-flex items-center px-3 py-1.5 text-xs font-medium bg-gray-100 hover:bg-gray-200 rounded-lg text-gray-700 disabled:opacity-50"
         >
@@ -582,6 +595,7 @@ export const PlatformAdminWorkspace: React.FC = () => {
         {(
           [
             { id: 'overview', label: 'Overview', icon: Activity },
+            { id: 'analytics', label: 'Analytics', icon: BarChart3 },
             { id: 'organizations', label: 'Organizations', icon: Layers },
             { id: 'shops', label: 'Shops', icon: Store },
             { id: 'malls', label: 'Malls', icon: Building2 },
@@ -687,6 +701,14 @@ export const PlatformAdminWorkspace: React.FC = () => {
             </div>
           )}
         </div>
+      )}
+
+      {/* ANALYTICS */}
+      {tab === 'analytics' && (
+        <PlatformAnalyticsDashboard
+          key={analyticsRefreshKey}
+          onAuthError={syncAuthOnForbidden}
+        />
       )}
 
       {/* ORGANIZATIONS */}

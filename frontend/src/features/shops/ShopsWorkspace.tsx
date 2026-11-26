@@ -23,6 +23,7 @@ import { SellerMarketplaceWorkspace } from '../marketplace/SellerMarketplaceWork
 import { SellerOrdersWorkspace } from '../marketplace/SellerOrdersWorkspace';
 import { SellerPaymentsWorkspace } from '../marketplace/SellerPaymentsWorkspace';
 import { ShopMallLeasesPanel } from '../marketplace/ShopMallLeasesPanel';
+import { ShopAnalyticsDashboard } from '../analytics/ShopAnalyticsDashboard';
 import { useShopStore } from './useShopStore';
 import {
   Branch,
@@ -59,7 +60,7 @@ export const ShopsWorkspace: React.FC = () => {
   const [orgMembers, setOrgMembers] = useState<OrganizationMember[]>([]);
   const [shopMembers, setShopMembers] = useState<ShopMembership[]>([]);
   const [branchStaff, setBranchStaff] = useState<BranchAssignment[]>([]);
-  const [activeTab, setActiveTab] = useState<'overview' | 'branches' | 'staff' | 'catalog' | 'inventory' | 'purchasing' | 'pos' | 'customers' | 'marketplace' | 'orders' | 'payments' | 'mall-leases'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'analytics' | 'branches' | 'staff' | 'catalog' | 'inventory' | 'purchasing' | 'pos' | 'customers' | 'marketplace' | 'orders' | 'payments' | 'mall-leases'>('overview');
   const [isLoadingShops, setIsLoadingShops] = useState(false);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -556,7 +557,7 @@ export const ShopsWorkspace: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {(['overview', 'branches', 'staff', 'catalog', 'inventory', 'purchasing', 'pos', 'customers', 'marketplace', 'orders', 'payments', 'mall-leases'] as const).map((tab) => (
+              {(['overview', 'analytics', 'branches', 'staff', 'catalog', 'inventory', 'purchasing', 'pos', 'customers', 'marketplace', 'orders', 'payments', 'mall-leases'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -1012,6 +1013,14 @@ export const ShopsWorkspace: React.FC = () => {
               shop={activeShop}
               branches={branches}
               canManageLeases={Boolean(isShopWideManager || isOwnerTier)}
+            />
+          )}
+
+          {activeTab === 'analytics' && (
+            <ShopAnalyticsDashboard
+              key={activeShop.id}
+              shop={activeShop}
+              branches={branches}
             />
           )}
         </div>
