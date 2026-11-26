@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { apiClient } from './services/api';
+import { apiClient, logoutSession } from './services/api';
 import { User } from './features/auth/types';
 import { useAuthStore } from './features/auth/useAuthStore';
 import { LoginForm } from './features/auth/LoginForm';
@@ -35,7 +35,7 @@ const resolveModeFromPathname = (pathname: string): AppMode => {
 };
 
 export const App: React.FC = () => {
-  const { user, isAuthenticated, setUser, setActiveOrganization, logout, activeOrganization } = useAuthStore();
+  const { user, isAuthenticated, setUser, setActiveOrganization, activeOrganization } = useAuthStore();
   const resetCart = useCartStore((s) => s.reset);
   const resetNotifications = useNotificationStore((s) => s.reset);
   const [isRegister, setIsRegister] = useState(false);
@@ -90,13 +90,13 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    await logoutSession();
     resetCart();
     resetNotifications();
     setSaasNavIntent(null);
     setMallNavIntent(null);
     setMarketplaceNavIntent(null);
-    logout();
     if (mode === 'notifications' || mode === 'platform') {
       setMode('saas');
       if (window.location.pathname !== '/') {
@@ -266,7 +266,10 @@ export const App: React.FC = () => {
             </div>
 
             <button
-              onClick={handleLogout}
+              type="button"
+              onClick={() => {
+                void handleLogout();
+              }}
               title="Sign Out"
               className="p-2 text-gray-500 hover:text-red-600 rounded-lg hover:bg-gray-100 transition-colors"
             >

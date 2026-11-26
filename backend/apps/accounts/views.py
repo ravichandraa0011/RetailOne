@@ -1,8 +1,13 @@
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.middleware.csrf import get_token, rotate_token
 from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.views import TokenRefreshView
+from .cookies import clear_refresh_cookie, enforce_csrf, set_refresh_cookie
 from .serializers import (
     UserRegisterSerializer,
     UserLoginSerializer,
@@ -11,6 +16,21 @@ from .serializers import (
     PasswordChangeSerializer,
     LogoutSerializer,
 )
+
+User = get_user_model()
+
+
+class CsrfTokenView(APIView):
+    """
+    Public endpoint ensuring a CSRF cookie is set and returning the token for allowed origins.
+    GET /api/v1/auth/csrf/
+    """
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        csrf_token = get_token(request._request)
+        return Response({"csrf_token": csrf_token}, status=status.HTTP_200_OK)
 
 
 class RegisterView(APIView):
@@ -35,7 +55,8 @@ class RegisterView(APIView):
 
 class LoginView(APIView):
     """
-    Public login endpoint returning JWT tokens.
+    Public login endpoint returning an access token in JSON and storing the
+    refresh token strictly in an HttpOnly cookie.
     POST /api/v1/auth/login/
     """
     permission_classes = [AllowAny]
@@ -44,14 +65,66 @@ class LoginView(APIView):
         serializer = UserLoginSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
-        return Response(
+
+        rotate_token(request._request)
+        csrf_token = get_token(request._request)
+
+        response = Response(
             {
                 "access": data['access'],
-                "refresh": data['refresh'],
                 "user": UserDetailSerializer(data['user']).data,
+                "csrf_token": csrf_token,
             },
             status=status.HTTP_200_OK,
         )
+        set_refresh_cookie(response, data['refresh'])
+        return response
+
+
+class CookieTokenRefreshView(TokenRefreshView):
+    """
+    CSRF-protected refresh endpoint reading the refresh token from the HttpOnly
+    cookie, rotating it when configured, and returning only a new access token.
+    POST /api/v1/auth/refresh/
+    """
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request, *args, **kwargs):
+        enforce_csrf(request)
+
+        raw_refresh = request.COOKIES.get(settings.AUTH_REFRESH_COOKIE_NAME)
+        if not raw_refresh:
+            return Response(
+                {
+                    "detail": "Refresh token cookie was not provided.",
+                    "code": "token_not_valid",
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        serializer = self.get_serializer(data={"refresh": raw_refresh})
+        try:
+            serializer.is_valid(raise_exception=True)
+        except (TokenError, User.DoesNotExist):
+            response = Response(
+                {
+                    "detail": "Token is invalid or expired.",
+                    "code": "token_not_valid",
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+            clear_refresh_cookie(response)
+            return response
+
+        validated = serializer.validated_data
+        response = Response(
+            {"access": validated["access"]},
+            status=status.HTTP_200_OK,
+        )
+        if validated.get("refresh"):
+            set_refresh_cookie(response, validated["refresh"])
+        return response
 
 
 class CurrentUserView(APIView):
@@ -94,13 +167,21 @@ class PasswordChangeView(APIView):
 
 class LogoutView(APIView):
     """
-    Protected logout endpoint blacklisting the provided refresh token.
+    Protected, CSRF-validated logout endpoint blacklisting the HttpOnly refresh
+    token cookie and clearing it from the client.
     POST /api/v1/auth/logout/
     """
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        serializer = LogoutSerializer(data=request.data)
+        enforce_csrf(request)
+
+        raw_refresh = request.COOKIES.get(settings.AUTH_REFRESH_COOKIE_NAME)
+        payload = {"refresh": raw_refresh} if raw_refresh is not None else {}
+        serializer = LogoutSerializer(data=payload, context={'request': request})
         serializer.is_valid(raise_exception=True)
         serializer.save()
-        return Response({"message": "Successfully logged out."}, status=status.HTTP_200_OK)
+
+        response = Response({"message": "Successfully logged out."}, status=status.HTTP_200_OK)
+        clear_refresh_cookie(response)
+        return response

@@ -21,13 +21,10 @@ export interface UserMembershipSummary {
   status: 'INVITED' | 'ACTIVE' | 'SUSPENDED' | 'REMOVED';
 }
 
-export interface AuthTokens {
+export interface AuthResponse {
   access: string;
-  refresh: string;
-}
-
-export interface AuthResponse extends AuthTokens {
   user: User;
+  csrf_token?: string;
 }
 
 export interface Organization {

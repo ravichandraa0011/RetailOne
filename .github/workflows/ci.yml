@@ -1,4 +1,4 @@
-name: RetailOne Foundation CI
+name: RetailOne CI
 
 on:
   push:
@@ -6,36 +6,128 @@ on:
   pull_request:
     branches: [ main, develop ]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   backend-checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: retailone_ci
+          POSTGRES_USER: retailone_ci_user
+          POSTGRES_PASSWORD: ci_test_password_not_for_production
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U retailone_ci_user -d retailone_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings.local
+      DJANGO_SECRET_KEY: ci-ephemeral-secret-key-not-for-production-use-only
+      DJANGO_DEBUG: 'True'
+      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1
+      POSTGRES_DB: retailone_ci
+      POSTGRES_USER: retailone_ci_user
+      POSTGRES_PASSWORD: ci_test_password_not_for_production
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: '5432'
+      ALLOW_SANDBOX_PAYMENT_SIMULATION: 'False'
+      RETAILONE_SANDBOX_KEY_SECRET: ci-sandbox-key-secret-not-for-production
+      RETAILONE_SANDBOX_WEBHOOK_SECRET: ci-sandbox-webhook-secret-not-for-production
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: backend/requirements/*.txt
 
-      - name: Install dependencies
+      - name: Install backend dependencies
         run: |
           python -m pip install --upgrade pip
-          if [ -f backend/requirements/local.txt ]; then pip install -r backend/requirements/local.txt; fi
+          pip install -r backend/requirements/local.txt
 
-      - name: Verify Docker Compose Configuration
-        run: |
-          docker compose config --quiet
+      - name: Run Django system checks
+        working-directory: backend
+        run: python manage.py check
+
+      - name: Verify no pending migrations
+        working-directory: backend
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Run Django test suite
+        working-directory: backend
+        run: python manage.py test tests --noinput -v 2
 
   frontend-checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@v4
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Verify package.json syntax
+        run: node -e "JSON.parse(require('fs').readFileSync('./frontend/package.json', 'utf8'))"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Run ESLint
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Run TypeScript type check
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      - name: Run Vite production build
+        working-directory: frontend
+        run: npm run build
+
+  compose-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Verify Docker Compose configuration
         run: |
-          node -e "JSON.parse(require('fs').readFileSync('./frontend/package.json', 'utf8'))"
+          created_env=0
+          cleanup() {
+            if [ "$created_env" -eq 1 ]; then
+              rm -f .env
+            fi
+          }
+          trap cleanup EXIT
+          if [ ! -f .env ]; then
+            cp .env.example .env
+            created_env=1
+          fi
+          docker compose config --quiet

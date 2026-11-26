@@ -6,13 +6,14 @@ import { useNotificationStore } from '../notifications/useNotificationStore';
 interface AuthState {
   user: User | null;
   accessToken: string | null;
-  refreshToken: string | null;
+  csrfToken: string | null;
   activeOrganization: UserMembershipSummary | null;
   isAuthenticated: boolean;
 
-  setAuth: (user: User, accessToken: string, refreshToken: string) => void;
+  setAuth: (user: User, accessToken: string, csrfToken?: string | null) => void;
   setUser: (user: User) => void;
-  setTokens: (accessToken: string, refreshToken: string) => void;
+  setAccessToken: (accessToken: string, csrfToken?: string | null) => void;
+  setCsrfToken: (csrfToken: string | null) => void;
   setActiveOrganization: (org: UserMembershipSummary | null) => void;
   logout: () => void;
 }
@@ -20,11 +21,11 @@ interface AuthState {
 export const useAuthStore = create<AuthState>((set) => ({
   user: null,
   accessToken: null,
-  refreshToken: null,
+  csrfToken: null,
   activeOrganization: null,
   isAuthenticated: false,
 
-  setAuth: (user, accessToken, refreshToken) => {
+  setAuth: (user, accessToken, csrfToken = null) => {
     // Select the first active organization by default if available and clear prior user workspace/notification state
     useShopStore.getState().reset();
     useNotificationStore.getState().reset();
@@ -32,7 +33,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     set({
       user,
       accessToken,
-      refreshToken,
+      csrfToken,
       activeOrganization: activeOrg,
       isAuthenticated: true,
     });
@@ -50,8 +51,15 @@ export const useAuthStore = create<AuthState>((set) => ({
     });
   },
 
-  setTokens: (accessToken, refreshToken) => {
-    set({ accessToken, refreshToken });
+  setAccessToken: (accessToken, csrfToken) => {
+    set((state) => ({
+      accessToken,
+      csrfToken: csrfToken !== undefined ? csrfToken : state.csrfToken,
+    }));
+  },
+
+  setCsrfToken: (csrfToken) => {
+    set({ csrfToken });
   },
 
   setActiveOrganization: (activeOrganization) => {
@@ -65,7 +73,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     set({
       user: null,
       accessToken: null,
-      refreshToken: null,
+      csrfToken: null,
       activeOrganization: null,
       isAuthenticated: false,
     });

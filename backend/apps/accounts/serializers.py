@@ -1,6 +1,8 @@
 from rest_framework import serializers
 from django.contrib.auth import authenticate
 from django.contrib.auth.password_validation import validate_password
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.settings import api_settings as simplejwt_settings
 from rest_framework_simplejwt.tokens import RefreshToken
 from .models import User
 
@@ -197,18 +199,30 @@ class PasswordChangeSerializer(serializers.Serializer):
 
 class LogoutSerializer(serializers.Serializer):
     """
-    Serializer for blacklisting refresh token on user logout.
+    Serializer for validating and blacklisting the refresh token on user logout.
     """
-    refresh = serializers.CharField(required=True)
+    refresh = serializers.CharField(required=True, allow_blank=False)
 
     def validate(self, attrs):
-        self.token = attrs['refresh']
+        raw_token = attrs['refresh']
+        request = self.context.get('request')
+        try:
+            token = RefreshToken(raw_token)
+        except TokenError:
+            raise serializers.ValidationError({"refresh": "Invalid or already blacklisted token."})
+
+        if request and getattr(request, 'user', None) and request.user.is_authenticated:
+            token_user_id = token.payload.get(simplejwt_settings.USER_ID_CLAIM)
+            user_id = getattr(request.user, simplejwt_settings.USER_ID_FIELD, None)
+            if str(token_user_id) != str(user_id):
+                raise serializers.ValidationError({"refresh": "Invalid or already blacklisted token."})
+
+        self.token = token
         return attrs
 
     def save(self, **kwargs):
         try:
-            token = RefreshToken(self.token)
-            token.blacklist()
-        except Exception:
+            self.token.blacklist()
+        except TokenError:
             raise serializers.ValidationError({"refresh": "Invalid or already blacklisted token."})
 

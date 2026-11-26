@@ -1,9 +1,12 @@
 import uuid
+from datetime import timedelta
+from django.conf import settings
+from django.test import override_settings
 from django.urls import reverse
 from django.contrib.auth import get_user_model
 from rest_framework import status
-from rest_framework.test import APITestCase
-from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework.test import APIClient, APITestCase
+from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
 from apps.organizations.models import (
     Organization,
@@ -131,8 +134,22 @@ class AuthenticationAndOrganizationTests(APITestCase):
         response = self.client.post(url, payload, format='json')
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertIn("access", response.data)
-        self.assertIn("refresh", response.data)
+        self.assertNotIn("refresh", response.data)
+        self.assertIn("csrf_token", response.data)
         self.assertIn("user", response.data)
+
+        refresh_cookie = response.cookies.get(settings.AUTH_REFRESH_COOKIE_NAME)
+        self.assertIsNotNone(refresh_cookie)
+        self.assertTrue(refresh_cookie.value)
+        self.assertTrue(refresh_cookie["httponly"])
+        self.assertEqual(refresh_cookie["path"], settings.AUTH_REFRESH_COOKIE_PATH)
+        self.assertEqual(refresh_cookie["samesite"], settings.AUTH_REFRESH_COOKIE_SAMESITE)
+        self.assertEqual(int(refresh_cookie["max-age"]), 7 * 24 * 60 * 60)
+        self.assertEqual(bool(refresh_cookie["secure"]), bool(settings.AUTH_REFRESH_COOKIE_SECURE))
+
+        csrf_cookie = response.cookies.get(settings.CSRF_COOKIE_NAME)
+        self.assertIsNotNone(csrf_cookie)
+        self.assertTrue(csrf_cookie.value)
 
     def test_user_login_invalid_password(self):
         url = reverse('auth-login')
@@ -412,49 +429,334 @@ class AuthenticationAndOrganizationTests(APITestCase):
         self.assertEqual(new_login.status_code, status.HTTP_200_OK)
 
     def test_token_rotation_and_blacklisting_on_logout(self):
-        """Verify refresh rotation and token blacklisting on logout."""
-        # 1. Login to obtain tokens
-        login_resp = self.client.post(
+        """Verify HttpOnly cookie refresh rotation, CSRF enforcement, and blacklisting on logout."""
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        trusted_origin = "http://localhost:5173"
+
+        # 1. Login to obtain in-memory access token, CSRF token, and HttpOnly refresh cookie
+        login_resp = csrf_client.post(
             reverse('auth-login'),
             {"email": self.user2.email, "password": "StrongPassword123!"},
             format='json',
+            HTTP_ORIGIN=trusted_origin,
         )
-        refresh_token = login_resp.data["refresh"]
+        self.assertEqual(login_resp.status_code, status.HTTP_200_OK)
+        self.assertNotIn("refresh", login_resp.data)
         access_token = login_resp.data["access"]
+        csrf_token = login_resp.data["csrf_token"]
+        initial_refresh = login_resp.cookies[settings.AUTH_REFRESH_COOKIE_NAME].value
 
         # Verify access token exp - iat is 15 minutes (900 seconds)
-        from rest_framework_simplejwt.tokens import AccessToken
         token_obj = AccessToken(access_token)
         lifetime_seconds = token_obj['exp'] - token_obj['iat']
-        self.assertEqual(lifetime_seconds, 900)  # 15 minutes
+        self.assertEqual(lifetime_seconds, 900)
 
-        # 2. Refresh token rotation
-        refresh_resp = self.client.post(
+        # 2. Refresh token rotation via HttpOnly cookie + CSRF header
+        refresh_resp = csrf_client.post(
             reverse('auth-refresh'),
-            {"refresh": refresh_token},
+            {},
             format='json',
+            HTTP_ORIGIN=trusted_origin,
+            HTTP_X_CSRFTOKEN=csrf_token,
         )
         self.assertEqual(refresh_resp.status_code, status.HTTP_200_OK)
-        new_refresh = refresh_resp.data["refresh"]
-        self.assertNotEqual(refresh_token, new_refresh)
+        self.assertIn("access", refresh_resp.data)
+        self.assertNotIn("refresh", refresh_resp.data)
+        rotated_refresh = refresh_resp.cookies[settings.AUTH_REFRESH_COOKIE_NAME].value
+        self.assertNotEqual(initial_refresh, rotated_refresh)
+        self.assertTrue(refresh_resp.cookies[settings.AUTH_REFRESH_COOKIE_NAME]["httponly"])
+        self.assertEqual(refresh_resp.cookies[settings.AUTH_REFRESH_COOKIE_NAME]["path"], settings.AUTH_REFRESH_COOKIE_PATH)
 
-        # 3. Logout with blacklisting
-        headers = {'HTTP_AUTHORIZATION': f'Bearer {refresh_resp.data["access"]}'}
-        logout_resp = self.client.post(
-            reverse('auth-logout'),
-            {"refresh": new_refresh},
-            format='json',
-            **headers,
-        )
-        self.assertEqual(logout_resp.status_code, status.HTTP_200_OK)
-
-        # 4. Attempt to use blacklisted refresh token
-        replay_resp = self.client.post(
+        # Old pre-rotation token is blacklisted and rejected even if replayed in cookie
+        csrf_client.cookies[settings.AUTH_REFRESH_COOKIE_NAME] = initial_refresh
+        old_replay_resp = csrf_client.post(
             reverse('auth-refresh'),
-            {"refresh": new_refresh},
+            {},
             format='json',
+            HTTP_ORIGIN=trusted_origin,
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(old_replay_resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Restore rotated cookie and perform CSRF-validated logout
+        csrf_client.cookies[settings.AUTH_REFRESH_COOKIE_NAME] = rotated_refresh
+        headers = {
+            'HTTP_AUTHORIZATION': f'Bearer {refresh_resp.data["access"]}',
+            'HTTP_ORIGIN': trusted_origin,
+            'HTTP_X_CSRFTOKEN': csrf_token,
+        }
+        logout_resp = csrf_client.post(reverse('auth-logout'), {}, format='json', **headers)
+        self.assertEqual(logout_resp.status_code, status.HTTP_200_OK)
+        cleared_cookie = logout_resp.cookies.get(settings.AUTH_REFRESH_COOKIE_NAME)
+        self.assertIsNotNone(cleared_cookie)
+        self.assertEqual(cleared_cookie.value, '')
+        self.assertEqual(int(cleared_cookie["max-age"]), 0)
+        self.assertTrue(cleared_cookie["httponly"])
+        self.assertEqual(cleared_cookie["path"], settings.AUTH_REFRESH_COOKIE_PATH)
+
+        # 4. Attempt to replay the blacklisted refresh token after logout
+        csrf_client.cookies[settings.AUTH_REFRESH_COOKIE_NAME] = rotated_refresh
+        replay_resp = csrf_client.post(
+            reverse('auth-refresh'),
+            {},
+            format='json',
+            HTTP_ORIGIN=trusted_origin,
+            HTTP_X_CSRFTOKEN=csrf_token,
         )
         self.assertEqual(replay_resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_cookie_refresh_rejects_missing_body_only_invalid_expired_and_inactive(self):
+        """Verify /auth/refresh/ enforces cookie presence, validity, expiry, and active user status."""
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        trusted_origin = "http://localhost:5173"
+
+        csrf_resp = csrf_client.get(reverse('auth-csrf'), HTTP_ORIGIN=trusted_origin)
+        self.assertEqual(csrf_resp.status_code, status.HTTP_200_OK)
+        csrf_token = csrf_resp.data["csrf_token"]
+        self.assertIn(settings.CSRF_COOKIE_NAME, csrf_resp.cookies)
+
+        # 1. Missing refresh cookie -> 401
+        missing_resp = csrf_client.post(
+            reverse('auth-refresh'),
+            {},
+            format='json',
+            HTTP_ORIGIN=trusted_origin,
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(missing_resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # 2. Body-supplied refresh token WITHOUT HttpOnly cookie MUST be rejected (401)
+        direct_token = str(RefreshToken.for_user(self.user1))
+        body_only_resp = csrf_client.post(
+            reverse('auth-refresh'),
+            {"refresh": direct_token},
+            format='json',
+            HTTP_ORIGIN=trusted_origin,
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(body_only_resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # 3. Malformed cookie -> 401 and cookie cleared
+        csrf_client.cookies[settings.AUTH_REFRESH_COOKIE_NAME] = "not-a-valid-jwt"
+        invalid_resp = csrf_client.post(
+            reverse('auth-refresh'),
+            {},
+            format='json',
+            HTTP_ORIGIN=trusted_origin,
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(invalid_resp.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(int(invalid_resp.cookies[settings.AUTH_REFRESH_COOKIE_NAME]["max-age"]), 0)
+
+        # 4. Expired refresh token -> 401 and cookie cleared
+        expired_token = RefreshToken.for_user(self.user1)
+        expired_token.set_exp(lifetime=timedelta(seconds=-10))
+        csrf_client.cookies[settings.AUTH_REFRESH_COOKIE_NAME] = str(expired_token)
+        expired_resp = csrf_client.post(
+            reverse('auth-refresh'),
+            {},
+            format='json',
+            HTTP_ORIGIN=trusted_origin,
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(expired_resp.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(int(expired_resp.cookies[settings.AUTH_REFRESH_COOKIE_NAME]["max-age"]), 0)
+
+        # 5. Deactivated user refresh token -> 401
+        inactive_user = User.objects.create_user(
+            email="inactive_refresh@retailone.test",
+            password="StrongPassword123!",
+            is_active=True,
+        )
+        inactive_refresh = str(RefreshToken.for_user(inactive_user))
+        inactive_user.is_active = False
+        inactive_user.save(update_fields=["is_active"])
+        csrf_client.cookies[settings.AUTH_REFRESH_COOKIE_NAME] = inactive_refresh
+        inactive_resp = csrf_client.post(
+            reverse('auth-refresh'),
+            {},
+            format='json',
+            HTTP_ORIGIN=trusted_origin,
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(inactive_resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_csrf_protection_enforced_on_refresh_and_logout(self):
+        """Verify missing/invalid CSRF tokens and untrusted origins are rejected (403) without clearing valid cookies."""
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        trusted_origin = "http://localhost:5173"
+
+        login_resp = csrf_client.post(
+            reverse('auth-login'),
+            {"email": self.user1.email, "password": "StrongPassword123!"},
+            format='json',
+            HTTP_ORIGIN=trusted_origin,
+        )
+        self.assertEqual(login_resp.status_code, status.HTTP_200_OK)
+        access_token = login_resp.data["access"]
+        csrf_token = login_resp.data["csrf_token"]
+        refresh_val = login_resp.cookies[settings.AUTH_REFRESH_COOKIE_NAME].value
+
+        # Refresh without X-CSRFToken header -> 403 and cookie NOT cleared
+        no_csrf_refresh = csrf_client.post(
+            reverse('auth-refresh'),
+            {},
+            format='json',
+            HTTP_ORIGIN=trusted_origin,
+        )
+        self.assertEqual(no_csrf_refresh.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertNotIn(settings.AUTH_REFRESH_COOKIE_NAME, no_csrf_refresh.cookies)
+
+        # Refresh with wrong X-CSRFToken header -> 403
+        bad_csrf_refresh = csrf_client.post(
+            reverse('auth-refresh'),
+            {},
+            format='json',
+            HTTP_ORIGIN=trusted_origin,
+            HTTP_X_CSRFTOKEN="tampered-csrf-token",
+        )
+        self.assertEqual(bad_csrf_refresh.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Refresh from untrusted Origin -> 403
+        bad_origin_refresh = csrf_client.post(
+            reverse('auth-refresh'),
+            {},
+            format='json',
+            HTTP_ORIGIN="https://evil.example",
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(bad_origin_refresh.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Authenticated logout without X-CSRFToken -> 403 and refresh token stays intact
+        auth_headers = {
+            'HTTP_AUTHORIZATION': f'Bearer {access_token}',
+            'HTTP_ORIGIN': trusted_origin,
+        }
+        no_csrf_logout = csrf_client.post(reverse('auth-logout'), {}, format='json', **auth_headers)
+        self.assertEqual(no_csrf_logout.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Authenticated logout from untrusted Origin -> 403
+        bad_origin_logout = csrf_client.post(
+            reverse('auth-logout'),
+            {},
+            format='json',
+            HTTP_AUTHORIZATION=f'Bearer {access_token}',
+            HTTP_ORIGIN="https://evil.example",
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(bad_origin_logout.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Original refresh token was never invalidated by failed CSRF attacks and still refreshes cleanly
+        csrf_client.cookies[settings.AUTH_REFRESH_COOKIE_NAME] = refresh_val
+        ok_refresh = csrf_client.post(
+            reverse('auth-refresh'),
+            {},
+            format='json',
+            HTTP_ORIGIN=trusted_origin,
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(ok_refresh.status_code, status.HTTP_200_OK)
+
+    def test_logout_rejects_unauthenticated_missing_invalid_and_cross_user_cookie(self):
+        """Verify logout enforces Bearer authentication, valid refresh cookie, and token ownership."""
+        csrf_client = APIClient(enforce_csrf_checks=True)
+        trusted_origin = "http://localhost:5173"
+
+        # 1. Unauthenticated logout -> 401
+        unauth_resp = csrf_client.post(reverse('auth-logout'), {}, format='json', HTTP_ORIGIN=trusted_origin)
+        self.assertEqual(unauth_resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Login User 1
+        login_u1 = csrf_client.post(
+            reverse('auth-login'),
+            {"email": self.user1.email, "password": "StrongPassword123!"},
+            format='json',
+            HTTP_ORIGIN=trusted_origin,
+        )
+        u1_access = login_u1.data["access"]
+        u1_csrf = login_u1.data["csrf_token"]
+        u1_headers = {
+            'HTTP_AUTHORIZATION': f'Bearer {u1_access}',
+            'HTTP_ORIGIN': trusted_origin,
+            'HTTP_X_CSRFTOKEN': u1_csrf,
+        }
+
+        # 2. Missing cookie on logout -> 400
+        del csrf_client.cookies[settings.AUTH_REFRESH_COOKIE_NAME]
+        missing_logout = csrf_client.post(reverse('auth-logout'), {}, format='json', **u1_headers)
+        self.assertEqual(missing_logout.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 3. Malformed cookie on logout -> 400
+        csrf_client.cookies[settings.AUTH_REFRESH_COOKIE_NAME] = "corrupt-token"
+        invalid_logout = csrf_client.post(reverse('auth-logout'), {}, format='json', **u1_headers)
+        self.assertEqual(invalid_logout.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 4. User 1 attempting logout with User 2's refresh cookie -> 400, User 2 token stays usable
+        u2_refresh = str(RefreshToken.for_user(self.user2))
+        csrf_client.cookies[settings.AUTH_REFRESH_COOKIE_NAME] = u2_refresh
+        cross_logout = csrf_client.post(reverse('auth-logout'), {}, format='json', **u1_headers)
+        self.assertEqual(cross_logout.status_code, status.HTTP_400_BAD_REQUEST)
+
+        u2_check = csrf_client.post(
+            reverse('auth-refresh'),
+            {},
+            format='json',
+            HTTP_ORIGIN=trusted_origin,
+            HTTP_X_CSRFTOKEN=u1_csrf,
+        )
+        self.assertEqual(u2_check.status_code, status.HTTP_200_OK)
+
+    def test_cors_credentials_and_production_secure_cookie_flags(self):
+        """Verify credentialed CORS allows only configured origins and production cookie flags propagate."""
+        allowed_resp = self.client.post(
+            reverse('auth-login'),
+            {"email": self.user1.email, "password": "StrongPassword123!"},
+            format='json',
+            HTTP_ORIGIN="http://localhost:5173",
+        )
+        self.assertEqual(allowed_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(allowed_resp.headers.get("Access-Control-Allow-Origin"), "http://localhost:5173")
+        self.assertEqual(allowed_resp.headers.get("Access-Control-Allow-Credentials"), "true")
+
+        disallowed_resp = self.client.post(
+            reverse('auth-login'),
+            {"email": self.user1.email, "password": "StrongPassword123!"},
+            format='json',
+            HTTP_ORIGIN="https://evil.example",
+        )
+        self.assertEqual(disallowed_resp.status_code, status.HTTP_200_OK)
+        self.assertNotIn("Access-Control-Allow-Origin", disallowed_resp.headers)
+
+        with override_settings(
+            AUTH_REFRESH_COOKIE_SECURE=True,
+            CSRF_COOKIE_SECURE=True,
+            AUTH_REFRESH_COOKIE_SAMESITE="Strict",
+        ):
+            secure_login = self.client.post(
+                reverse('auth-login'),
+                {"email": self.user1.email, "password": "StrongPassword123!"},
+                format='json',
+            )
+            self.assertEqual(secure_login.status_code, status.HTTP_200_OK)
+            cookie = secure_login.cookies[settings.AUTH_REFRESH_COOKIE_NAME]
+            self.assertTrue(cookie["httponly"])
+            self.assertTrue(cookie["secure"])
+            self.assertEqual(cookie["samesite"], "Strict")
+            self.assertEqual(cookie["path"], settings.AUTH_REFRESH_COOKIE_PATH)
+            self.assertTrue(secure_login.cookies[settings.CSRF_COOKIE_NAME]["secure"])
+
+            secure_logout = self.client.post(
+                reverse('auth-logout'),
+                {},
+                format='json',
+                HTTP_AUTHORIZATION=f'Bearer {secure_login.data["access"]}',
+            )
+            self.assertEqual(secure_logout.status_code, status.HTTP_200_OK)
+            cleared = secure_logout.cookies[settings.AUTH_REFRESH_COOKIE_NAME]
+            self.assertTrue(cleared["httponly"])
+            self.assertTrue(cleared["secure"])
+            self.assertEqual(cleared["samesite"], "Strict")
+            self.assertEqual(int(cleared["max-age"]), 0)
 
     # =========================================================================
     # 6. DETAILED ROLE HIERARCHY & PERMISSION BOUNDARY TESTS

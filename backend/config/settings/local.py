@@ -8,4 +8,7 @@ REST_FRAMEWORK['DEFAULT_RENDERER_CLASSES'] = [
 ]
 
 ALLOWED_HOSTS = ['*']
-CORS_ALLOW_ALL_ORIGINS = True
+
+# Local HTTP development serves React on http://localhost:5173 cleanly with explicit CORS origins
+AUTH_REFRESH_COOKIE_SECURE = False
+CSRF_COOKIE_SECURE = False

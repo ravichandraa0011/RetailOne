@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useAuthStore } from './useAuthStore';
+import { AuthResponse } from './types';
 import { apiClient } from '../../services/api';
 import { LogIn } from 'lucide-react';
 
@@ -22,9 +23,13 @@ export const LoginForm: React.FC<LoginFormProps> = ({ onSuccess, onToggleRegiste
     setLoading(true);
 
     try {
-      const response = await apiClient.post('/api/v1/auth/login/', { email, password });
-      const { user, access, refresh } = response.data;
-      setAuth(user, access, refresh);
+      const response = await apiClient.post<AuthResponse>(
+        '/api/v1/auth/login/',
+        { email, password },
+        { withCredentials: true }
+      );
+      const { user, access, csrf_token } = response.data;
+      setAuth(user, access, csrf_token ?? null);
       onSuccess?.();
     } catch (err: any) {
       const message = err.response?.data?.non_field_errors?.[0] ||
