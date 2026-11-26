@@ -19,6 +19,9 @@ import { InventoryWorkspace } from '../inventory/InventoryWorkspace';
 import { PurchasingWorkspace } from '../purchasing/PurchasingWorkspace';
 import { POSWorkspace } from '../pos/POSWorkspace';
 import { CustomersWorkspace } from '../customers/CustomersWorkspace';
+import { SellerMarketplaceWorkspace } from '../marketplace/SellerMarketplaceWorkspace';
+import { SellerOrdersWorkspace } from '../marketplace/SellerOrdersWorkspace';
+import { SellerPaymentsWorkspace } from '../marketplace/SellerPaymentsWorkspace';
 import { useShopStore } from './useShopStore';
 import {
   Branch,
@@ -55,7 +58,7 @@ export const ShopsWorkspace: React.FC = () => {
   const [orgMembers, setOrgMembers] = useState<OrganizationMember[]>([]);
   const [shopMembers, setShopMembers] = useState<ShopMembership[]>([]);
   const [branchStaff, setBranchStaff] = useState<BranchAssignment[]>([]);
-  const [activeTab, setActiveTab] = useState<'overview' | 'branches' | 'staff' | 'catalog' | 'inventory' | 'purchasing' | 'pos' | 'customers'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'branches' | 'staff' | 'catalog' | 'inventory' | 'purchasing' | 'pos' | 'customers' | 'marketplace' | 'orders' | 'payments'>('overview');
   const [isLoadingShops, setIsLoadingShops] = useState(false);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -356,11 +359,11 @@ export const ShopsWorkspace: React.FC = () => {
 
   const isCurrentBranchManager = Boolean(
     activeBranch &&
-      user &&
-      activeShop?.my_shop_role === 'SHOP_MANAGER' &&
-      branchStaff.some(
-        (ba) => ba.user_id === user.id && ba.role === 'BRANCH_MANAGER' && ba.status === 'ACTIVE'
-      )
+    user &&
+    activeShop?.my_shop_role === 'SHOP_MANAGER' &&
+    branchStaff.some(
+      (ba) => ba.user_id === user.id && ba.role === 'BRANCH_MANAGER' && ba.status === 'ACTIVE'
+    )
   );
   const canManageActiveBranchStaff = Boolean(
     activeBranch && isShopOperational && (isShopWideManager || isCurrentBranchManager)
@@ -370,17 +373,17 @@ export const ShopsWorkspace: React.FC = () => {
     activeShop?.my_shop_role === 'SHOP_STAFF' && activeShop?.my_shop_scope === 'ALL_BRANCHES';
   const canOperateCurrentBranchPOS = Boolean(
     activeShop?.status === 'ACTIVE' &&
-      activeBranch?.status === 'ACTIVE' &&
-      (isShopWideManager ||
-        isAllBranchesShopStaff ||
-        (branchStaff.some(
-          (ba) =>
-            ba.user_id === user?.id &&
-            ba.status === 'ACTIVE' &&
-            (ba.role === 'BRANCH_MANAGER' || ba.role === 'BRANCH_STAFF')
-        ) &&
-          (activeShop?.my_shop_role === 'SHOP_MANAGER' ||
-            activeShop?.my_shop_role === 'SHOP_STAFF')))
+    activeBranch?.status === 'ACTIVE' &&
+    (isShopWideManager ||
+      isAllBranchesShopStaff ||
+      (branchStaff.some(
+        (ba) =>
+          ba.user_id === user?.id &&
+          ba.status === 'ACTIVE' &&
+          (ba.role === 'BRANCH_MANAGER' || ba.role === 'BRANCH_STAFF')
+      ) &&
+        (activeShop?.my_shop_role === 'SHOP_MANAGER' ||
+          activeShop?.my_shop_role === 'SHOP_STAFF')))
   );
 
   // Assignable role lists gated by caller privilege tier
@@ -507,18 +510,16 @@ export const ShopsWorkspace: React.FC = () => {
                   key={shop.id}
                   type="button"
                   onClick={() => setActiveShop(shop)}
-                  className={`text-left p-4 rounded-lg border transition-all ${
-                    activeShop?.id === shop.id
+                  className={`text-left p-4 rounded-lg border transition-all ${activeShop?.id === shop.id
                       ? 'border-brand-600 bg-brand-50/40 ring-1 ring-brand-600'
                       : 'border-gray-200 hover:border-gray-300 bg-white'
-                  }`}
+                    }`}
                 >
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-sm text-gray-900">{shop.name}</span>
                     <span
-                      className={`px-2 py-0.5 text-[11px] font-semibold rounded-full border ${
-                        STATUS_BADGE[shop.status] || STATUS_BADGE.INACTIVE
-                      }`}
+                      className={`px-2 py-0.5 text-[11px] font-semibold rounded-full border ${STATUS_BADGE[shop.status] || STATUS_BADGE.INACTIVE
+                        }`}
                     >
                       {shop.status}
                     </span>
@@ -541,9 +542,8 @@ export const ShopsWorkspace: React.FC = () => {
               <div className="flex items-center space-x-2">
                 <h4 className="text-lg font-bold text-gray-900">{activeShop.name}</h4>
                 <span
-                  className={`px-2.5 py-0.5 text-xs font-semibold rounded-full border ${
-                    STATUS_BADGE[activeShop.status] || STATUS_BADGE.INACTIVE
-                  }`}
+                  className={`px-2.5 py-0.5 text-xs font-semibold rounded-full border ${STATUS_BADGE[activeShop.status] || STATUS_BADGE.INACTIVE
+                    }`}
                 >
                   {activeShop.status}
                 </span>
@@ -555,18 +555,17 @@ export const ShopsWorkspace: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {(['overview', 'branches', 'staff', 'catalog', 'inventory', 'purchasing', 'pos', 'customers'] as const).map((tab) => (
+              {(['overview', 'branches', 'staff', 'catalog', 'inventory', 'purchasing', 'pos', 'customers', 'marketplace', 'orders', 'payments'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
                   onClick={() => setActiveTab(tab)}
-                  className={`px-3 py-1.5 text-sm font-medium rounded-lg capitalize ${
-                    activeTab === tab
+                  className={`px-3 py-1.5 text-sm font-medium rounded-lg capitalize ${activeTab === tab
                       ? 'bg-brand-600 text-white'
                       : 'text-gray-600 hover:bg-gray-100'
-                  }`}
+                    }`}
                 >
-                  {tab === 'pos' ? 'POS' : tab}
+                  {tab === 'pos' ? 'POS' : tab === 'orders' ? 'Online Orders' : tab}
                 </button>
               ))}
             </div>
@@ -722,9 +721,8 @@ export const ShopsWorkspace: React.FC = () => {
                     <div
                       key={b.id}
                       onClick={() => setActiveBranch(b)}
-                      className={`p-3 flex items-center justify-between cursor-pointer ${
-                        activeBranch?.id === b.id ? 'bg-brand-50/30' : 'hover:bg-gray-50'
-                      }`}
+                      className={`p-3 flex items-center justify-between cursor-pointer ${activeBranch?.id === b.id ? 'bg-brand-50/30' : 'hover:bg-gray-50'
+                        }`}
                     >
                       <div>
                         <div className="font-medium text-sm text-gray-900 flex items-center space-x-2">
@@ -736,9 +734,8 @@ export const ShopsWorkspace: React.FC = () => {
                             </span>
                           )}
                           <span
-                            className={`px-2 py-0.5 text-[11px] rounded-full border ${
-                              STATUS_BADGE[b.status] || STATUS_BADGE.INACTIVE
-                            }`}
+                            className={`px-2 py-0.5 text-[11px] rounded-full border ${STATUS_BADGE[b.status] || STATUS_BADGE.INACTIVE
+                              }`}
                           >
                             {b.status}
                           </span>
@@ -912,20 +909,20 @@ export const ShopsWorkspace: React.FC = () => {
               shop={activeShop}
               canManageCatalog={Boolean(
                 isShopWideManager &&
-                  activeShop.status !== 'INACTIVE' &&
-                  activeShop.status !== 'SUSPENDED'
+                activeShop.status !== 'INACTIVE' &&
+                activeShop.status !== 'SUSPENDED'
               )}
               canManageImages={Boolean(
                 (isShopWideManager &&
                   activeShop.status !== 'INACTIVE' &&
                   activeShop.status !== 'SUSPENDED') ||
-                  (activeShop.status === 'ACTIVE' &&
-                    shopMembers.some(
-                      (m) =>
-                        m.email === user?.email &&
-                        m.status === 'ACTIVE' &&
-                        m.role === 'SHOP_STAFF'
-                    ))
+                (activeShop.status === 'ACTIVE' &&
+                  shopMembers.some(
+                    (m) =>
+                      m.email === user?.email &&
+                      m.status === 'ACTIVE' &&
+                      m.role === 'SHOP_STAFF'
+                  ))
               )}
             />
           )}
@@ -969,11 +966,43 @@ export const ShopsWorkspace: React.FC = () => {
               activeBranch={activeBranch}
               canOperateCustomers={Boolean(
                 activeShop.status === 'ACTIVE' &&
-                  (isShopWideManager ||
-                    isAllBranchesShopStaff ||
-                    canOperateCurrentBranchPOS)
+                (isShopWideManager ||
+                  isAllBranchesShopStaff ||
+                  canOperateCurrentBranchPOS)
               )}
               isCustomerManager={Boolean(isShopWideManager || isCurrentBranchManager)}
+            />
+          )}
+
+          {activeTab === 'marketplace' && (
+            <SellerMarketplaceWorkspace
+              shop={activeShop}
+              branches={branches}
+              canManageMarketplace={Boolean(
+                isShopWideManager && activeShop.status === 'ACTIVE'
+              )}
+              isOwnerTier={Boolean(isOwnerTier)}
+              onShopUpdated={(updated) => {
+                upsertShop(updated);
+                setActiveShop(updated);
+              }}
+            />
+          )}
+
+          {activeTab === 'orders' && (
+            <SellerOrdersWorkspace
+              shop={activeShop}
+              canCancelOrders={Boolean(
+                activeShop.status === 'ACTIVE' &&
+                (isShopWideManager || isCurrentBranchManager || isOwnerTier)
+              )}
+            />
+          )}
+
+          {activeTab === 'payments' && (
+            <SellerPaymentsWorkspace
+              shop={activeShop}
+              canManageShop={Boolean(isShopWideManager || isOwnerTier)}
             />
           )}
         </div>

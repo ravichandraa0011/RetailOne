@@ -20,6 +20,9 @@ class OperationType(models.TextChoices):
     REVERSAL = "REVERSAL", "Movement Reversal"
     SALE_DEDUCTION = "SALE_DEDUCTION", "Sale Deduction"
     CUSTOMER_RETURN = "CUSTOMER_RETURN", "Customer Return"
+    MKT_ORDER_RESERVE = "MKT_ORDER_RESERVE", "Marketplace Order Reserve"
+    MKT_ORDER_RELEASE = "MKT_ORDER_RELEASE", "Marketplace Order Release"
+    MKT_ORDER_FULFILL = "MKT_ORDER_FULFILL", "Marketplace Order Fulfill"
 
 
 class MovementType(models.TextChoices):
@@ -33,6 +36,7 @@ class MovementType(models.TextChoices):
     REVERSAL_OUT = "REVERSAL_OUT", "Reversal Out"
     SALE_DEDUCTION = "SALE_DEDUCTION", "Sale Deduction"
     CUSTOMER_RETURN = "CUSTOMER_RETURN", "Customer Return"
+    ONLINE_ORDER_OUT = "ONLINE_ORDER_OUT", "Online Order Outflow"
 
 
 INFLOW_MOVEMENT_TYPES = [
@@ -49,6 +53,7 @@ OUTFLOW_MOVEMENT_TYPES = [
     MovementType.TRANSFER_OUT,
     MovementType.REVERSAL_OUT,
     MovementType.SALE_DEDUCTION,
+    MovementType.ONLINE_ORDER_OUT,
 ]
 
 REVERSAL_MOVEMENT_TYPES = [

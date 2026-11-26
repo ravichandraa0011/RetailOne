@@ -15,6 +15,13 @@ urlpatterns = [
     path('api/v1/shops/', include('apps.purchasing.urls')),
     path('api/v1/shops/', include('apps.pos.urls')),
     path('api/v1/shops/', include('apps.customers.urls')),
+    path('api/v1/shops/', include('apps.marketplace.seller_urls')),
+    path('api/v1/shops/', include('apps.orders.seller_urls')),
+    path('api/v1/shops/', include('apps.payments.seller_urls')),
+    path('api/v1/marketplace/', include('apps.marketplace.urls')),
+    path('api/v1/marketplace/', include('apps.orders.buyer_urls')),
+    path('api/v1/marketplace/', include('apps.payments.buyer_urls')),
+    path('api/v1/payments/', include('apps.payments.urls')),
 ]
 
 if settings.DEBUG:

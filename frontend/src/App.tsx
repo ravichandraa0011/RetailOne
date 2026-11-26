@@ -5,16 +5,37 @@ import { RegisterForm } from './features/auth/RegisterForm';
 import { OrganizationSwitcher } from './features/auth/OrganizationSwitcher';
 import { ShopSwitcher } from './features/shops/ShopSwitcher';
 import { ShopsWorkspace } from './features/shops/ShopsWorkspace';
-import { ShieldCheck, LogOut } from 'lucide-react';
+import { MarketplaceStorefront } from './features/marketplace/MarketplaceStorefront';
+import { useCartStore } from './features/marketplace/useCartStore';
+import { ShieldCheck, LogOut, Store, Briefcase } from 'lucide-react';
 
 export const App: React.FC = () => {
   const { user, isAuthenticated, logout, activeOrganization } = useAuthStore();
+  const resetCart = useCartStore((s) => s.reset);
   const [isRegister, setIsRegister] = useState(false);
+  const [mode, setMode] = useState<'saas' | 'marketplace'>(() =>
+    window.location.pathname.startsWith('/marketplace') ? 'marketplace' : 'saas'
+  );
+  const [showAuthPrompt, setShowAuthPrompt] = useState(false);
+
+  const handleSwitchMode = (next: 'saas' | 'marketplace') => {
+    setMode(next);
+    setShowAuthPrompt(false);
+    const targetPath = next === 'marketplace' ? '/marketplace' : '/';
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, '', targetPath);
+    }
+  };
+
+  const handleLogout = () => {
+    resetCart();
+    logout();
+  };
 
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900">
       {/* Top Navigation Bar */}
-      <header className="bg-white border-b border-gray-200 px-6 py-3 flex items-center justify-between">
+      <header className="bg-white border-b border-gray-200 px-6 py-3 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center space-x-3">
           <div className="w-8 h-8 rounded-lg bg-brand-600 flex items-center justify-center text-white font-bold text-lg">
             R
@@ -25,10 +46,41 @@ export const App: React.FC = () => {
           </div>
         </div>
 
-        {isAuthenticated && user && (
+        <div className="flex items-center space-x-2">
+          <button
+            type="button"
+            onClick={() => handleSwitchMode('marketplace')}
+            className={`inline-flex items-center px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
+              mode === 'marketplace'
+                ? 'bg-brand-600 text-white'
+                : 'text-gray-700 hover:bg-gray-100 border border-gray-200'
+            }`}
+          >
+            <Store className="w-4 h-4 mr-1.5" />
+            Marketplace
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSwitchMode('saas')}
+            className={`inline-flex items-center px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
+              mode === 'saas'
+                ? 'bg-brand-600 text-white'
+                : 'text-gray-700 hover:bg-gray-100 border border-gray-200'
+            }`}
+          >
+            <Briefcase className="w-4 h-4 mr-1.5" />
+            Business SaaS
+          </button>
+        </div>
+
+        {isAuthenticated && user ? (
           <div className="flex items-center space-x-4">
-            <OrganizationSwitcher />
-            <ShopSwitcher />
+            {mode === 'saas' && (
+              <>
+                <OrganizationSwitcher />
+                <ShopSwitcher />
+              </>
+            )}
 
             <div className="text-right">
               <div className="text-sm font-semibold">{user.first_name || user.email}</div>
@@ -36,27 +88,48 @@ export const App: React.FC = () => {
             </div>
 
             <button
-              onClick={logout}
+              onClick={handleLogout}
               title="Sign Out"
               className="p-2 text-gray-500 hover:text-red-600 rounded-lg hover:bg-gray-100 transition-colors"
             >
               <LogOut className="w-4 h-4" />
             </button>
           </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setShowAuthPrompt(true)}
+            className="px-3 py-1.5 text-sm font-medium text-brand-700 border border-brand-200 rounded-lg hover:bg-brand-50"
+          >
+            Sign In / Register
+          </button>
         )}
       </header>
 
       {/* Main Content Area */}
       <main className="max-w-6xl mx-auto p-6">
-        {!isAuthenticated ? (
+        {mode === 'marketplace' && (!showAuthPrompt || isAuthenticated) ? (
+          <MarketplaceStorefront onRequireAuth={() => setShowAuthPrompt(true)} />
+        ) : !isAuthenticated ? (
           <div className="flex flex-col items-center justify-center py-12">
             {isRegister ? (
               <RegisterForm
-                onSuccess={() => setIsRegister(false)}
+                onSuccess={() => {
+                  setIsRegister(false);
+                }}
                 onToggleLogin={() => setIsRegister(false)}
               />
             ) : (
               <LoginForm onToggleRegister={() => setIsRegister(true)} />
+            )}
+            {mode === 'marketplace' && (
+              <button
+                type="button"
+                onClick={() => setShowAuthPrompt(false)}
+                className="mt-4 text-xs text-gray-500 hover:underline"
+              >
+                Back to Public Marketplace Storefront
+              </button>
             )}
           </div>
         ) : (
@@ -66,7 +139,7 @@ export const App: React.FC = () => {
               <div className="flex items-center justify-between border-b border-gray-100 pb-4 mb-4">
                 <div>
                   <h2 className="text-xl font-bold text-gray-900">
-                    {activeOrganization ? activeOrganization.organization_name : 'No Organization Selected'}
+                    {activeOrganization ? activeOrganization.organization_name : 'Consumer Account / No Organization'}
                   </h2>
                   <p className="text-sm text-gray-500">
                     Tenant ID: {activeOrganization?.organization_id || 'N/A'}
@@ -86,7 +159,7 @@ export const App: React.FC = () => {
                 <div className="p-4 bg-gray-50 rounded-lg border border-gray-100">
                   <div className="text-xs text-gray-500 font-medium">Your Role in this Tenant</div>
                   <div className="text-lg font-bold text-gray-900 mt-1">
-                    {activeOrganization?.role || 'None'}
+                    {activeOrganization?.role || 'Consumer'}
                   </div>
                   <p className="text-xs text-gray-500 mt-1">
                     Roles are organization-scoped, not global.

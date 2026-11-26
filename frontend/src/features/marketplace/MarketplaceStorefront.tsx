@@ -1,0 +1,1164 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  CreditCard,
+  Loader2,
+  MapPin,
+  Minus,
+  Package,
+  Plus,
+  RotateCcw,
+  Search,
+  ShoppingBag,
+  ShoppingCart,
+  Store,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { apiClient } from '../../services/api';
+import { useAuthStore } from '../auth/useAuthStore';
+import {
+  FulfillmentType,
+  MarketplaceListing,
+  MarketplaceOrder,
+  MarketplacePayment,
+  OrderPaymentMethod,
+  PaginatedResponse,
+  PublicShopSummary,
+} from './types';
+import { useCartStore } from './useCartStore';
+
+interface MarketplaceStorefrontProps {
+  onRequireAuth: () => void;
+}
+
+const makeIdempotencyKey = (): string => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `mkt-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+};
+
+const extractErr = (err: unknown, fallback: string): string => {
+  const data = (err as { response?: { data?: Record<string, unknown> } })?.response?.data;
+  if (!data) return fallback;
+  if (typeof data.detail === 'string') return data.detail;
+  const firstKey = Object.keys(data)[0];
+  if (firstKey) {
+    const val = data[firstKey];
+    if (Array.isArray(val) && typeof val[0] === 'string') return `${firstKey}: ${val[0]}`;
+    if (typeof val === 'string') return `${firstKey}: ${val}`;
+  }
+  return fallback;
+};
+
+export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({ onRequireAuth }) => {
+  const { user, isAuthenticated } = useAuthStore();
+  const { cart, fetchCart, addItem, updateItemQuantity, clearCart } = useCartStore();
+
+  const [view, setView] = useState<'browse' | 'cart' | 'orders'>('browse');
+  const [shops, setShops] = useState<PublicShopSummary[]>([]);
+  const [listings, setListings] = useState<MarketplaceListing[]>([]);
+  const [orders, setOrders] = useState<MarketplaceOrder[]>([]);
+  const [selectedListing, setSelectedListing] = useState<MarketplaceListing | null>(null);
+  const [selectedVariantId, setSelectedVariantId] = useState<string>('');
+  const [addQty, setAddQty] = useState<number>(1);
+
+  const [search, setSearch] = useState('');
+  const [selectedShopSlug, setSelectedShopSlug] = useState('');
+  const [inStockOnly, setInStockOnly] = useState(false);
+
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Per-shop fulfillment selection in cart checkout
+  const [shopChoices, setShopChoices] = useState<
+    Record<string, { fulfillment_type: FulfillmentType; payment_method: OrderPaymentMethod; notes: string }>
+  >({});
+  const [buyerPhone, setBuyerPhone] = useState(user?.phone_number || '');
+  const [buyerNotes, setBuyerNotes] = useState('');
+  const [recipientName, setRecipientName] = useState(
+    `${user?.first_name || ''} ${user?.last_name || ''}`.trim()
+  );
+  const [shippingPhone, setShippingPhone] = useState(user?.phone_number || '');
+  const [addressLine1, setAddressLine1] = useState('');
+  const [addressLine2, setAddressLine2] = useState('');
+  const [city, setCity] = useState('');
+  const [stateName, setStateName] = useState('');
+  const [postalCode, setPostalCode] = useState('');
+  const [checkoutIdemKey, setCheckoutIdemKey] = useState<string>(() => makeIdempotencyKey());
+  const [lastPlacedOrder, setLastPlacedOrder] = useState<MarketplaceOrder | null>(null);
+  const [activePaymentOrder, setActivePaymentOrder] = useState<MarketplaceOrder | null>(null);
+  const [activePaymentSession, setActivePaymentSession] = useState<MarketplacePayment | null>(null);
+
+  const loadDiscovery = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const params: Record<string, string> = {};
+      if (search.trim()) params.q = search.trim();
+      if (selectedShopSlug) params.shop_slug = selectedShopSlug;
+      if (inStockOnly) params.in_stock_only = 'true';
+
+      const [shopsRes, prodRes] = await Promise.all([
+        apiClient.get<PaginatedResponse<PublicShopSummary>>('/api/v1/marketplace/shops/'),
+        apiClient.get<PaginatedResponse<MarketplaceListing>>('/api/v1/marketplace/products/', { params }),
+      ]);
+      setShops(shopsRes.data.results || []);
+      setListings(prodRes.data.results || []);
+    } catch (err) {
+      setError(extractErr(err, 'Failed to load marketplace catalog.'));
+    } finally {
+      setLoading(false);
+    }
+  }, [search, selectedShopSlug, inStockOnly]);
+
+  const loadBuyerOrders = useCallback(async () => {
+    if (!isAuthenticated) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiClient.get<PaginatedResponse<MarketplaceOrder>>('/api/v1/marketplace/orders/');
+      setOrders(res.data.results || []);
+    } catch (err) {
+      setError(extractErr(err, 'Failed to load your orders.'));
+    } finally {
+      setLoading(false);
+    }
+  }, [isAuthenticated]);
+
+  useEffect(() => {
+    loadDiscovery();
+  }, [loadDiscovery]);
+
+  useEffect(() => {
+    if (isAuthenticated) {
+      fetchCart().catch(() => {});
+      if (user?.phone_number) {
+        const phoneVal = user.phone_number;
+        setBuyerPhone((prev) => prev || phoneVal);
+        setShippingPhone((prev) => prev || phoneVal);
+      }
+      const fullName = `${user?.first_name || ''} ${user?.last_name || ''}`.trim();
+      if (fullName) {
+        setRecipientName((prev) => prev || fullName);
+      }
+    }
+  }, [isAuthenticated, user, fetchCart]);
+
+  // Synchronize default per-shop fulfillment choice when cart groups update
+  useEffect(() => {
+    setShopChoices((prev) => {
+      const next = { ...prev };
+      for (const g of cart.groups) {
+        if (!next[g.shop_id]) {
+          const defaultDelivery = g.accepts_delivery && g.accepts_cod;
+          next[g.shop_id] = defaultDelivery
+            ? { fulfillment_type: 'DELIVERY', payment_method: 'CASH_ON_DELIVERY', notes: '' }
+            : { fulfillment_type: 'PICKUP', payment_method: 'PAY_AT_PICKUP', notes: '' };
+        }
+      }
+      return next;
+    });
+  }, [cart.groups]);
+
+  const openListingDetail = (lst: MarketplaceListing) => {
+    setSelectedListing(lst);
+    const firstValid = lst.variant_offers.find((v) => v.is_listed && v.is_active && v.in_stock) || lst.variant_offers[0];
+    setSelectedVariantId(firstValid?.id || '');
+    setAddQty(1);
+    setError(null);
+  };
+
+  const handleAddToCart = async () => {
+    if (!isAuthenticated) {
+      onRequireAuth();
+      return;
+    }
+    if (!selectedVariantId) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await addItem(selectedVariantId, addQty);
+      setCheckoutIdemKey(makeIdempotencyKey());
+      setSelectedListing(null);
+      setNotice('Added to marketplace cart.');
+    } catch (err) {
+      setError(extractErr(err, 'Could not add item to cart.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const requiresDeliveryAddress = cart.groups.some(
+    (g) => shopChoices[g.shop_id]?.fulfillment_type === 'DELIVERY'
+  );
+
+  const handleCheckout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAuthenticated) {
+      onRequireAuth();
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const shopFulfillments = cart.groups.map((g) => {
+        const ch = shopChoices[g.shop_id] || {
+          fulfillment_type: 'DELIVERY' as FulfillmentType,
+          payment_method: 'CASH_ON_DELIVERY' as OrderPaymentMethod,
+          notes: '',
+        };
+        return {
+          shop_id: g.shop_id,
+          fulfillment_type: ch.fulfillment_type,
+          payment_method: ch.payment_method,
+          notes: ch.notes,
+        };
+      });
+
+      const snapshotItems = cart.groups.flatMap((g) =>
+        g.items.map((it) => ({
+          listing_variant_id: it.listing_variant_id,
+          quantity: it.quantity,
+        }))
+      );
+
+      const res = await apiClient.post<MarketplaceOrder>(
+        '/api/v1/marketplace/checkout/',
+        {
+          buyer_name: `${user?.first_name || ''} ${user?.last_name || ''}`.trim() || user?.email || '',
+          buyer_phone: buyerPhone,
+          buyer_notes: buyerNotes,
+          shop_fulfillments: shopFulfillments,
+          shipping_address: requiresDeliveryAddress
+            ? {
+                recipient_name: recipientName,
+                phone: shippingPhone,
+                address_line1: addressLine1,
+                address_line2: addressLine2,
+                city,
+                state: stateName,
+                postal_code: postalCode,
+                country: 'India',
+              }
+            : {},
+          items: snapshotItems,
+          expected_total: cart.total_amount,
+        },
+        { headers: { 'Idempotency-Key': checkoutIdemKey } }
+      );
+
+      setLastPlacedOrder(res.data);
+      setCheckoutIdemKey(makeIdempotencyKey());
+      await fetchCart();
+      await loadBuyerOrders();
+      await loadDiscovery();
+      setView('orders');
+      if (res.data.payment_method_summary === 'ONLINE_PREPAID') {
+        try {
+          const payRes = await apiClient.post<MarketplacePayment>(
+            `/api/v1/marketplace/orders/${res.data.id}/payments/initiate/`,
+            { provider: 'SANDBOX_MOCK' },
+            { headers: { 'Idempotency-Key': makeIdempotencyKey() } }
+          );
+          setActivePaymentOrder(res.data);
+          setActivePaymentSession(payRes.data);
+          setNotice(
+            `Order ${res.data.order_number} placed in PAYMENT_PENDING state. Complete sandbox payment below.`
+          );
+        } catch (payErr) {
+          setNotice(`Order ${res.data.order_number} placed. Click Pay Now to initiate online payment.`);
+          setError(extractErr(payErr, 'Could not auto-initiate payment session.'));
+        }
+      } else {
+        setNotice(`Order ${res.data.order_number} placed across ${res.data.shop_orders.length} shop(s).`);
+      }
+    } catch (err) {
+      setError(extractErr(err, 'Checkout failed. Review stock and fulfillment inputs.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleOpenOnlinePayment = async (ord: MarketplaceOrder, retry = false) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const endpoint = retry
+        ? `/api/v1/marketplace/orders/${ord.id}/payments/retry/`
+        : `/api/v1/marketplace/orders/${ord.id}/payments/initiate/`;
+      const res = await apiClient.post<MarketplacePayment>(
+        endpoint,
+        { provider: 'SANDBOX_MOCK' },
+        { headers: { 'Idempotency-Key': makeIdempotencyKey() } }
+      );
+      setActivePaymentOrder(ord);
+      setActivePaymentSession(res.data);
+    } catch (err) {
+      setError(extractErr(err, 'Could not initiate online payment session.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSandboxPaymentSimulate = async (outcome: 'SUCCESS' | 'FAILED') => {
+    if (!activePaymentOrder) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiClient.post<MarketplacePayment>(
+        `/api/v1/marketplace/orders/${activePaymentOrder.id}/payments/sandbox-simulate/`,
+        { outcome },
+        { headers: { 'Idempotency-Key': makeIdempotencyKey() } }
+      );
+      setActivePaymentSession(res.data);
+      if (outcome === 'SUCCESS') {
+        setNotice(`Payment ${res.data.payment_number} captured via SANDBOX_MOCK callback verification.`);
+        setActivePaymentOrder(null);
+      }
+      await loadBuyerOrders();
+    } catch (err) {
+      await loadBuyerOrders();
+      setError(extractErr(err, outcome === 'FAILED' ? 'Payment marked FAILED (sandbox simulation).' : 'Payment verification failed.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelUnpaidPayment = async (mktOrderId: string) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiClient.post(
+        `/api/v1/marketplace/orders/${mktOrderId}/payments/cancel/`,
+        { reason: 'Buyer cancelled unpaid online payment session' },
+        { headers: { 'Idempotency-Key': makeIdempotencyKey() } }
+      );
+      setActivePaymentOrder(null);
+      setActivePaymentSession(null);
+      await loadBuyerOrders();
+      await loadDiscovery();
+      setNotice('Unpaid online order cancelled and reserved stock released.');
+    } catch (err) {
+      setError(extractErr(err, 'Could not cancel unpaid payment.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRequestRefund = async (mktOrderId: string, shopOrderId: string) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiClient.post<{ refund_number: string }>(
+        `/api/v1/marketplace/orders/${mktOrderId}/refunds/`,
+        { shop_order_id: shopOrderId, reason: 'Buyer requested refund for cancelled prepaid order' },
+        { headers: { 'Idempotency-Key': makeIdempotencyKey() } }
+      );
+      setNotice(`Refund request ${res.data.refund_number} submitted for shop manager approval.`);
+      await loadBuyerOrders();
+    } catch (err) {
+      setError(extractErr(err, 'Could not request refund.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBuyerCancelShopOrder = async (mktOrderId: string, shopOrderId?: string) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const url = shopOrderId
+        ? `/api/v1/marketplace/orders/${mktOrderId}/shop-orders/${shopOrderId}/cancel/`
+        : `/api/v1/marketplace/orders/${mktOrderId}/cancel/`;
+      await apiClient.post(
+        url,
+        { reason: 'Cancelled by buyer from order portal' },
+        { headers: { 'Idempotency-Key': makeIdempotencyKey() } }
+      );
+      await loadBuyerOrders();
+      await loadDiscovery();
+      setNotice('Order cancellation applied and stock reservation released.');
+    } catch (err) {
+      setError(extractErr(err, 'Failed to cancel order.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Sub-navigation */}
+      <div className="bg-white border border-gray-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 shadow-sm">
+        <div>
+          <h2 className="text-lg font-bold text-gray-900">RetailOne Marketplace</h2>
+          <p className="text-xs text-gray-500">
+            Browse verified independent apparel shops · Multi-shop cart · COD & Store Pickup (Phase 9 Offline)
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setView('browse')}
+            className={`px-3 py-1.5 text-sm font-medium rounded-lg ${
+              view === 'browse' ? 'bg-brand-600 text-white' : 'text-gray-700 hover:bg-gray-100'
+            }`}
+          >
+            Browse Catalog
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (!isAuthenticated) {
+                onRequireAuth();
+                return;
+              }
+              fetchCart();
+              setView('cart');
+            }}
+            className={`inline-flex items-center px-3 py-1.5 text-sm font-medium rounded-lg ${
+              view === 'cart' ? 'bg-brand-600 text-white' : 'text-gray-700 hover:bg-gray-100'
+            }`}
+          >
+            <ShoppingCart className="w-4 h-4 mr-1.5" />
+            Cart ({cart.item_count})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (!isAuthenticated) {
+                onRequireAuth();
+                return;
+              }
+              loadBuyerOrders();
+              setView('orders');
+            }}
+            className={`inline-flex items-center px-3 py-1.5 text-sm font-medium rounded-lg ${
+              view === 'orders' ? 'bg-brand-600 text-white' : 'text-gray-700 hover:bg-gray-100'
+            }`}
+          >
+            <Package className="w-4 h-4 mr-1.5" />
+            My Orders
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg flex items-center">
+          <AlertCircle className="w-4 h-4 mr-2 shrink-0" />
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="p-3 bg-green-50 border border-green-200 text-green-700 text-sm rounded-lg flex items-center">
+          <CheckCircle2 className="w-4 h-4 mr-2 shrink-0" />
+          {notice}
+        </div>
+      )}
+
+      {/* BROWSE */}
+      {view === 'browse' && (
+        <div className="space-y-5">
+          <div className="bg-white border border-gray-200 rounded-xl p-4 flex flex-wrap items-center gap-3">
+            <div className="relative flex-1 min-w-[220px]">
+              <Search className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && loadDiscovery()}
+                placeholder="Search garments, brands, shops..."
+                className="w-full pl-9 pr-3 py-2 border border-gray-300 rounded-lg text-sm"
+              />
+            </div>
+            <select
+              value={selectedShopSlug}
+              onChange={(e) => setSelectedShopSlug(e.target.value)}
+              className="px-3 py-2 border border-gray-300 rounded-lg text-sm bg-white"
+            >
+              <option value="">All Marketplace Shops ({shops.length})</option>
+              {shops.map((s) => (
+                <option key={s.id} value={s.slug}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+            <label className="inline-flex items-center space-x-2 text-sm text-gray-700">
+              <input
+                type="checkbox"
+                checked={inStockOnly}
+                onChange={(e) => setInStockOnly(e.target.checked)}
+              />
+              <span>In stock only</span>
+            </label>
+            <button
+              type="button"
+              onClick={loadDiscovery}
+              className="px-4 py-2 bg-brand-600 text-white text-sm font-medium rounded-lg hover:bg-brand-700"
+            >
+              Search
+            </button>
+          </div>
+
+          {loading ? (
+            <div className="flex items-center justify-center py-12 text-gray-500 text-sm">
+              <Loader2 className="w-5 h-5 mr-2 animate-spin" /> Loading storefront products...
+            </div>
+          ) : listings.length === 0 ? (
+            <div className="p-10 text-center bg-white border border-dashed border-gray-300 rounded-xl text-gray-500 text-sm">
+              No published marketplace products found matching your filters.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+              {listings.map((lst) => (
+                <div
+                  key={lst.id}
+                  onClick={() => openListingDetail(lst)}
+                  className="bg-white border border-gray-200 rounded-xl overflow-hidden shadow-sm hover:border-brand-400 transition-all cursor-pointer flex flex-col"
+                >
+                  <div className="h-44 bg-gray-100 flex items-center justify-center overflow-hidden">
+                    {lst.primary_image_url ? (
+                      <img src={lst.primary_image_url} alt={lst.title} className="w-full h-full object-cover" />
+                    ) : (
+                      <ShoppingBag className="w-10 h-10 text-gray-300" />
+                    )}
+                  </div>
+                  <div className="p-4 flex-1 flex flex-col justify-between space-y-2">
+                    <div>
+                      <div className="flex items-center justify-between text-xs text-gray-500">
+                        <span className="inline-flex items-center font-medium text-brand-700">
+                          <Store className="w-3.5 h-3.5 mr-1" />
+                          {lst.shop_name}
+                        </span>
+                        <span>{lst.brand || lst.category_name || 'Apparel'}</span>
+                      </div>
+                      <h3 className="font-bold text-gray-900 mt-1 line-clamp-1">{lst.title}</h3>
+                    </div>
+                    <div className="flex items-center justify-between pt-2 border-t border-gray-100">
+                      <span className="font-bold text-gray-900">
+                        {lst.min_price ? `₹${lst.min_price}` : '—'}
+                        {lst.max_price && lst.max_price !== lst.min_price ? ` – ₹${lst.max_price}` : ''}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 text-[11px] font-medium rounded-full ${
+                          lst.in_stock ? 'bg-green-50 text-green-700' : 'bg-gray-100 text-gray-500'
+                        }`}
+                      >
+                        {lst.in_stock ? `${lst.total_available_qty} available` : 'Out of stock'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* CART & CHECKOUT */}
+      {view === 'cart' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-7 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-gray-900">
+                Multi-Shop Shopping Cart ({cart.item_count} item{cart.item_count === 1 ? '' : 's'})
+              </h3>
+              {cart.item_count > 0 && (
+                <button
+                  type="button"
+                  onClick={() => clearCart()}
+                  className="text-xs text-red-600 hover:underline inline-flex items-center"
+                >
+                  <Trash2 className="w-3.5 h-3.5 mr-1" /> Clear Cart
+                </button>
+              )}
+            </div>
+
+            {cart.groups.length === 0 ? (
+              <div className="p-8 text-center bg-white border border-dashed border-gray-300 rounded-xl text-sm text-gray-500">
+                Your marketplace cart is empty. Browse products from participating shops to begin.
+              </div>
+            ) : (
+              cart.groups.map((grp) => {
+                const choice = shopChoices[grp.shop_id] || {
+                  fulfillment_type: 'DELIVERY' as FulfillmentType,
+                  payment_method: 'CASH_ON_DELIVERY' as OrderPaymentMethod,
+                  notes: '',
+                };
+                return (
+                  <div key={grp.shop_id} className="bg-white border border-gray-200 rounded-xl p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-2">
+                      <div>
+                        <div className="font-bold text-sm text-gray-900 flex items-center">
+                          <Store className="w-4 h-4 mr-1.5 text-brand-600" />
+                          {grp.shop_name}
+                        </div>
+                        <div className="text-xs text-gray-500">
+                          Fulfillment Branch: {grp.fulfillment_branch_name || 'Default'}
+                        </div>
+                      </div>
+                      <div className="text-sm font-bold text-gray-900">Shop Subtotal: ₹{grp.shop_subtotal}</div>
+                    </div>
+
+                    <div className="divide-y divide-gray-100">
+                      {grp.items.map((it) => (
+                        <div key={it.id} className="py-2.5 flex items-center justify-between gap-3 text-sm">
+                          <div>
+                            <div className="font-medium text-gray-900">{it.product_name}</div>
+                            <div className="text-xs text-gray-500">
+                              SKU: <span className="font-mono">{it.sku}</span> · {it.size || '—'} / {it.color || '—'} ·{' '}
+                              {it.unit_price ? `₹${it.unit_price}` : 'No price'}
+                            </div>
+                            {!it.is_available && (
+                              <div className="text-xs text-red-600 font-medium mt-0.5">{it.unavailable_reason}</div>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => updateItemQuantity(it.id, it.quantity - 1)}
+                              className="p-1 border border-gray-300 rounded hover:bg-gray-100"
+                            >
+                              <Minus className="w-3.5 h-3.5" />
+                            </button>
+                            <span className="w-6 text-center text-xs font-semibold">{it.quantity}</span>
+                            <button
+                              type="button"
+                              disabled={busy || it.quantity >= it.available_qty || it.quantity >= it.max_qty_per_order}
+                              onClick={() => updateItemQuantity(it.id, it.quantity + 1)}
+                              className="p-1 border border-gray-300 rounded hover:bg-gray-100 disabled:opacity-40"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => updateItemQuantity(it.id, 0)}
+                              className="p-1 text-red-500 hover:bg-red-50 rounded"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Per-shop fulfillment & payment choice */}
+                    <div className="p-3 bg-gray-50 rounded-lg border border-gray-100 flex flex-wrap items-center gap-4 text-xs">
+                      <span className="font-semibold text-gray-700">Fulfillment for {grp.shop_name}:</span>
+                      {grp.accepts_delivery && grp.accepts_cod && (
+                        <label className="inline-flex items-center space-x-1.5 cursor-pointer">
+                          <input
+                            type="radio"
+                            name={`fulfillment-${grp.shop_id}`}
+                            checked={choice.fulfillment_type === 'DELIVERY' && choice.payment_method === 'CASH_ON_DELIVERY'}
+                            onChange={() =>
+                              setShopChoices((prev) => ({
+                                ...prev,
+                                [grp.shop_id]: {
+                                  ...choice,
+                                  fulfillment_type: 'DELIVERY',
+                                  payment_method: 'CASH_ON_DELIVERY',
+                                },
+                              }))
+                            }
+                          />
+                          <span>Delivery (COD)</span>
+                        </label>
+                      )}
+                      {grp.accepts_delivery && grp.accepts_online_payment && (
+                        <label className="inline-flex items-center space-x-1.5 cursor-pointer">
+                          <input
+                            type="radio"
+                            name={`fulfillment-${grp.shop_id}`}
+                            checked={choice.fulfillment_type === 'DELIVERY' && choice.payment_method === 'ONLINE_PREPAID'}
+                            onChange={() =>
+                              setShopChoices((prev) => ({
+                                ...prev,
+                                [grp.shop_id]: {
+                                  ...choice,
+                                  fulfillment_type: 'DELIVERY',
+                                  payment_method: 'ONLINE_PREPAID',
+                                },
+                              }))
+                            }
+                          />
+                          <span>Delivery (Pay Online)</span>
+                        </label>
+                      )}
+                      {grp.accepts_pickup && grp.accepts_pay_at_pickup && (
+                        <label className="inline-flex items-center space-x-1.5 cursor-pointer">
+                          <input
+                            type="radio"
+                            name={`fulfillment-${grp.shop_id}`}
+                            checked={choice.fulfillment_type === 'PICKUP' && choice.payment_method === 'PAY_AT_PICKUP'}
+                            onChange={() =>
+                              setShopChoices((prev) => ({
+                                ...prev,
+                                [grp.shop_id]: {
+                                  ...choice,
+                                  fulfillment_type: 'PICKUP',
+                                  payment_method: 'PAY_AT_PICKUP',
+                                },
+                              }))
+                            }
+                          />
+                          <span>Pickup ({grp.fulfillment_branch_name} — Pay at Pickup)</span>
+                        </label>
+                      )}
+                      {grp.accepts_pickup && grp.accepts_online_payment && (
+                        <label className="inline-flex items-center space-x-1.5 cursor-pointer">
+                          <input
+                            type="radio"
+                            name={`fulfillment-${grp.shop_id}`}
+                            checked={choice.fulfillment_type === 'PICKUP' && choice.payment_method === 'ONLINE_PREPAID'}
+                            onChange={() =>
+                              setShopChoices((prev) => ({
+                                ...prev,
+                                [grp.shop_id]: {
+                                  ...choice,
+                                  fulfillment_type: 'PICKUP',
+                                  payment_method: 'ONLINE_PREPAID',
+                                },
+                              }))
+                            }
+                          />
+                          <span>Pickup ({grp.fulfillment_branch_name} — Pay Online)</span>
+                        </label>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Checkout Form */}
+          <div className="lg:col-span-5">
+            <form onSubmit={handleCheckout} className="bg-white border border-gray-200 rounded-xl p-5 space-y-4">
+              <h3 className="text-base font-bold text-gray-900">Checkout Summary</h3>
+              <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-800">
+                Supports <strong>COD / Pay at Pickup</strong> (UNPAID) or uniform <strong>Online Prepaid (Sandbox)</strong>{' '}
+                across participating shops. Mixing online prepaid and offline payment methods in a single checkout is blocked.
+              </div>
+
+              <div className="space-y-1 text-sm border-b border-gray-100 pb-3">
+                <div className="flex justify-between text-gray-600">
+                  <span>Items Subtotal</span>
+                  <span>₹{cart.subtotal_amount}</span>
+                </div>
+                <div className="flex justify-between text-gray-600">
+                  <span>Shipping Fee</span>
+                  <span>₹0.00 (Excluded)</span>
+                </div>
+                <div className="flex justify-between font-bold text-base text-gray-900 pt-1">
+                  <span>Order Total</span>
+                  <span>₹{cart.total_amount}</span>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">Buyer Contact Phone *</label>
+                <input
+                  type="text"
+                  required
+                  value={buyerPhone}
+                  onChange={(e) => setBuyerPhone(e.target.value)}
+                  placeholder="+91 9876543210"
+                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm"
+                />
+              </div>
+
+              {requiresDeliveryAddress && (
+                <div className="space-y-2.5 pt-2 border-t border-gray-100">
+                  <div className="text-xs font-semibold text-gray-700 flex items-center">
+                    <MapPin className="w-3.5 h-3.5 mr-1 text-brand-600" /> Delivery Shipping Address *
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      required
+                      value={recipientName}
+                      onChange={(e) => setRecipientName(e.target.value)}
+                      placeholder="Recipient Name"
+                      className="px-3 py-1.5 border border-gray-300 rounded-lg text-xs"
+                    />
+                    <input
+                      type="text"
+                      required
+                      value={shippingPhone}
+                      onChange={(e) => setShippingPhone(e.target.value)}
+                      placeholder="Recipient Phone"
+                      className="px-3 py-1.5 border border-gray-300 rounded-lg text-xs"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    value={addressLine1}
+                    onChange={(e) => setAddressLine1(e.target.value)}
+                    placeholder="Address Line 1"
+                    className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs"
+                  />
+                  <input
+                    type="text"
+                    value={addressLine2}
+                    onChange={(e) => setAddressLine2(e.target.value)}
+                    placeholder="Address Line 2 (Optional)"
+                    className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs"
+                  />
+                  <div className="grid grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      required
+                      value={city}
+                      onChange={(e) => setCity(e.target.value)}
+                      placeholder="City"
+                      className="px-3 py-1.5 border border-gray-300 rounded-lg text-xs"
+                    />
+                    <input
+                      type="text"
+                      required
+                      value={stateName}
+                      onChange={(e) => setStateName(e.target.value)}
+                      placeholder="State"
+                      className="px-3 py-1.5 border border-gray-300 rounded-lg text-xs"
+                    />
+                    <input
+                      type="text"
+                      required
+                      value={postalCode}
+                      onChange={(e) => setPostalCode(e.target.value)}
+                      placeholder="PIN Code"
+                      className="px-3 py-1.5 border border-gray-300 rounded-lg text-xs"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">Order Notes (Optional)</label>
+                <input
+                  type="text"
+                  value={buyerNotes}
+                  onChange={(e) => setBuyerNotes(e.target.value)}
+                  placeholder="Delivery timing or tailoring note..."
+                  className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-xs"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={busy || cart.groups.length === 0 || cart.has_unavailable_items}
+                className="w-full py-2.5 bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold rounded-lg disabled:opacity-50"
+              >
+                {busy ? 'Reserving Stock & Placing Order...' : 'Place Multi-Shop Order'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MY ORDERS */}
+      {view === 'orders' && (
+        <div className="space-y-4">
+          {lastPlacedOrder && (
+            <div className="p-4 bg-green-50 border border-green-200 rounded-xl text-sm text-green-800">
+              Latest checkout confirmed: <strong>{lastPlacedOrder.order_number}</strong> (
+              {lastPlacedOrder.shop_orders.length} child shop order(s), payment status: {lastPlacedOrder.payment_status}).
+            </div>
+          )}
+
+          {loading ? (
+            <div className="flex items-center justify-center py-10 text-gray-500 text-sm">
+              <Loader2 className="w-5 h-5 mr-2 animate-spin" /> Loading your orders...
+            </div>
+          ) : orders.length === 0 ? (
+            <div className="p-8 text-center bg-white border border-dashed border-gray-300 rounded-xl text-sm text-gray-500">
+              You have not placed any marketplace orders yet.
+            </div>
+          ) : (
+            orders.map((ord) => {
+              const anyBuyerCancellable = ord.shop_orders.some((so) => so.can_buyer_cancel);
+              return (
+                <div key={ord.id} className="bg-white border border-gray-200 rounded-xl p-5 space-y-4 shadow-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 pb-3">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-bold text-sm text-gray-900">{ord.order_number}</span>
+                        <span className="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-brand-50 text-brand-700 border border-brand-200">
+                          {ord.status}
+                        </span>
+                        <span className="px-2 py-0.5 text-[11px] font-medium rounded bg-gray-100 text-gray-700">
+                          {ord.payment_method_summary} · {ord.payment_status}
+                        </span>
+                      </div>
+                      <div className="text-xs text-gray-500 mt-0.5">
+                        Placed {new Date(ord.placed_at).toLocaleString()} · {ord.shop_orders.length} Shop Order(s)
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span className="font-bold text-base text-gray-900">₹{ord.total_amount}</span>
+                      {ord.payment_method_summary === 'ONLINE_PREPAID' &&
+                        ord.status !== 'CANCELLED' &&
+                        (ord.payment_status === 'PAYMENT_PENDING' ||
+                          ord.payment_status === 'FAILED' ||
+                          ord.payment_status === 'UNPAID') && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleOpenOnlinePayment(ord, ord.payment_status === 'FAILED')}
+                              className="inline-flex items-center px-3 py-1 text-xs font-medium bg-brand-600 hover:bg-brand-700 text-white rounded-lg disabled:opacity-50"
+                            >
+                              <CreditCard className="w-3.5 h-3.5 mr-1" />
+                              {ord.payment_status === 'FAILED' ? 'Retry Payment' : 'Pay Now'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleCancelUnpaidPayment(ord.id)}
+                              className="inline-flex items-center px-3 py-1 text-xs font-medium text-red-600 border border-red-200 rounded-lg hover:bg-red-50 disabled:opacity-50"
+                            >
+                              Cancel Unpaid Order
+                            </button>
+                          </>
+                        )}
+                      {anyBuyerCancellable && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleBuyerCancelShopOrder(ord.id)}
+                          className="inline-flex items-center px-3 py-1 text-xs font-medium text-red-600 border border-red-200 rounded-lg hover:bg-red-50 disabled:opacity-50"
+                        >
+                          <XCircle className="w-3.5 h-3.5 mr-1" />
+                          Cancel Eligible Items
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {ord.shop_orders.map((so) => (
+                      <div key={so.id} className="p-3.5 bg-gray-50 border border-gray-200 rounded-lg space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <div className="font-bold text-xs text-gray-900">{so.shop_name}</div>
+                            <div className="text-[11px] font-mono text-gray-500">{so.order_number}</div>
+                          </div>
+                          <span className="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-white border border-gray-300 text-gray-800">
+                            {so.status}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-gray-600">
+                          {so.fulfillment_type} ({so.payment_method} · {so.payment_status}) · Branch: {so.branch_name}
+                        </div>
+                        <div className="divide-y divide-gray-200 text-xs pt-1">
+                          {so.items.map((it) => (
+                            <div key={it.id} className="py-1 flex justify-between">
+                              <span>
+                                {it.product_name} ({it.size || '—'}/{it.color || '—'}) x {it.quantity}
+                              </span>
+                              <span className="font-medium">₹{it.line_total}</span>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="flex items-center justify-between pt-2 border-t border-gray-200 text-xs">
+                          <span className="font-bold">Shop Total: ₹{so.total_amount}</span>
+                          <div className="flex items-center gap-3">
+                            {so.payment_method === 'ONLINE_PREPAID' &&
+                              (so.payment_status === 'PAID' || so.payment_status === 'PARTIALLY_REFUNDED') &&
+                              (so.status === 'CANCELLED_BY_BUYER' || so.status === 'CANCELLED_BY_SELLER') && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => handleRequestRefund(ord.id, so.id)}
+                                  className="inline-flex items-center text-brand-700 hover:underline font-medium disabled:opacity-50"
+                                >
+                                  <RotateCcw className="w-3 h-3 mr-1" /> Request Refund
+                                </button>
+                              )}
+                            {so.can_buyer_cancel && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => handleBuyerCancelShopOrder(ord.id, so.id)}
+                                className="text-red-600 hover:underline font-medium disabled:opacity-50"
+                              >
+                                Cancel Shop Order
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* SANDBOX ONLINE PAYMENT MODAL */}
+      {activePaymentOrder && activePaymentSession && (
+        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 shadow-xl">
+            <div className="flex items-start justify-between">
+              <div>
+                <div className="text-xs font-semibold text-brand-700">Sandbox Payment Gateway</div>
+                <h3 className="text-lg font-bold text-gray-900">
+                  Order {activePaymentOrder.order_number}
+                </h3>
+                <div className="text-xs font-mono text-gray-500">
+                  {activePaymentSession.payment_number} · {activePaymentSession.provider_order_id}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActivePaymentOrder(null)}
+                className="p-1 text-gray-400 hover:text-gray-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3 bg-gray-50 border border-gray-200 rounded-lg text-xs space-y-1">
+              <div className="flex justify-between">
+                <span className="text-gray-600">Amount Due</span>
+                <span className="font-bold text-gray-900">₹{activePaymentSession.amount}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-600">Session Status</span>
+                <span className="font-semibold text-gray-900">{activePaymentSession.status}</span>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => handleSandboxPaymentSimulate('SUCCESS')}
+                className="w-full py-2.5 bg-green-600 hover:bg-green-700 text-white text-sm font-semibold rounded-lg disabled:opacity-50"
+              >
+                Complete Sandbox Payment (Captured)
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => handleSandboxPaymentSimulate('FAILED')}
+                className="w-full py-2 border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-semibold rounded-lg disabled:opacity-50"
+              >
+                Simulate Payment Failure
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => handleCancelUnpaidPayment(activePaymentOrder.id)}
+                className="w-full py-2 border border-red-200 text-red-600 hover:bg-red-50 text-xs font-semibold rounded-lg disabled:opacity-50"
+              >
+                Cancel Payment & Release Reserved Stock
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PRODUCT DETAIL MODAL */}
+      {selectedListing && (
+        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-xs font-semibold text-brand-700">{selectedListing.shop_name}</div>
+                <h3 className="text-lg font-bold text-gray-900">{selectedListing.title}</h3>
+                <div className="text-xs text-gray-500">
+                  {selectedListing.brand} {selectedListing.fabric ? `· ${selectedListing.fabric}` : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedListing(null)}
+                className="p-1 text-gray-400 hover:text-gray-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {selectedListing.description && (
+              <p className="text-sm text-gray-600">{selectedListing.description}</p>
+            )}
+
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-gray-700">Select Variant</div>
+              <div className="grid grid-cols-1 gap-2 max-h-48 overflow-y-auto">
+                {selectedListing.variant_offers.map((off) => (
+                  <button
+                    key={off.id}
+                    type="button"
+                    disabled={!off.in_stock}
+                    onClick={() => setSelectedVariantId(off.id)}
+                    className={`p-2.5 rounded-lg border text-left text-xs flex justify-between items-center ${
+                      selectedVariantId === off.id
+                        ? 'border-brand-600 bg-brand-50/50'
+                        : 'border-gray-200 hover:bg-gray-50'
+                    } disabled:opacity-50`}
+                  >
+                    <div>
+                      <span className="font-semibold">
+                        {off.size || 'Free'} / {off.color || 'Standard'}
+                      </span>{' '}
+                      <span className="font-mono text-gray-500">({off.sku})</span>
+                    </div>
+                    <div className="text-right">
+                      <span className="font-bold text-gray-900">₹{off.effective_price}</span> ·{' '}
+                      <span className={off.in_stock ? 'text-green-700' : 'text-red-600'}>
+                        {off.in_stock ? `${off.available_qty} left` : 'Out'}
+                      </span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-gray-100">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-gray-700">Qty:</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={addQty}
+                  onChange={(e) => setAddQty(Math.max(1, Number(e.target.value) || 1))}
+                  className="w-16 px-2 py-1 border border-gray-300 rounded text-sm"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={busy || !selectedVariantId}
+                onClick={handleAddToCart}
+                className="inline-flex items-center px-4 py-2 bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold rounded-lg disabled:opacity-50"
+              >
+                <ShoppingCart className="w-4 h-4 mr-1.5" />
+                {isAuthenticated ? 'Add to Cart' : 'Sign in to Purchase'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -12,6 +12,9 @@ if env_file.exists():
 
 SECRET_KEY = os.getenv('DJANGO_SECRET_KEY', 'insecure-dev-key-change-in-production')
 DEBUG = os.getenv('DJANGO_DEBUG', 'False').lower() in ('true', '1', 't')
+ALLOW_SANDBOX_PAYMENT_SIMULATION = (
+    os.getenv('ALLOW_SANDBOX_PAYMENT_SIMULATION', 'False').lower() in ('true', '1', 't')
+)
 
 ALLOWED_HOSTS = [
     h.strip() for h in os.getenv('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1,backend').split(',') if h.strip()

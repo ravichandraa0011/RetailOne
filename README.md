@@ -79,6 +79,9 @@ Configuration is driven through `.env` in the repository root. A template is pro
 | `REDIS_URL` | Redis cache URL | `redis://localhost:6379/0` |
 | `CELERY_BROKER_URL` | Celery broker URL | `redis://localhost:6379/1` |
 | `CORS_ALLOWED_ORIGINS` | Allowed frontend origins | `http://localhost:5173` |
+| `ALLOW_SANDBOX_PAYMENT_SIMULATION` | Enables `SANDBOX_MOCK`-only payment simulation (`False` by default when `DEBUG=False`; enable only for controlled sandbox testing) | `False` |
+| `RETAILONE_SANDBOX_KEY_SECRET` | Optional sandbox signing key for `SANDBOX_MOCK` callback verification | `replace_with_sandbox_key_secret` |
+| `RETAILONE_SANDBOX_WEBHOOK_SECRET` | Optional sandbox secret for `SANDBOX_MOCK` webhook verification | `replace_with_sandbox_webhook_secret` |
 
 ---
 

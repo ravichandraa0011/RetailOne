@@ -1646,3 +1646,360 @@ def record_customer_return(
         return payload_out, status.HTTP_201_CREATED
 
 
+# =============================================================================
+# MARKETPLACE ORDER RESERVATION, RELEASE & FULFILLMENT (PHASE 9)
+# =============================================================================
+
+
+class InventoryIntegrityError(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = "Inventory operation state inconsistency detected."
+    default_code = "inventory_integrity_error"
+
+
+def _normalize_marketplace_items(raw_items):
+    """Validate and deterministically sort distinct (branch_id, variant_id, quantity) entries."""
+    if not raw_items:
+        raise ValidationError({"items": "At least one marketplace inventory item is required."})
+    seen = set()
+    cleaned = []
+    for entry in raw_items:
+        bid = uuid.UUID(str(entry["branch_id"]))
+        vid = uuid.UUID(str(entry["variant_id"]))
+        qty = int(entry["quantity"])
+        if qty <= 0:
+            raise ValidationError({"items": "Item quantity must be a positive integer."})
+        pair = (bid, vid)
+        if pair in seen:
+            raise ValidationError({"items": f"Duplicate (branch_id, variant_id) pair '{bid}/{vid}'."})
+        seen.add(pair)
+        cleaned.append({"branch_id": bid, "variant_id": vid, "quantity": qty})
+    cleaned.sort(key=lambda x: (str(x["branch_id"]), str(x["variant_id"])))
+    return cleaned
+
+
+def _canonical_marketplace_payload(items):
+    return {
+        "items": [
+            {
+                "branch_id": str(it["branch_id"]),
+                "variant_id": str(it["variant_id"]),
+                "quantity": it["quantity"],
+            }
+            for it in items
+        ]
+    }
+
+
+def _verify_existing_marketplace_op_and_replay(
+    shop,
+    op_type,
+    shop_order_uuid,
+    key,
+    req_hash,
+    items,
+    inv_map,
+    expected_reserved_map=None,
+):
+    """
+    Verify hash binding and live inventory/order consistency before replaying
+    a persisted deterministic marketplace InventoryOperation.
+    """
+    existing = InventoryOperation.objects.select_for_update().filter(shop=shop, idempotency_key=key).first()
+    if existing is None:
+        return None
+
+    if (
+        existing.operation_type != op_type
+        or existing.reference_type != "SHOP_ORDER"
+        or existing.reference_id != shop_order_uuid
+        or existing.request_hash != req_hash
+    ):
+        raise ConflictError(
+            "Marketplace inventory operation key has already been used with a different operation, order, or payload."
+        )
+
+    payload = existing.response_payload
+    if not isinstance(payload, dict) or payload.get("operation_id") != str(existing.id):
+        raise InventoryIntegrityError(
+            "Existing marketplace InventoryOperation lacks a finalized response payload."
+        )
+
+    movements = list(StockMovement.objects.filter(operation=existing).order_by("id"))
+
+    if op_type == OperationType.MKT_ORDER_RESERVE:
+        if movements or payload.get("movements"):
+            raise InventoryIntegrityError("Reserve operation unexpectedly contains StockMovement rows.")
+        released_or_fulfilled = InventoryOperation.objects.filter(
+            shop=shop,
+            idempotency_key__in=[
+                f"mkt:release:{shop_order_uuid}",
+                f"mkt:fulfill:{shop_order_uuid}",
+            ],
+        ).exists()
+        if not released_or_fulfilled:
+            for it in items:
+                inv = inv_map.get((it["branch_id"], it["variant_id"]))
+                if inv is None or inv.reserved < it["quantity"]:
+                    raise InventoryIntegrityError(
+                        "Reserve operation exists but BranchInventory.reserved is lower than expected."
+                    )
+                if expected_reserved_map is not None:
+                    actual_res = expected_reserved_map.get((it["branch_id"], it["variant_id"]))
+                    if actual_res != it["quantity"]:
+                        raise InventoryIntegrityError(
+                            "Reserve operation exists but ShopOrderItem.reserved_quantity does not match."
+                        )
+
+    elif op_type == OperationType.MKT_ORDER_RELEASE:
+        if movements or payload.get("movements"):
+            raise InventoryIntegrityError("Release operation unexpectedly contains StockMovement rows.")
+        if InventoryOperation.objects.filter(shop=shop, idempotency_key=f"mkt:fulfill:{shop_order_uuid}").exists():
+            raise InventoryIntegrityError("Release operation conflicts with an existing fulfill operation.")
+        if expected_reserved_map is not None:
+            for it in items:
+                if expected_reserved_map.get((it["branch_id"], it["variant_id"]), 0) != 0:
+                    raise InventoryIntegrityError(
+                        "Release operation exists while order item still holds reserved_quantity."
+                    )
+
+    elif op_type == OperationType.MKT_ORDER_FULFILL:
+        if InventoryOperation.objects.filter(shop=shop, idempotency_key=f"mkt:release:{shop_order_uuid}").exists():
+            raise InventoryIntegrityError("Fulfill operation conflicts with an existing release operation.")
+        if len(movements) != len(items) or len(payload.get("movements", [])) != len(items):
+            raise InventoryIntegrityError(
+                "Fulfill operation exists with missing or mismatched StockMovement records."
+            )
+        mov_by_pair = {(m.branch_id, m.variant_id): m for m in movements}
+        for it in items:
+            m = mov_by_pair.get((it["branch_id"], it["variant_id"]))
+            if (
+                m is None
+                or m.movement_type != MovementType.ONLINE_ORDER_OUT
+                or m.quantity_delta != -it["quantity"]
+                or m.reference_type != "SHOP_ORDER"
+                or m.reference_id != shop_order_uuid
+            ):
+                raise InventoryIntegrityError(
+                    "Fulfill operation StockMovement entries do not match order item quantities."
+                )
+        if expected_reserved_map is not None:
+            for it in items:
+                if expected_reserved_map.get((it["branch_id"], it["variant_id"]), 0) != 0:
+                    raise InventoryIntegrityError(
+                        "Fulfill operation exists while order item still holds reserved_quantity."
+                    )
+
+    return payload, existing.response_status
+
+
+def _execute_marketplace_inventory_op(
+    *,
+    shop_id,
+    shop_order_id,
+    op_type,
+    items,
+    actor,
+    reference_code="",
+    reason="",
+    expected_reserved_map=None,
+):
+    """
+    Shared atomic helper for marketplace reserve, release, and fulfill operations.
+    Expects deterministic inventory row locking without importing apps.orders.
+    """
+    cleaned_items = _normalize_marketplace_items(items)
+    shop_order_uuid = uuid.UUID(str(shop_order_id))
+    action_slug = {
+        OperationType.MKT_ORDER_RESERVE: "reserve",
+        OperationType.MKT_ORDER_RELEASE: "release",
+        OperationType.MKT_ORDER_FULFILL: "fulfill",
+    }[op_type]
+    key = f"mkt:{action_slug}:{shop_order_uuid}"
+    canonical_payload = _canonical_marketplace_payload(cleaned_items)
+
+    with transaction.atomic():
+        shop = Shop.objects.select_for_update().get(pk=shop_id)
+        pairs = [(it["branch_id"], it["variant_id"]) for it in cleaned_items]
+        inv_map = _lock_and_ensure_branch_inventories(shop, pairs, create_missing=False)
+        variant_ids = [it["variant_id"] for it in cleaned_items]
+        variant_map = _lock_products_and_variants(shop, variant_ids)
+
+        req_hash = compute_request_hash(op_type, shop.id, shop_order_uuid, canonical_payload)
+
+        replay = _verify_existing_marketplace_op_and_replay(
+            shop,
+            op_type,
+            shop_order_uuid,
+            key,
+            req_hash,
+            cleaned_items,
+            inv_map,
+            expected_reserved_map=expected_reserved_map,
+        )
+        if replay is not None:
+            return replay
+
+        branch_ids_unique = {it["branch_id"] for it in cleaned_items}
+        single_branch_id = next(iter(branch_ids_unique)) if len(branch_ids_unique) == 1 else None
+        status_code = status.HTTP_201_CREATED if op_type == OperationType.MKT_ORDER_RESERVE else status.HTTP_200_OK
+
+        try:
+            with transaction.atomic():
+                op = InventoryOperation.objects.create(
+                    shop=shop,
+                    branch_id=single_branch_id,
+                    operation_type=op_type,
+                    idempotency_key=key,
+                    request_hash=req_hash,
+                    response_status=status_code,
+                    reference_type="SHOP_ORDER",
+                    reference_id=shop_order_uuid,
+                    reference_code=reference_code or "",
+                    reason=reason or "",
+                    actor=actor,
+                )
+        except IntegrityError:
+            replay = _verify_existing_marketplace_op_and_replay(
+                shop,
+                op_type,
+                shop_order_uuid,
+                key,
+                req_hash,
+                cleaned_items,
+                inv_map,
+                expected_reserved_map=expected_reserved_map,
+            )
+            if replay is not None:
+                return replay
+            raise ConflictError("Concurrent marketplace inventory operation conflict.")
+
+        created_movements = []
+        final_reason = reason or f"Marketplace {action_slug} for order {reference_code or shop_order_uuid}"
+
+        for it in cleaned_items:
+            bid = it["branch_id"]
+            vid = it["variant_id"]
+            qty = it["quantity"]
+            inv = inv_map.get((bid, vid))
+
+            if op_type == OperationType.MKT_ORDER_RESERVE:
+                avail = inv.available if inv is not None else 0
+                if avail < qty:
+                    variant_obj = variant_map[vid]
+                    raise ConflictError(
+                        f"Insufficient available stock for SKU '{variant_obj.sku}' "
+                        f"(requested {qty}, available {avail})."
+                    )
+                inv.reserved += qty
+                inv.save(update_fields=["reserved", "updated_at"])
+
+            elif op_type == OperationType.MKT_ORDER_RELEASE:
+                if inv is None or inv.reserved < qty:
+                    raise InventoryIntegrityError(
+                        "Cannot release more stock than currently reserved in BranchInventory."
+                    )
+                inv.reserved -= qty
+                inv.save(update_fields=["reserved", "updated_at"])
+
+            elif op_type == OperationType.MKT_ORDER_FULFILL:
+                if inv is None or inv.reserved < qty or inv.on_hand < qty:
+                    raise InventoryIntegrityError(
+                        "Insufficient reserved or on-hand stock for marketplace order fulfillment."
+                    )
+                before_on_hand = inv.on_hand
+                inv.reserved -= qty
+                inv.on_hand = before_on_hand - qty
+                inv.save(update_fields=["reserved", "on_hand", "updated_at"])
+
+                mv = StockMovement.objects.create(
+                    shop=shop,
+                    operation=op,
+                    branch_id=bid,
+                    variant=variant_map[vid],
+                    movement_type=MovementType.ONLINE_ORDER_OUT,
+                    quantity_delta=-qty,
+                    before_on_hand=before_on_hand,
+                    after_on_hand=inv.on_hand,
+                    reason_code="",
+                    reason=final_reason,
+                    reference_type="SHOP_ORDER",
+                    reference_id=shop_order_uuid,
+                    reference_code=reference_code or "",
+                    actor=actor,
+                )
+                created_movements.append(mv)
+
+        payload_out = serialize_operation_batch_dict(op, created_movements)
+        InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
+        return payload_out, status_code
+
+
+def reserve_marketplace_order_stock(
+    *,
+    shop_id,
+    shop_order_id,
+    items,
+    actor,
+    reference_code="",
+    reason="",
+    expected_reserved_map=None,
+):
+    """Reserve BranchInventory.reserved atomically at marketplace checkout."""
+    return _execute_marketplace_inventory_op(
+        shop_id=shop_id,
+        shop_order_id=shop_order_id,
+        op_type=OperationType.MKT_ORDER_RESERVE,
+        items=items,
+        actor=actor,
+        reference_code=reference_code,
+        reason=reason,
+        expected_reserved_map=expected_reserved_map,
+    )
+
+
+def release_marketplace_order_stock(
+    *,
+    shop_id,
+    shop_order_id,
+    items,
+    actor,
+    reference_code="",
+    reason="",
+    expected_reserved_map=None,
+):
+    """Release reserved stock atomically on buyer or seller cancellation."""
+    return _execute_marketplace_inventory_op(
+        shop_id=shop_id,
+        shop_order_id=shop_order_id,
+        op_type=OperationType.MKT_ORDER_RELEASE,
+        items=items,
+        actor=actor,
+        reference_code=reference_code,
+        reason=reason,
+        expected_reserved_map=expected_reserved_map,
+    )
+
+
+def fulfill_marketplace_order_stock(
+    *,
+    shop_id,
+    shop_order_id,
+    items,
+    actor,
+    reference_code="",
+    reason="",
+    expected_reserved_map=None,
+):
+    """Deduct reserved & on_hand and emit ONLINE_ORDER_OUT StockMovement on dispatch/handover."""
+    return _execute_marketplace_inventory_op(
+        shop_id=shop_id,
+        shop_order_id=shop_order_id,
+        op_type=OperationType.MKT_ORDER_FULFILL,
+        items=items,
+        actor=actor,
+        reference_code=reference_code,
+        reason=reason,
+        expected_reserved_map=expected_reserved_map,
+    )
+
