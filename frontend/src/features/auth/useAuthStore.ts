@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { User, UserMembershipSummary } from './types';
 import { useShopStore } from '../shops/useShopStore';
+import { useNotificationStore } from '../notifications/useNotificationStore';
 
 interface AuthState {
   user: User | null;
@@ -24,7 +25,9 @@ export const useAuthStore = create<AuthState>((set) => ({
   isAuthenticated: false,
 
   setAuth: (user, accessToken, refreshToken) => {
-    // Select the first active organization by default if available
+    // Select the first active organization by default if available and clear prior user workspace/notification state
+    useShopStore.getState().reset();
+    useNotificationStore.getState().reset();
     const activeOrg = user.memberships?.length > 0 ? user.memberships[0] : null;
     set({
       user,
@@ -58,6 +61,7 @@ export const useAuthStore = create<AuthState>((set) => ({
 
   logout: () => {
     useShopStore.getState().reset();
+    useNotificationStore.getState().reset();
     set({
       user: null,
       accessToken: null,

@@ -10,6 +10,7 @@ from rest_framework import status
 from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 
 from apps.inventory import services as inv_services
+from apps.notifications import events as notif_events
 from apps.organizations.models import (
     MembershipStatus,
     Organization,
@@ -629,12 +630,20 @@ def invite_branch_to_unit(mall_id, actor, validated_data: dict, *, raw_header_ke
 
         # Pending INVITED lease explicitly keeps unit.status == VACANT
         payload_out = serialize_lease_dict(lease)
+        claim_id = claim.id
         MallOperation.objects.filter(pk=claim.pk, is_finalized=False).update(
             is_finalized=True,
             response_status=status.HTTP_201_CREATED,
             response_payload=payload_out,
         )
-        return payload_out, status.HTTP_201_CREATED
+
+    notif_events.notify_lease_event(
+        lease=lease,
+        event="INVITED",
+        target_side="SHOP",
+        operation_id=claim_id,
+    )
+    return payload_out, status.HTTP_201_CREATED
 
 
 def request_unit_lease(shop_id, actor, validated_data: dict, *, raw_header_key=None, request=None):
@@ -727,12 +736,20 @@ def request_unit_lease(shop_id, actor, validated_data: dict, *, raw_header_key=N
 
         # Pending REQUESTED lease keeps unit.status == VACANT
         payload_out = serialize_lease_dict(lease)
+        claim_id = claim.id
         MallOperation.objects.filter(pk=claim.pk, is_finalized=False).update(
             is_finalized=True,
             response_status=status.HTTP_201_CREATED,
             response_payload=payload_out,
         )
-        return payload_out, status.HTTP_201_CREATED
+
+    notif_events.notify_lease_event(
+        lease=lease,
+        event="REQUESTED",
+        target_side="MALL",
+        operation_id=claim_id,
+    )
+    return payload_out, status.HTTP_201_CREATED
 
 
 def _activate_lease_under_claim(*, scope_type: str, scope_id, lease_meta: dict, op_type: str, action: str, actor, key: str, req_hash: str):
@@ -805,14 +822,22 @@ def _activate_lease_under_claim(*, scope_type: str, scope_id, lease_meta: dict, 
         unit.save(update_fields=["status", "updated_at"])
 
         # Reject any other competing pending requests on the newly occupied unit
-        MallLease.objects.filter(
-            unit=unit,
-            status__in=[MallLeaseStatus.REQUESTED, MallLeaseStatus.INVITED],
-        ).exclude(pk=lease.pk).update(
-            status=MallLeaseStatus.REJECTED,
-            termination_reason="Unit occupied by another active lease.",
-            updated_at=now,
+        competing = list(
+            MallLease.objects.filter(
+                unit=unit,
+                status__in=[MallLeaseStatus.REQUESTED, MallLeaseStatus.INVITED],
+            )
+            .exclude(pk=lease.pk)
+            .select_related("mall", "unit", "shop", "shop__organization", "branch")
         )
+        if competing:
+            MallLease.objects.filter(pk__in=[c.id for c in competing]).update(
+                status=MallLeaseStatus.REJECTED,
+                termination_reason="Unit occupied by another active lease.",
+                updated_at=now,
+            )
+            for comp in competing:
+                comp.status = MallLeaseStatus.REJECTED
 
         # Refresh relations for serializer
         lease.mall = mall
@@ -820,12 +845,26 @@ def _activate_lease_under_claim(*, scope_type: str, scope_id, lease_meta: dict, 
         lease.shop = shop
         lease.branch = branch
         payload_out = serialize_lease_dict(lease)
+        claim_id = claim.id
         MallOperation.objects.filter(pk=claim.pk, is_finalized=False).update(
             is_finalized=True,
             response_status=status.HTTP_200_OK,
             response_payload=payload_out,
         )
-        return payload_out, status.HTTP_200_OK
+
+    target_side = "SHOP" if action == "approve" else "MALL"
+    notif_events.notify_lease_event(
+        lease=lease,
+        event="APPROVED",
+        target_side=target_side,
+        operation_id=claim_id,
+    )
+    if competing:
+        notif_events.notify_competing_leases_auto_rejected(
+            competing_leases=competing,
+            operation_id=claim_id,
+        )
+    return payload_out, status.HTTP_200_OK
 
 
 
@@ -949,12 +988,20 @@ def reject_pending_lease(
         lease.shop = shop
         lease.branch = branch
         payload_out = serialize_lease_dict(lease)
+        claim_id = claim.id
         MallOperation.objects.filter(pk=claim.pk, is_finalized=False).update(
             is_finalized=True,
             response_status=status.HTTP_200_OK,
             response_payload=payload_out,
         )
-        return payload_out, status.HTTP_200_OK
+
+    notif_events.notify_lease_event(
+        lease=lease,
+        event="REJECTED",
+        target_side="SHOP" if scope_type == MallOperationScope.MALL else "MALL",
+        operation_id=claim_id,
+    )
+    return payload_out, status.HTTP_200_OK
 
 
 
@@ -1040,12 +1087,20 @@ def terminate_or_vacate_lease(
         lease.shop = shop
         lease.branch = branch
         payload_out = serialize_lease_dict(lease)
+        claim_id = claim.id
         MallOperation.objects.filter(pk=claim.pk, is_finalized=False).update(
             is_finalized=True,
             response_status=status.HTTP_200_OK,
             response_payload=payload_out,
         )
-        return payload_out, status.HTTP_200_OK
+
+    notif_events.notify_lease_event(
+        lease=lease,
+        event="TERMINATED",
+        target_side="SHOP" if scope_type == MallOperationScope.MALL else "MALL",
+        operation_id=claim_id,
+    )
+    return payload_out, status.HTTP_200_OK
 
 
 # =============================================================================

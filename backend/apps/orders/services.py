@@ -13,6 +13,7 @@ from apps.catalog.models import Product, ProductStatus, ProductVariant
 from apps.inventory import services as inv_services
 from apps.inventory.models import BranchInventory
 from apps.marketplace import services as mkt_services
+from apps.notifications import events as notif_events
 from apps.marketplace.models import (
     MarketplaceListing,
     MarketplaceListingStatus,
@@ -1017,6 +1018,7 @@ def checkout_marketplace_order(buyer, validated_data: dict, raw_header_key=None)
             buyer_notes=canonical_payload["buyer_notes"],
         )
 
+        notify_orders_meta = []
         for sp in shop_plans:
             shop = sp["shop"]
             branch = sp["branch"]
@@ -1083,6 +1085,16 @@ def checkout_marketplace_order(buyer, validated_data: dict, raw_header_key=None)
                 reference_code=shop_order.order_number,
                 reason=f"Reserved at checkout for {shop_order.order_number}",
             )
+            notify_orders_meta.append(
+                {
+                    "shop": shop,
+                    "branch": branch,
+                    "shop_order_id": shop_order.id,
+                    "order_number": shop_order.order_number,
+                    "fulfillment_type": shop_order.fulfillment_type,
+                    "status": shop_order.status,
+                }
+            )
 
         # Clear checked-out cart items & finalize persisted idempotency claim
         CartItem.objects.filter(pk__in=[ci.id for ci in cart_items]).delete()
@@ -1093,7 +1105,9 @@ def checkout_marketplace_order(buyer, validated_data: dict, raw_header_key=None)
             response_payload=payload_out,
             marketplace_order=mkt_order,
         )
-        return payload_out, status.HTTP_201_CREATED
+
+    notif_events.notify_shop_orders_placed(notify_orders_meta)
+    return payload_out, status.HTTP_201_CREATED
 
 
 # =============================================================================
@@ -1186,6 +1200,7 @@ def cancel_buyer_marketplace_order(
                 )
 
         now = timezone.now()
+        notify_cancelled_meta = []
         for so in targets:
             items = list(ShopOrderItem.objects.select_for_update().filter(shop_order=so).order_by("id"))
             release_items = []
@@ -1222,13 +1237,24 @@ def cancel_buyer_marketplace_order(
             so.cancellation_reason = norm_reason or "Cancelled by buyer"
             so.save(update_fields=["status", "cancelled_at", "cancellation_reason", "updated_at"])
 
-            OrderStatusHistory.objects.create(
+            history = OrderStatusHistory.objects.create(
                 shop_order=so,
                 from_status=old_status,
                 to_status=ShopOrderStatus.CANCELLED_BY_BUYER,
                 actor=buyer,
                 actor_role=OrderActorRole.BUYER,
                 reason=so.cancellation_reason,
+            )
+            notify_cancelled_meta.append(
+                {
+                    "shop": so.shop,
+                    "branch": so.fulfillment_branch,
+                    "shop_order_id": so.id,
+                    "order_number": so.order_number,
+                    "history_id": history.id,
+                    "from_status": old_status,
+                    "to_status": ShopOrderStatus.CANCELLED_BY_BUYER,
+                }
             )
 
         _recompute_marketplace_order_rollup(mkt_order, all_children, now)
@@ -1239,7 +1265,9 @@ def cancel_buyer_marketplace_order(
             response_payload=payload_out,
             marketplace_order=mkt_order,
         )
-        return payload_out, status.HTTP_200_OK
+
+    notif_events.notify_seller_orders_cancelled_by_buyer(notify_cancelled_meta)
+    return payload_out, status.HTTP_200_OK
 
 
 # =============================================================================
@@ -1492,7 +1520,7 @@ def transition_seller_shop_order(
 
         target.save()
 
-        OrderStatusHistory.objects.create(
+        history = OrderStatusHistory.objects.create(
             shop_order=target,
             from_status=old_status,
             to_status=to_status,
@@ -1510,7 +1538,16 @@ def transition_seller_shop_order(
             response_payload=payload_out,
             shop_order=target,
         )
-        return payload_out, status.HTTP_200_OK
+
+    notif_events.notify_buyer_order_status_changed(
+        buyer=mkt_order.buyer,
+        mkt_order=mkt_order,
+        shop_order=target,
+        history_id=history.id,
+        from_status=old_status,
+        to_status=to_status,
+    )
+    return payload_out, status.HTTP_200_OK
 
 
 # =============================================================================

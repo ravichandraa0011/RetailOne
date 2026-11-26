@@ -14,6 +14,7 @@ import { useAuthStore } from '../auth/useAuthStore';
 import { PaginatedResponse } from '../marketplace/types';
 import { OrganizationMember } from '../shops/types';
 import { MallAnalyticsDashboard } from '../analytics/MallAnalyticsDashboard';
+import { MallNavIntent } from '../notifications/types';
 import {
   Mall,
   MallFloor,
@@ -25,6 +26,11 @@ import {
   MallSummary,
   MallUnit,
 } from './types';
+
+interface MallWorkspaceProps {
+  navIntent?: MallNavIntent | null;
+  onConsumeNavIntent?: () => void;
+}
 
 const makeIdempotencyKey = (): string => {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -46,9 +52,13 @@ const extractErr = (err: unknown, fallback: string): string => {
   return fallback;
 };
 
-export const MallWorkspace: React.FC = () => {
+export const MallWorkspace: React.FC<MallWorkspaceProps> = ({
+  navIntent = null,
+  onConsumeNavIntent,
+}) => {
   const { user, activeOrganization } = useAuthStore();
   const [malls, setMalls] = useState<Mall[]>([]);
+  const [mallsLoadedOrgId, setMallsLoadedOrgId] = useState<string | null>(null);
   const [activeMall, setActiveMall] = useState<Mall | null>(null);
   const [activeTab, setActiveTab] = useState<'overview' | 'analytics' | 'topology' | 'leases' | 'members'>('overview');
 
@@ -113,6 +123,7 @@ export const MallWorkspace: React.FC = () => {
       const rows = res.data.results || [];
       setMalls(rows);
       setActiveMall((prev) => (prev && rows.find((m) => m.id === prev.id)) || rows[0] || null);
+      setMallsLoadedOrgId(orgId);
     } catch (err) {
       setError(extractErr(err, 'Failed to load malls for this organization.'));
     } finally {
@@ -184,6 +195,28 @@ export const MallWorkspace: React.FC = () => {
   useEffect(() => {
     loadMallDetails();
   }, [loadMallDetails]);
+
+  useEffect(() => {
+    if (!navIntent || loading || !orgId || mallsLoadedOrgId !== orgId) return;
+    if (navIntent.organizationId && navIntent.organizationId !== orgId) return;
+    if (navIntent.mallId) {
+      const matched = malls.find((m) => m.id === navIntent.mallId);
+      if (matched && activeMall?.id !== matched.id) {
+        setActiveMall(matched);
+      }
+    }
+    setActiveTab(navIntent.tab);
+    onConsumeNavIntent?.();
+  }, [
+    navIntent,
+    loading,
+    orgId,
+    mallsLoadedOrgId,
+    malls,
+    activeMall,
+    setActiveMall,
+    onConsumeNavIntent,
+  ]);
 
   const myMembership = members.find((m) => m.email === user?.email && m.status === 'ACTIVE');
   const canManageMallConfig = isOrgAdminTier || myMembership?.role === 'MALL_ADMIN';

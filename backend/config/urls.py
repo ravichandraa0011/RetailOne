@@ -29,6 +29,7 @@ urlpatterns = [
     path('api/v1/payments/', include('apps.payments.urls')),
     path('api/v1/platform/', include('apps.platform_admin.urls')),
     path('api/v1/platform/', include('apps.analytics.platform_urls')),
+    path('api/v1/notifications/', include('apps.notifications.urls')),
 ]
 
 if settings.DEBUG:

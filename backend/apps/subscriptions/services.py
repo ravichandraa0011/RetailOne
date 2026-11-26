@@ -7,6 +7,7 @@ from rest_framework.exceptions import APIException, ValidationError
 
 from apps.inventory import services as inv_services
 from apps.malls.models import Mall, MallStatus
+from apps.notifications import events as notif_events
 from apps.organizations.models import Organization
 from apps.platform_admin import services as platform_services
 from apps.shops.models import Branch, BranchStatus, Shop, ShopStatus
@@ -373,7 +374,7 @@ def assign_organization_subscription(org_id, actor, validated_data: dict, *, req
         new_sub.organization = org
         new_sub.plan = plan
 
-        platform_services._record_audit(
+        audit_log = platform_services._record_audit(
             actor=actor,
             action="SUBSCRIPTION_ASSIGNED",
             target_type="ORGANIZATION_SUBSCRIPTION",
@@ -390,7 +391,13 @@ def assign_organization_subscription(org_id, actor, validated_data: dict, *, req
             },
             request=request,
         )
-        return new_sub
+
+    notif_events.notify_subscription_event(
+        subscription=new_sub,
+        audit_log_id=audit_log.id,
+        is_assignment=True,
+    )
+    return new_sub
 
 
 def transition_organization_subscription_status(
@@ -443,7 +450,7 @@ def transition_organization_subscription_status(
         sub.save(update_fields=["status", "end_date", "notes", "updated_at"])
         sub.organization = org
 
-        platform_services._record_audit(
+        audit_log = platform_services._record_audit(
             actor=actor,
             action="SUBSCRIPTION_STATUS_CHANGED",
             target_type="ORGANIZATION_SUBSCRIPTION",
@@ -457,4 +464,11 @@ def transition_organization_subscription_status(
             },
             request=request,
         )
-        return sub
+
+    notif_events.notify_subscription_event(
+        subscription=sub,
+        audit_log_id=audit_log.id,
+        is_assignment=False,
+        previous_status=prev_state["status"],
+    )
+    return sub

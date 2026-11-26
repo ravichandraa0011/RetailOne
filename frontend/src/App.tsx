@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiClient } from './services/api';
 import { User } from './features/auth/types';
 import { useAuthStore } from './features/auth/useAuthStore';
@@ -12,24 +12,59 @@ import { MallWorkspace } from './features/mall/MallWorkspace';
 import { MarketplaceStorefront } from './features/marketplace/MarketplaceStorefront';
 import { PlatformAdminWorkspace } from './features/platform-admin/PlatformAdminWorkspace';
 import { useCartStore } from './features/marketplace/useCartStore';
+import { NotificationBell } from './features/notifications/NotificationBell';
+import { NotificationsInbox } from './features/notifications/NotificationsInbox';
+import {
+  MallNavIntent,
+  MarketplaceNavIntent,
+  NotificationItem,
+  SaasNavIntent,
+} from './features/notifications/types';
+import { useNotificationStore } from './features/notifications/useNotificationStore';
+import { canNavigateNotification, isValidUuid } from './features/notifications/utils';
 import { ShieldCheck, ShieldAlert, LogOut, Store, Briefcase, Building2 } from 'lucide-react';
 
+type AppMode = 'saas' | 'malls' | 'marketplace' | 'platform' | 'notifications';
+
+const resolveModeFromPathname = (pathname: string): AppMode => {
+  if (pathname.startsWith('/marketplace')) return 'marketplace';
+  if (pathname.startsWith('/malls')) return 'malls';
+  if (pathname.startsWith('/platform')) return 'platform';
+  if (pathname.startsWith('/notifications')) return 'notifications';
+  return 'saas';
+};
+
 export const App: React.FC = () => {
-  const { user, isAuthenticated, setUser, logout, activeOrganization } = useAuthStore();
+  const { user, isAuthenticated, setUser, setActiveOrganization, logout, activeOrganization } = useAuthStore();
   const resetCart = useCartStore((s) => s.reset);
+  const resetNotifications = useNotificationStore((s) => s.reset);
   const [isRegister, setIsRegister] = useState(false);
-  const [mode, setMode] = useState<'saas' | 'malls' | 'marketplace' | 'platform'>(() => {
-    if (window.location.pathname.startsWith('/marketplace')) return 'marketplace';
-    if (window.location.pathname.startsWith('/malls')) return 'malls';
-    if (window.location.pathname.startsWith('/platform')) return 'platform';
-    return 'saas';
-  });
+  const [mode, setMode] = useState<AppMode>(() => resolveModeFromPathname(window.location.pathname));
   const [showAuthPrompt, setShowAuthPrompt] = useState(false);
+  const [saasNavIntent, setSaasNavIntent] = useState<SaasNavIntent | null>(null);
+  const [mallNavIntent, setMallNavIntent] = useState<MallNavIntent | null>(null);
+  const [marketplaceNavIntent, setMarketplaceNavIntent] = useState<MarketplaceNavIntent | null>(null);
+  const navNonceRef = useRef(0);
+
+  const consumeSaasNavIntent = useCallback(() => setSaasNavIntent(null), []);
+  const consumeMallNavIntent = useCallback(() => setMallNavIntent(null), []);
+  const consumeMarketplaceNavIntent = useCallback(() => setMarketplaceNavIntent(null), []);
 
   const isPlatformOperator = Boolean(isAuthenticated && user?.is_platform_operator && user?.platform_role);
 
-  const handleSwitchMode = (next: 'saas' | 'malls' | 'marketplace' | 'platform') => {
+  useEffect(() => {
+    const handlePopState = () => {
+      setMode(resolveModeFromPathname(window.location.pathname));
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const handleSwitchMode = (next: AppMode) => {
     if (next === 'platform' && !isPlatformOperator) {
+      return;
+    }
+    if (next === 'notifications' && !isAuthenticated) {
       return;
     }
     setMode(next);
@@ -41,6 +76,8 @@ export const App: React.FC = () => {
         ? '/malls'
         : next === 'platform'
         ? '/platform'
+        : next === 'notifications'
+        ? '/notifications'
         : '/';
     if (window.location.pathname !== targetPath) {
       window.history.pushState({}, '', targetPath);
@@ -55,7 +92,90 @@ export const App: React.FC = () => {
 
   const handleLogout = () => {
     resetCart();
+    resetNotifications();
+    setSaasNavIntent(null);
+    setMallNavIntent(null);
+    setMarketplaceNavIntent(null);
     logout();
+    if (mode === 'notifications' || mode === 'platform') {
+      setMode('saas');
+      if (window.location.pathname !== '/') {
+        window.history.pushState({}, '', '/');
+      }
+    }
+  };
+
+  const handleNavigateNotification = (notif: NotificationItem) => {
+    if (!isAuthenticated || !user || !canNavigateNotification(notif, user)) {
+      return;
+    }
+    navNonceRef.current += 1;
+    const nonce = navNonceRef.current;
+
+    switch (notif.action_route) {
+      case 'BUYER_ORDER_DETAIL': {
+        setMarketplaceNavIntent({ view: 'orders', nonce });
+        handleSwitchMode('marketplace');
+        return;
+      }
+
+      case 'ORG_SUBSCRIPTION': {
+        const targetOrg = user.memberships?.find(
+          (m) => m.organization_id === notif.organization_id && m.status === 'ACTIVE'
+        );
+        if (!targetOrg) return;
+        if (activeOrganization?.organization_id !== targetOrg.organization_id) {
+          setActiveOrganization(targetOrg);
+        }
+        handleSwitchMode('saas');
+        return;
+      }
+
+      case 'SHOP_ORDERS':
+      case 'SHOP_MALL_LEASES': {
+        const targetOrg = user.memberships?.find(
+          (m) => m.organization_id === notif.organization_id && m.status === 'ACTIVE'
+        );
+        if (!targetOrg) return;
+        if (activeOrganization?.organization_id !== targetOrg.organization_id) {
+          setActiveOrganization(targetOrg);
+        }
+        const rawShopId = notif.metadata?.shop_id;
+        setSaasNavIntent({
+          tab: notif.action_route === 'SHOP_ORDERS' ? 'orders' : 'mall-leases',
+          organizationId: targetOrg.organization_id,
+          shopId: isValidUuid(rawShopId) ? rawShopId : null,
+          nonce,
+        });
+        handleSwitchMode('saas');
+        return;
+      }
+
+      case 'MALL_LEASES': {
+        const targetOrg = user.memberships?.find(
+          (m) => m.organization_id === notif.organization_id && m.status === 'ACTIVE'
+        );
+        if (!targetOrg) return;
+        if (activeOrganization?.organization_id !== targetOrg.organization_id) {
+          setActiveOrganization(targetOrg);
+        }
+        const rawMallId = notif.metadata?.mall_id;
+        setMallNavIntent({
+          tab: 'leases',
+          organizationId: targetOrg.organization_id,
+          mallId: isValidUuid(rawMallId) ? rawMallId : null,
+          nonce,
+        });
+        handleSwitchMode('malls');
+        return;
+      }
+
+      case 'PLATFORM_GOVERNANCE': {
+        if (!isPlatformOperator) return;
+        handleSwitchMode('platform');
+        return;
+      }
+    }
   };
 
   return (
@@ -126,13 +246,19 @@ export const App: React.FC = () => {
         </div>
 
         {isAuthenticated && user ? (
-          <div className="flex items-center space-x-4">
+          <div className="flex items-center space-x-3 sm:space-x-4">
             {(mode === 'saas' || mode === 'malls') && (
               <>
                 <OrganizationSwitcher />
                 {mode === 'saas' && <ShopSwitcher />}
               </>
             )}
+
+            <NotificationBell
+              isInboxOpen={mode === 'notifications'}
+              onOpenInbox={() => handleSwitchMode('notifications')}
+              onNavigateNotification={handleNavigateNotification}
+            />
 
             <div className="text-right">
               <div className="text-sm font-semibold">{user.first_name || user.email}</div>
@@ -161,7 +287,11 @@ export const App: React.FC = () => {
       {/* Main Content Area */}
       <main className="max-w-6xl mx-auto p-6">
         {mode === 'marketplace' && (!showAuthPrompt || isAuthenticated) ? (
-          <MarketplaceStorefront onRequireAuth={() => setShowAuthPrompt(true)} />
+          <MarketplaceStorefront
+            onRequireAuth={() => setShowAuthPrompt(true)}
+            navIntent={marketplaceNavIntent}
+            onConsumeNavIntent={consumeMarketplaceNavIntent}
+          />
         ) : !isAuthenticated ? (
           <div className="flex flex-col items-center justify-center py-12">
             {isRegister ? (
@@ -184,6 +314,8 @@ export const App: React.FC = () => {
               </button>
             )}
           </div>
+        ) : mode === 'notifications' ? (
+          <NotificationsInbox onNavigateNotification={handleNavigateNotification} />
         ) : mode === 'platform' ? (
           isPlatformOperator ? (
             <PlatformAdminWorkspace />
@@ -259,7 +391,18 @@ export const App: React.FC = () => {
               )}
             </div>
 
-            {activeOrganization && (mode === 'malls' ? <MallWorkspace /> : <ShopsWorkspace />)}
+            {activeOrganization &&
+              (mode === 'malls' ? (
+                <MallWorkspace
+                  navIntent={mallNavIntent}
+                  onConsumeNavIntent={consumeMallNavIntent}
+                />
+              ) : (
+                <ShopsWorkspace
+                  navIntent={saasNavIntent}
+                  onConsumeNavIntent={consumeSaasNavIntent}
+                />
+              ))}
           </div>
         )}
       </main>

@@ -24,6 +24,7 @@ import { SellerOrdersWorkspace } from '../marketplace/SellerOrdersWorkspace';
 import { SellerPaymentsWorkspace } from '../marketplace/SellerPaymentsWorkspace';
 import { ShopMallLeasesPanel } from '../marketplace/ShopMallLeasesPanel';
 import { ShopAnalyticsDashboard } from '../analytics/ShopAnalyticsDashboard';
+import { SaasNavIntent } from '../notifications/types';
 import { useShopStore } from './useShopStore';
 import {
   Branch,
@@ -35,6 +36,11 @@ import {
   ShopRole,
 } from './types';
 
+interface ShopsWorkspaceProps {
+  navIntent?: SaasNavIntent | null;
+  onConsumeNavIntent?: () => void;
+}
+
 const STATUS_BADGE: Record<string, string> = {
   ACTIVE: 'bg-green-50 text-green-700 border-green-200',
   PENDING_SETUP: 'bg-amber-50 text-amber-700 border-amber-200',
@@ -43,7 +49,10 @@ const STATUS_BADGE: Record<string, string> = {
   MAINTENANCE: 'bg-blue-50 text-blue-700 border-blue-200',
 };
 
-export const ShopsWorkspace: React.FC = () => {
+export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
+  navIntent = null,
+  onConsumeNavIntent,
+}) => {
   const { user, activeOrganization } = useAuthStore();
   const {
     shops,
@@ -62,6 +71,7 @@ export const ShopsWorkspace: React.FC = () => {
   const [branchStaff, setBranchStaff] = useState<BranchAssignment[]>([]);
   const [activeTab, setActiveTab] = useState<'overview' | 'analytics' | 'branches' | 'staff' | 'catalog' | 'inventory' | 'purchasing' | 'pos' | 'customers' | 'marketplace' | 'orders' | 'payments' | 'mall-leases'>('overview');
   const [isLoadingShops, setIsLoadingShops] = useState(false);
+  const [shopsLoadedOrgId, setShopsLoadedOrgId] = useState<string | null>(null);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -115,6 +125,7 @@ export const ShopsWorkspace: React.FC = () => {
       ]);
       setShops(shopsRes.data);
       setOrgMembers(membersRes.data.filter((m) => m.status === 'ACTIVE'));
+      setShopsLoadedOrgId(orgId);
     } catch (err: any) {
       setError(extractErr(err, 'Failed to load organization shops.'));
     } finally {
@@ -171,6 +182,28 @@ export const ShopsWorkspace: React.FC = () => {
   useEffect(() => {
     loadBranchStaff();
   }, [loadBranchStaff]);
+
+  useEffect(() => {
+    if (!navIntent || isLoadingShops || !orgId || shopsLoadedOrgId !== orgId) return;
+    if (navIntent.organizationId && navIntent.organizationId !== orgId) return;
+    if (navIntent.shopId) {
+      const matched = shops.find((s) => s.id === navIntent.shopId);
+      if (matched && activeShop?.id !== matched.id) {
+        setActiveShop(matched);
+      }
+    }
+    setActiveTab(navIntent.tab);
+    onConsumeNavIntent?.();
+  }, [
+    navIntent,
+    isLoadingShops,
+    orgId,
+    shopsLoadedOrgId,
+    shops,
+    activeShop,
+    setActiveShop,
+    onConsumeNavIntent,
+  ]);
 
   const handleCreateShop = async (e: React.FormEvent) => {
     e.preventDefault();

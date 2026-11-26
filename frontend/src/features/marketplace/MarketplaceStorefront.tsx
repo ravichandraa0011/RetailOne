@@ -30,10 +30,13 @@ import {
   PublicShopSummary,
 } from './types';
 import { PublicMallDetail, PublicMallSummary } from '../mall/types';
+import { MarketplaceNavIntent } from '../notifications/types';
 import { useCartStore } from './useCartStore';
 
 interface MarketplaceStorefrontProps {
   onRequireAuth: () => void;
+  navIntent?: MarketplaceNavIntent | null;
+  onConsumeNavIntent?: () => void;
 }
 
 const makeIdempotencyKey = (): string => {
@@ -56,7 +59,11 @@ const extractErr = (err: unknown, fallback: string): string => {
   return fallback;
 };
 
-export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({ onRequireAuth }) => {
+export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
+  onRequireAuth,
+  navIntent = null,
+  onConsumeNavIntent,
+}) => {
   const { user, isAuthenticated } = useAuthStore();
   const { cart, fetchCart, addItem, updateItemQuantity, clearCart } = useCartStore();
 
@@ -173,6 +180,14 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({ on
       }
     }
   }, [isAuthenticated, user, fetchCart]);
+
+  useEffect(() => {
+    if (!isAuthenticated || navIntent?.view !== 'orders') return;
+    setSelectedMallDetail(null);
+    setView('orders');
+    void loadBuyerOrders();
+    onConsumeNavIntent?.();
+  }, [isAuthenticated, navIntent, loadBuyerOrders, onConsumeNavIntent]);
 
   // Synchronize default per-shop fulfillment choice when cart groups update
   useEffect(() => {
