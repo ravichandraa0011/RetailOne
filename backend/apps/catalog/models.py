@@ -2,7 +2,8 @@ import os
 import uuid
 from django.db import models
 from django.db.models import Q
-from django.db.models.functions import Lower
+from django.db.models.functions import Length, Lower, Trim
+from django.db.models.lookups import GreaterThan
 
 
 def catalog_image_upload_path(instance, filename):
@@ -89,6 +90,41 @@ class ProductCategory(models.Model):
         return f"{self.shop.code} / {self.name}"
 
 
+class ShopCatalogCounter(models.Model):
+    """
+    Locked per-shop sequence counter allocating monotonic, non-reusable
+    product codes (PRD-####) and internal Code-128 barcodes (INT-<SHOP>-######).
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    shop = models.OneToOneField(
+        "shops.Shop",
+        on_delete=models.CASCADE,
+        related_name="catalog_counter",
+    )
+    next_product_seq = models.PositiveIntegerField(default=1)
+    next_barcode_seq = models.PositiveIntegerField(default=1)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "catalog_shop_counter"
+        verbose_name = "Shop Catalog Counter"
+        verbose_name_plural = "Shop Catalog Counters"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(next_product_seq__gte=1),
+                name="catalog_counter_product_seq_positive",
+            ),
+            models.CheckConstraint(
+                condition=Q(next_barcode_seq__gte=1),
+                name="catalog_counter_barcode_seq_positive",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.shop.code}: prod={self.next_product_seq}, barcode={self.next_barcode_seq}"
+
+
 class Product(models.Model):
     """
     Shop-isolated internal clothing catalog product.
@@ -157,6 +193,10 @@ class Product(models.Model):
             models.CheckConstraint(
                 condition=Q(base_price__isnull=True) | Q(base_price__gte=0),
                 name="product_base_price_non_negative",
+            ),
+            models.CheckConstraint(
+                condition=GreaterThan(Length(Trim("product_code")), 0),
+                name="catalog_product_code_non_blank",
             ),
         ]
 
@@ -230,6 +270,17 @@ class ProductVariant(models.Model):
             models.CheckConstraint(
                 condition=Q(price_override__isnull=True) | Q(price_override__gte=0),
                 name="variant_price_override_non_negative",
+            ),
+            models.CheckConstraint(
+                condition=GreaterThan(Length(Trim("sku")), 0),
+                name="catalog_variant_sku_non_blank",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(barcode_type=BarcodeType.NONE, internal_barcode="")
+                    | (Q(barcode_type=BarcodeType.INTERNAL_CODE128) & ~Q(internal_barcode=""))
+                ),
+                name="catalog_variant_barcode_type_consistency",
             ),
         ]
 

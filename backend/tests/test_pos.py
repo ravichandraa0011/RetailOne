@@ -8,6 +8,7 @@ from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.test import APIClient, APITestCase
 
 from apps.catalog import services as catalog_services
+from apps.catalog.codes import build_catalog_qr_payload
 from apps.inventory import services as inv_services
 from apps.inventory.models import (
     BranchInventory,
@@ -983,6 +984,60 @@ class POSFunctionalAndSecurityTests(APITestCase):
             ).status_code,
             status.HTTP_403_FORBIDDEN,
         )
+
+    def test_pos_qr_scan_lookup_and_isolation(self):
+        c_staff_a = self._client(self.staff_a)
+        url_a = f"/api/v1/shops/{self.shop.id}/pos/branches/{self.branch_a.id}/catalog/"
+
+        # Scanning variant QR payload via search bar or explicit ?qr= resolves exact active variant
+        v2_qr = build_catalog_qr_payload(None, self.shop.id, self.p1.id, self.v2.id)
+        res_search_qr = c_staff_a.get(url_a, {"search": v2_qr})
+        self.assertEqual(res_search_qr.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_search_qr.data["count"], 1)
+        row = res_search_qr.data["results"][0]
+        self.assertEqual(row["variant_id"], str(self.v2.id))
+        self.assertEqual(row["sku"], "KRT-IND-L")
+        self.assertEqual(row["barcode_type"], "INTERNAL_CODE128")
+
+        res_param_qr = c_staff_a.get(url_a, {"qr": build_catalog_qr_payload(None, self.shop.id, self.p1.id)})
+        self.assertEqual(res_param_qr.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_param_qr.data["count"], 2)
+
+        # Draft product QR is excluded cleanly in POS lookup
+        draft_qr = build_catalog_qr_payload(None, self.shop.id, self.p_draft.id, self.v_draft.id)
+        res_draft = c_staff_a.get(url_a, {"qr": draft_qr})
+        self.assertEqual(res_draft.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_draft.data["count"], 0)
+
+        # Unpriced variant QR enforces clear POS pricing policy error
+        p_unp = catalog_services.create_product(
+            self.shop.id,
+            self.owner,
+            {"name": "Unpriced QR Scarf"},
+        )
+        v_unp = catalog_services.create_variant(
+            self.shop.id,
+            p_unp.id,
+            self.owner,
+            {"size": "Free", "color": "Gold", "sku": "QR-UNP-GLD"},
+        )
+        catalog_services.activate_product(self.shop.id, p_unp.id, self.owner)
+        res_unpriced = c_staff_a.get(url_a, {"qr": build_catalog_qr_payload(None, self.shop.id, p_unp.id, v_unp.id)})
+        self.assertEqual(res_unpriced.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Cross-shop QR payload is denied (403)
+        other_owner = User.objects.create_user(email="pos_other_qr@r2.test", password="Password123!")
+        other_org = Organization.objects.create(name="Other QR Retail")
+        other_mem = OrganizationMembership.objects.create(
+            organization=other_org, user=other_owner, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+        other_shop = shop_services.create_shop(
+            other_org.id, other_owner, {"name": "Foreign Shop", "code": "FGN"}, owner_membership_id=other_mem.id
+        )
+        other_prod = catalog_services.create_product(other_shop.id, other_owner, {"name": "Foreign Tunic"})
+        foreign_qr = build_catalog_qr_payload(None, other_shop.id, other_prod.id)
+        self.assertEqual(c_staff_a.get(url_a, {"qr": foreign_qr}).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(c_staff_a.get(url_a, {"search": foreign_qr}).status_code, status.HTTP_403_FORBIDDEN)
 
 
 class POSConcurrencyTests(TransactionTestCase):

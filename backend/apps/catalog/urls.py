@@ -1,5 +1,6 @@
 from django.urls import path
 from .views import (
+    CatalogQRResolveView,
     CategoryDetailView,
     CategoryListCreateView,
     ProductActivateView,
@@ -10,8 +11,11 @@ from .views import (
     ProductImageReorderView,
     ProductImageSetPrimaryView,
     ProductListCreateView,
+    ProductQRCodeView,
+    VariantBarcodeView,
     VariantDetailView,
     VariantListCreateView,
+    VariantQRCodeView,
 )
 
 urlpatterns = [
@@ -61,6 +65,26 @@ urlpatterns = [
         "<uuid:shop_id>/products/<uuid:product_id>/images/<uuid:image_id>/",
         ProductImageDetailView.as_view(),
         name="catalog-product-image-detail",
+    ),
+    path(
+        "<uuid:shop_id>/catalog/qr/resolve/",
+        CatalogQRResolveView.as_view(),
+        name="catalog-qr-resolve",
+    ),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/qr/",
+        ProductQRCodeView.as_view(),
+        name="catalog-product-qr",
+    ),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/variants/<uuid:variant_id>/barcode/",
+        VariantBarcodeView.as_view(),
+        name="catalog-variant-barcode",
+    ),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/variants/<uuid:variant_id>/qr/",
+        VariantQRCodeView.as_view(),
+        name="catalog-variant-qr",
     ),
     path(
         "<uuid:shop_id>/products/<uuid:product_id>/images/<uuid:image_id>/set-primary/",

@@ -3,13 +3,21 @@ from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import permissions, status
 from rest_framework.exceptions import ValidationError
+from rest_framework.negotiation import DefaultContentNegotiation
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from . import services
-from .models import Product, ProductCategory, ProductImage, ProductStatus, ProductVariant
+from .codes import (
+    build_catalog_qr_payload,
+    build_rendered_code_response,
+    render_code128_barcode,
+    render_dynamic_qr_code,
+    sanitize_filename_component,
+)
+from .models import BarcodeType, Product, ProductCategory, ProductImage, ProductStatus, ProductVariant
 from .permissions import (
     CanAccessCatalog,
     CanManageCatalog,
@@ -314,3 +322,100 @@ class ProductImageSetPrimaryView(_CatalogBaseView):
             request.shop.id, product_id, image_id, request.user
         )
         return Response(ProductImageSerializer(img).data)
+
+
+class _CodeRenderContentNegotiation(DefaultContentNegotiation):
+    """
+    Bypass DRF's ?format= renderer override on binary/SVG code endpoints so JSON
+    errors return cleanly and views select SVG/PNG output via query params.
+    """
+
+    def select_renderer(self, request, renderers, format_suffix=None):
+        return (renderers[0], renderers[0].media_type)
+
+
+class _BaseCodeRenderView(_CatalogBaseView):
+    permission_classes = [IsAuthenticated, CanAccessCatalog]
+    content_negotiation_class = _CodeRenderContentNegotiation
+
+    def _is_download_requested(self, request) -> bool:
+        raw = (request.query_params.get("download") or "").strip().lower()
+        return raw in ("1", "true", "yes")
+
+    def _render_format(self, request) -> str:
+        return request.query_params.get("output") or request.query_params.get("format") or "svg"
+
+
+class VariantBarcodeView(_BaseCodeRenderView):
+    def get(self, request, shop_id, product_id, variant_id):
+        is_mgr = self._is_manager(request)
+        product = self._get_visible_product(request, request.shop, product_id)
+        qs = ProductVariant.objects.filter(pk=variant_id, product=product, shop=request.shop)
+        if not is_mgr:
+            qs = qs.filter(is_active=True)
+        variant = get_object_or_404(qs)
+
+        if variant.barcode_type != BarcodeType.INTERNAL_CODE128 or not variant.internal_barcode:
+            raise ValidationError(
+                {"internal_barcode": "This variant does not have an assigned Internal Code-128 barcode."}
+            )
+
+        data, content_type, ext = render_code128_barcode(
+            variant.internal_barcode, fmt=self._render_format(request)
+        )
+        safe_sku = sanitize_filename_component(variant.sku, fallback="variant")
+        return build_rendered_code_response(
+            data,
+            content_type,
+            filename=f"barcode-{safe_sku}.{ext}",
+            download=self._is_download_requested(request),
+        )
+
+
+class ProductQRCodeView(_BaseCodeRenderView):
+    def get(self, request, shop_id, product_id):
+        product = self._get_visible_product(request, request.shop, product_id)
+        payload = build_catalog_qr_payload(request, request.shop.id, product.id)
+        data, content_type, ext = render_dynamic_qr_code(payload, fmt=self._render_format(request))
+        safe_code = sanitize_filename_component(product.product_code, fallback="product")
+        return build_rendered_code_response(
+            data,
+            content_type,
+            filename=f"qr-{safe_code}.{ext}",
+            download=self._is_download_requested(request),
+        )
+
+
+class VariantQRCodeView(_BaseCodeRenderView):
+    def get(self, request, shop_id, product_id, variant_id):
+        is_mgr = self._is_manager(request)
+        product = self._get_visible_product(request, request.shop, product_id)
+        qs = ProductVariant.objects.filter(pk=variant_id, product=product, shop=request.shop)
+        if not is_mgr:
+            qs = qs.filter(is_active=True)
+        variant = get_object_or_404(qs)
+
+        payload = build_catalog_qr_payload(request, request.shop.id, product.id, variant.id)
+        data, content_type, ext = render_dynamic_qr_code(payload, fmt=self._render_format(request))
+        safe_sku = sanitize_filename_component(variant.sku, fallback="variant")
+        return build_rendered_code_response(
+            data,
+            content_type,
+            filename=f"qr-{safe_sku}.{ext}",
+            download=self._is_download_requested(request),
+        )
+
+
+class CatalogQRResolveView(_CatalogBaseView):
+    permission_classes = [IsAuthenticated, CanAccessCatalog]
+
+    def get(self, request, shop_id):
+        payload = services.resolve_catalog_qr(
+            request.shop,
+            is_manager=self._is_manager(request),
+            qr_raw=request.query_params.get("qr", ""),
+            product_id=request.query_params.get("product_id"),
+            variant_id=request.query_params.get("variant_id"),
+            request=request,
+        )
+        return Response(payload, status=status.HTTP_200_OK)

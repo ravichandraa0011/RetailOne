@@ -79,3 +79,38 @@ export interface Product {
   created_at: string;
   updated_at: string;
 }
+
+export interface CatalogQRResolution {
+  entity_type: 'PRODUCT' | 'VARIANT';
+  is_public_verification: boolean;
+  qr_url: string;
+  shop: {
+    id: string;
+    code: string;
+    name: string;
+    currency: string;
+    status: string;
+  };
+  product: {
+    id: string;
+    product_code: string;
+    name: string;
+    slug: string;
+    brand: string;
+    status: ProductStatus;
+    category_name: string | null;
+    gender_audience: GenderAudience;
+    base_price: string | null;
+  };
+  variant: {
+    id: string;
+    sku: string;
+    internal_barcode: string;
+    barcode_type: BarcodeType;
+    size: string;
+    color: string;
+    price_override: string | null;
+    effective_price: string | null;
+    is_active: boolean;
+  } | null;
+}

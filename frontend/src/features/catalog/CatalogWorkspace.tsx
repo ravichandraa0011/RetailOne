@@ -9,6 +9,7 @@ import {
   Loader2,
   Package,
   Plus,
+  QrCode,
   RefreshCw,
   Search,
   Star,
@@ -21,6 +22,7 @@ import {
 } from 'lucide-react';
 import { apiClient } from '../../services/api';
 import { Shop } from '../shops/types';
+import { CodePreviewModal, CodePreviewTarget } from './CodePreviewModal';
 import {
   BarcodeType,
   GenderAudience,
@@ -176,6 +178,7 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
   const [replaceTargetId, setReplaceTargetId] = useState<string | null>(null);
   const [replaceFile, setReplaceFile] = useState<File | null>(null);
   const [replacePreviewUrl, setReplacePreviewUrl] = useState<string | null>(null);
+  const [codePreviewTarget, setCodePreviewTarget] = useState<CodePreviewTarget | null>(null);
 
   const registerPreviewUrl = useCallback((file: File): string => {
     const url = URL.createObjectURL(file);
@@ -215,6 +218,7 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
 
   useEffect(() => {
     clearPendingImageState();
+    setCodePreviewTarget(null);
   }, [selectedProductId, shop.id, clearPendingImageState]);
 
   const shopWritable = shop.status !== 'INACTIVE' && shop.status !== 'SUSPENDED';
@@ -1160,42 +1164,62 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
                     </p>
                   </div>
 
-                  {canManageCatalog && shopWritable && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      {selectedProduct.status !== 'ARCHIVED' && (
-                        <button
-                          type="button"
-                          onClick={() => openEditProduct(selectedProduct)}
-                          className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs font-medium border border-gray-300 rounded-lg hover:bg-gray-50"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                          <span>Edit</span>
-                        </button>
-                      )}
-                      {selectedProduct.status === 'DRAFT' && (
-                        <button
-                          type="button"
-                          disabled={isSubmitting}
-                          onClick={() => handleActivateProduct(selectedProduct.id)}
-                          className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs font-medium bg-green-600 text-white rounded-lg hover:bg-green-700"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Activate</span>
-                        </button>
-                      )}
-                      {selectedProduct.status !== 'ARCHIVED' && (
-                        <button
-                          type="button"
-                          disabled={isSubmitting}
-                          onClick={() => handleArchiveProduct(selectedProduct.id)}
-                          className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs font-medium border border-red-200 text-red-700 rounded-lg hover:bg-red-50"
-                        >
-                          <Archive className="w-3.5 h-3.5" />
-                          <span>Archive</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCodePreviewTarget({
+                          kind: 'QR',
+                          shopId: shop.id,
+                          productId: selectedProduct.id,
+                          title: selectedProduct.name,
+                          subtitle: `Product ${selectedProduct.product_code}`,
+                          codeText: selectedProduct.product_code,
+                          shopName: shop.name,
+                        })
+                      }
+                      className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs font-medium border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50"
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                      <span>Product QR</span>
+                    </button>
+                    {canManageCatalog && shopWritable && (
+                      <>
+                        {selectedProduct.status !== 'ARCHIVED' && (
+                          <button
+                            type="button"
+                            onClick={() => openEditProduct(selectedProduct)}
+                            className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs font-medium border border-gray-300 rounded-lg hover:bg-gray-50"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            <span>Edit</span>
+                          </button>
+                        )}
+                        {selectedProduct.status === 'DRAFT' && (
+                          <button
+                            type="button"
+                            disabled={isSubmitting}
+                            onClick={() => handleActivateProduct(selectedProduct.id)}
+                            className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs font-medium bg-green-600 text-white rounded-lg hover:bg-green-700"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Activate</span>
+                          </button>
+                        )}
+                        {selectedProduct.status !== 'ARCHIVED' && (
+                          <button
+                            type="button"
+                            disabled={isSubmitting}
+                            onClick={() => handleArchiveProduct(selectedProduct.id)}
+                            className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs font-medium border border-red-200 text-red-700 rounded-lg hover:bg-red-50"
+                          >
+                            <Archive className="w-3.5 h-3.5" />
+                            <span>Archive</span>
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
                 </div>
 
                 {/* Metadata Grid */}
@@ -1329,9 +1353,7 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
                             <th className="text-left px-3 py-2 font-medium">Internal Barcode</th>
                             <th className="text-left px-3 py-2 font-medium">Price</th>
                             <th className="text-left px-3 py-2 font-medium">Status</th>
-                            {canManageCatalog && shopWritable && (
-                              <th className="text-right px-3 py-2 font-medium">Action</th>
-                            )}
+                            <th className="text-right px-3 py-2 font-medium">Codes &amp; Actions</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-gray-100">
@@ -1360,17 +1382,61 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
                                   {v.is_active ? 'Active' : 'Inactive'}
                                 </span>
                               </td>
-                              {canManageCatalog && shopWritable && (
                                 <td className="px-3 py-2 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleToggleVariantActive(v)}
-                                    className="text-xs text-brand-600 hover:underline"
-                                  >
-                                    {v.is_active ? 'Deactivate' : 'Activate'}
-                                  </button>
+                                  <div className="inline-flex items-center justify-end gap-2">
+                                    {v.barcode_type === 'INTERNAL_CODE128' && v.internal_barcode && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setCodePreviewTarget({
+                                            kind: 'BARCODE',
+                                            shopId: shop.id,
+                                            productId: selectedProduct.id,
+                                            variantId: v.id,
+                                            title: selectedProduct.name,
+                                            subtitle: `SKU: ${v.sku} · ${v.size} / ${v.color}`,
+                                            codeText: v.internal_barcode,
+                                            shopName: shop.name,
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1 text-xs text-gray-700 hover:text-brand-700 hover:underline"
+                                        title="Preview / Print Code-128 Barcode"
+                                      >
+                                        <Barcode className="w-3.5 h-3.5" />
+                                        <span>Barcode</span>
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setCodePreviewTarget({
+                                          kind: 'QR',
+                                          shopId: shop.id,
+                                          productId: selectedProduct.id,
+                                          variantId: v.id,
+                                          title: selectedProduct.name,
+                                          subtitle: `SKU: ${v.sku} · ${v.size} / ${v.color}`,
+                                          codeText: v.sku,
+                                          shopName: shop.name,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 text-xs text-gray-700 hover:text-brand-700 hover:underline"
+                                      title="Preview / Verify Dynamic QR Tag"
+                                    >
+                                      <QrCode className="w-3.5 h-3.5" />
+                                      <span>QR</span>
+                                    </button>
+                                    {canManageCatalog && shopWritable && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleToggleVariantActive(v)}
+                                        className="text-xs text-brand-600 hover:underline"
+                                      >
+                                        {v.is_active ? 'Deactivate' : 'Activate'}
+                                      </button>
+                                    )}
+                                  </div>
                                 </td>
-                              )}
                             </tr>
                           ))}
                         </tbody>
@@ -1772,6 +1838,11 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
           </div>
         </div>
       )}
+
+      <CodePreviewModal
+        target={codePreviewTarget}
+        onClose={() => setCodePreviewTarget(null)}
+      />
     </div>
   );
 };

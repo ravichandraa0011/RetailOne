@@ -6,6 +6,7 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
+from apps.catalog.codes import parse_catalog_qr_payload
 from apps.catalog.models import ProductStatus, ProductVariant
 from apps.customers import services as customer_services
 from apps.inventory import services as inv_services
@@ -324,7 +325,7 @@ def serialize_receipt_dict(sale: POSSale) -> dict:
     }
 
 
-def lookup_branch_catalog(shop, branch, search="", barcode="", in_stock_only=False):
+def lookup_branch_catalog(shop, branch, search="", barcode="", qr="", in_stock_only=False):
     qs = (
         ProductVariant.objects.filter(
             product__shop=shop,
@@ -337,8 +338,31 @@ def lookup_branch_catalog(shop, branch, search="", barcode="", in_stock_only=Fal
 
     clean_barcode = (barcode or "").strip()
     clean_search = (search or "").strip()
+    clean_qr = (qr or "").strip()
 
-    if clean_barcode:
+    qr_target = None
+    if clean_qr:
+        qr_target = parse_catalog_qr_payload(clean_qr)
+        if qr_target is None:
+            raise ValidationError({"qr": "Unrecognized RetailOne QR payload."})
+    else:
+        for candidate in (clean_barcode, clean_search):
+            parsed = parse_catalog_qr_payload(candidate)
+            if parsed is not None:
+                qr_target = parsed
+                break
+
+    if qr_target is not None:
+        qr_shop_id, qr_prod_id, qr_var_id = qr_target
+        if qr_shop_id != shop.id:
+            raise PermissionDenied("Scanned QR code belongs to a different shop.")
+        if qr_var_id is not None:
+            qs = qs.filter(pk=qr_var_id)
+            if qr_prod_id is not None:
+                qs = qs.filter(product_id=qr_prod_id)
+        elif qr_prod_id is not None:
+            qs = qs.filter(product_id=qr_prod_id)
+    elif clean_barcode:
         qs = qs.filter(Q(internal_barcode__iexact=clean_barcode) | Q(sku__iexact=clean_barcode))
     elif clean_search:
         qs = qs.filter(
@@ -370,20 +394,23 @@ def lookup_branch_catalog(shop, branch, search="", barcode="", in_stock_only=Fal
         reserved = inv.reserved if inv else 0
         available = max(0, on_hand - reserved)
         exact_match = bool(
-            exact_key
-            and (
-                (v.internal_barcode and v.internal_barcode.lower() == exact_key)
-                or v.sku.lower() == exact_key
-                or v.product.product_code.lower() == exact_key
+            qr_target is not None
+            or (
+                exact_key
+                and (
+                    (v.internal_barcode and v.internal_barcode.lower() == exact_key)
+                    or v.sku.lower() == exact_key
+                    or v.product.product_code.lower() == exact_key
+                )
             )
         )
         unit_price = _get_variant_configured_price(v)
         if unit_price is None:
-            if clean_barcode or exact_match:
+            if clean_barcode or qr_target is not None or exact_match:
                 exact_unpriced_variants.append(v)
             continue
         if unit_price <= ZERO_MONEY:
-            if clean_barcode or exact_match:
+            if clean_barcode or qr_target is not None or exact_match:
                 exact_zero_price_variants.append(v)
             continue
         if in_stock_only and available <= 0:
@@ -397,6 +424,7 @@ def lookup_branch_catalog(shop, branch, search="", barcode="", in_stock_only=Fal
                 "category_name": v.product.category.name if v.product.category else "",
                 "sku": v.sku,
                 "internal_barcode": v.internal_barcode or "",
+                "barcode_type": v.barcode_type,
                 "size": v.size,
                 "color": v.color,
                 "unit_price": f"{unit_price:.2f}",
@@ -409,13 +437,13 @@ def lookup_branch_catalog(shop, branch, search="", barcode="", in_stock_only=Fal
 
     if not rows and exact_unpriced_variants:
         v0 = exact_unpriced_variants[0]
-        field_key = "barcode" if clean_barcode else "search"
+        field_key = "qr" if clean_qr else ("barcode" if clean_barcode else "search")
         raise ValidationError(
             {field_key: f"SKU '{v0.sku}' has no configured selling price and cannot be sold at POS."}
         )
     if not rows and exact_zero_price_variants:
         v0 = exact_zero_price_variants[0]
-        field_key = "barcode" if clean_barcode else "search"
+        field_key = "qr" if clean_qr else ("barcode" if clean_barcode else "search")
         raise ValidationError(
             {field_key: f"SKU '{v0.sku}' has selling price 0.00; zero-price sales are not supported in Phase 7B1."}
         )

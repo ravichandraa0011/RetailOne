@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 from PIL import Image, UnidentifiedImageError
 from django.core.files.storage import default_storage
 from django.db import IntegrityError, transaction
+from django.shortcuts import get_object_or_404
 from django.utils.text import slugify
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
@@ -22,6 +23,11 @@ from apps.shops.models import (
     ShopRole,
     ShopStatus,
 )
+from .codes import (
+    build_catalog_qr_payload,
+    parse_catalog_qr_payload,
+    parse_optional_uuid,
+)
 from .models import (
     BarcodeType,
     Product,
@@ -30,6 +36,7 @@ from .models import (
     ProductPhotoType,
     ProductStatus,
     ProductVariant,
+    ShopCatalogCounter,
     catalog_image_upload_path,
 )
 
@@ -165,14 +172,80 @@ def _normalize_code(raw_value, field_name):
     return normalized
 
 
-def _generate_next_product_code(shop):
-    existing = set(Product.objects.filter(shop=shop).values_list("product_code", flat=True))
-    seq = len(existing) + 1
-    while True:
-        candidate = f"PRD-{seq:04d}"
-        if candidate not in existing:
-            return candidate
+MAX_COUNTER_SEQ = 2_000_000_000
+
+
+def _barcode_prefix(shop) -> str:
+    return re.sub(r"[^A-Z0-9]+", "", (shop.code or "").upper())[:10] or "SHP"
+
+
+def _extract_product_code_seq(code: str):
+    match = re.match(r"^PRD-(\d+)$", (code or "").strip().upper())
+    if not match:
+        return None
+    seq = int(match.group(1))
+    return seq if 1 <= seq < MAX_COUNTER_SEQ else None
+
+
+def _extract_barcode_seq(shop, code: str):
+    prefix = re.escape(_barcode_prefix(shop))
+    match = re.match(rf"^INT-{prefix}-(\d+)$", (code or "").strip().upper())
+    if not match:
+        return None
+    seq = int(match.group(1))
+    return seq if 1 <= seq < MAX_COUNTER_SEQ else None
+
+
+def compute_initial_catalog_seqs(shop) -> tuple[int, int]:
+    """
+    Compute initial monotonic counter values above any existing product codes
+    or internal barcodes in the shop so sequences never collide or backtrack.
+    """
+    max_prod_seq = 0
+    for code in Product.objects.filter(shop=shop).values_list("product_code", flat=True):
+        seq = _extract_product_code_seq(code)
+        if seq and seq > max_prod_seq:
+            max_prod_seq = seq
+
+    max_bc_seq = 0
+    for bc in (
+        ProductVariant.objects.filter(shop=shop)
+        .exclude(internal_barcode="")
+        .values_list("internal_barcode", flat=True)
+    ):
+        seq = _extract_barcode_seq(shop, bc)
+        if seq and seq > max_bc_seq:
+            max_bc_seq = seq
+
+    return max_prod_seq + 1, max_bc_seq + 1
+
+
+def _lock_shop_catalog_counter(shop) -> ShopCatalogCounter:
+    counter = ShopCatalogCounter.objects.select_for_update().filter(shop=shop).first()
+    if counter is None:
+        init_prod_seq, init_bc_seq = compute_initial_catalog_seqs(shop)
+        try:
+            with transaction.atomic():
+                ShopCatalogCounter.objects.create(
+                    shop=shop,
+                    next_product_seq=init_prod_seq,
+                    next_barcode_seq=init_bc_seq,
+                )
+        except IntegrityError:
+            pass
+        counter = ShopCatalogCounter.objects.select_for_update().get(shop=shop)
+    return counter
+
+
+def _allocate_next_product_code(shop, counter=None) -> str:
+    counter = counter or _lock_shop_catalog_counter(shop)
+    seq = counter.next_product_seq
+    while Product.objects.filter(shop=shop, product_code=f"PRD-{seq:04d}").exists():
         seq += 1
+    candidate = f"PRD-{seq:04d}"
+    counter.next_product_seq = seq + 1
+    counter.save(update_fields=["next_product_seq", "updated_at"])
+    return candidate
 
 
 def _generate_next_variant_sku(shop, product, color, size):
@@ -190,19 +263,16 @@ def _generate_next_variant_sku(shop, product, color, size):
         seq += 1
 
 
-def _generate_next_internal_barcode(shop):
-    existing = set(
-        ProductVariant.objects.filter(shop=shop)
-        .exclude(internal_barcode="")
-        .values_list("internal_barcode", flat=True)
-    )
-    prefix = re.sub(r"[^A-Z0-9]+", "", shop.code.upper())[:10] or "SHP"
-    seq = len(existing) + 1
-    while True:
-        candidate = f"INT-{prefix}-{seq:06d}"
-        if candidate not in existing:
-            return candidate
+def _allocate_next_internal_barcode(shop, counter=None) -> str:
+    counter = counter or _lock_shop_catalog_counter(shop)
+    prefix = _barcode_prefix(shop)
+    seq = counter.next_barcode_seq
+    while ProductVariant.objects.filter(shop=shop, internal_barcode=f"INT-{prefix}-{seq:06d}").exists():
         seq += 1
+    candidate = f"INT-{prefix}-{seq:06d}"
+    counter.next_barcode_seq = seq + 1
+    counter.save(update_fields=["next_barcode_seq", "updated_at"])
+    return candidate
 
 
 def _validate_image_file(uploaded_file):
@@ -394,16 +464,20 @@ def create_product(shop_id, actor, validated_data):
             if not category.is_active:
                 raise ValidationError({"category_id": "Cannot assign an inactive category to a new product."})
 
-        # Lock existing products in shop to serialize product_code generation
-        list(Product.objects.select_for_update().filter(shop=shop).order_by("id"))
+        # Lock per-shop catalog sequence counter to serialize monotonic product_code allocation
+        counter = _lock_shop_catalog_counter(shop)
 
         raw_code = validated_data.get("product_code")
         if raw_code:
             product_code = _normalize_code(raw_code, "product_code")
             if Product.objects.filter(shop=shop, product_code=product_code).exists():
                 raise ValidationError({"product_code": "A product with this code already exists in this shop."})
+            manual_seq = _extract_product_code_seq(product_code)
+            if manual_seq and manual_seq >= counter.next_product_seq:
+                counter.next_product_seq = manual_seq + 1
+                counter.save(update_fields=["next_product_seq", "updated_at"])
         else:
-            product_code = _generate_next_product_code(shop)
+            product_code = _allocate_next_product_code(shop, counter=counter)
 
         base_price = _parse_non_negative_decimal(validated_data.get("base_price"), "base_price")
 
@@ -520,7 +594,8 @@ def create_variant(shop_id, product_id, actor, validated_data):
         if product.status == ProductStatus.ARCHIVED:
             raise ValidationError("Cannot add variants to an archived product.")
 
-        # Lock existing shop variants cleanly to protect per-shop SKU & barcode uniqueness
+        # Lock per-shop catalog counter and existing shop variants to protect monotonic sequences & uniqueness
+        counter = _lock_shop_catalog_counter(shop)
         shop_variants = list(
             ProductVariant.objects.select_for_update().filter(shop=shop).order_by("id")
         )
@@ -556,8 +631,12 @@ def create_variant(shop_id, product_id, actor, validated_data):
             internal_barcode = _normalize_code(raw_barcode, "internal_barcode")
             if any(v.internal_barcode == internal_barcode for v in shop_variants if v.internal_barcode):
                 raise ValidationError({"internal_barcode": "This internal barcode is already assigned in this shop."})
+            manual_bc_seq = _extract_barcode_seq(shop, internal_barcode)
+            if manual_bc_seq and manual_bc_seq >= counter.next_barcode_seq:
+                counter.next_barcode_seq = manual_bc_seq + 1
+                counter.save(update_fields=["next_barcode_seq", "updated_at"])
         else:
-            internal_barcode = _generate_next_internal_barcode(shop)
+            internal_barcode = _allocate_next_internal_barcode(shop, counter=counter)
 
         price_override = _parse_non_negative_decimal(validated_data.get("price_override"), "price_override")
 
@@ -875,3 +954,103 @@ def delete_product_image(shop_id, product_id, image_id, actor):
 
         if storage_name:
             transaction.on_commit(lambda name=storage_name: default_storage.delete(name))
+
+
+def resolve_catalog_qr(
+    shop,
+    is_manager: bool,
+    qr_raw: str = "",
+    product_id=None,
+    variant_id=None,
+    request=None,
+) -> dict:
+    """
+    Resolve an authenticated RetailOne QR payload or product/variant UUID into
+    non-secret catalog metadata while enforcing tenant and visibility rules.
+    """
+    clean_qr = (qr_raw or "").strip()
+    resolved_prod_id = parse_optional_uuid(product_id, "product_id")
+    resolved_var_id = parse_optional_uuid(variant_id, "variant_id")
+
+    if clean_qr:
+        parsed = parse_catalog_qr_payload(clean_qr)
+        if parsed is None:
+            raise ValidationError({"qr": "Unrecognized RetailOne QR payload."})
+        qr_shop_id, qr_prod_id, qr_var_id = parsed
+        if qr_shop_id != shop.id:
+            raise PermissionDenied("Scanned QR code belongs to a different shop.")
+        if resolved_prod_id is not None and qr_prod_id is not None and resolved_prod_id != qr_prod_id:
+            raise ValidationError({"qr": "QR payload conflicts with provided product_id."})
+        if resolved_var_id is not None and qr_var_id is not None and resolved_var_id != qr_var_id:
+            raise ValidationError({"qr": "QR payload conflicts with provided variant_id."})
+        resolved_prod_id = resolved_prod_id or qr_prod_id
+        resolved_var_id = resolved_var_id or qr_var_id
+
+    if resolved_prod_id is None and resolved_var_id is None:
+        raise ValidationError({"product_id": "Provide product_id, variant_id, or a RetailOne QR payload."})
+
+    variant = None
+    if resolved_var_id is not None:
+        var_qs = ProductVariant.objects.filter(pk=resolved_var_id, shop=shop).select_related(
+            "product", "product__category"
+        )
+        if resolved_prod_id is not None:
+            var_qs = var_qs.filter(product_id=resolved_prod_id)
+        if not is_manager:
+            var_qs = var_qs.filter(is_active=True, product__status=ProductStatus.ACTIVE)
+        variant = get_object_or_404(var_qs)
+        product = variant.product
+    else:
+        prod_qs = Product.objects.filter(pk=resolved_prod_id, shop=shop).select_related("category")
+        if not is_manager:
+            prod_qs = prod_qs.filter(status=ProductStatus.ACTIVE)
+        product = get_object_or_404(prod_qs)
+
+    effective_price = None
+    if variant is not None:
+        raw_eff = variant.price_override if variant.price_override is not None else product.base_price
+        effective_price = f"{raw_eff:.2f}" if raw_eff is not None else None
+
+    return {
+        "entity_type": "VARIANT" if variant is not None else "PRODUCT",
+        "is_public_verification": False,
+        "qr_url": build_catalog_qr_payload(
+            request,
+            shop.id,
+            product.id,
+            variant.id if variant is not None else None,
+        ),
+        "shop": {
+            "id": str(shop.id),
+            "code": shop.code,
+            "name": shop.name,
+            "currency": shop.currency,
+            "status": shop.status,
+        },
+        "product": {
+            "id": str(product.id),
+            "product_code": product.product_code,
+            "name": product.name,
+            "slug": product.slug,
+            "brand": product.brand,
+            "status": product.status,
+            "category_name": product.category.name if product.category else None,
+            "gender_audience": product.gender_audience,
+            "base_price": f"{product.base_price:.2f}" if product.base_price is not None else None,
+        },
+        "variant": (
+            {
+                "id": str(variant.id),
+                "sku": variant.sku,
+                "internal_barcode": variant.internal_barcode,
+                "barcode_type": variant.barcode_type,
+                "size": variant.size,
+                "color": variant.color,
+                "price_override": f"{variant.price_override:.2f}" if variant.price_override is not None else None,
+                "effective_price": effective_price,
+                "is_active": variant.is_active,
+            }
+            if variant is not None
+            else None
+        ),
+    }

@@ -47,12 +47,14 @@ class POSBranchCatalogLookupView(APIView):
     def get(self, request, shop_id, branch_id):
         search = request.query_params.get("search", "")
         barcode = request.query_params.get("barcode", "")
+        qr = request.query_params.get("qr", "")
         in_stock_only = (request.query_params.get("in_stock_only") or "").lower() in ("1", "true", "yes")
         rows = services.lookup_branch_catalog(
             request.shop,
             request.branch,
             search=search,
             barcode=barcode,
+            qr=qr,
             in_stock_only=in_stock_only,
         )
         paginator = InventoryPagination()

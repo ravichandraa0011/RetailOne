@@ -15,6 +15,7 @@ from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.test import APIClient, APITestCase
 
 from apps.catalog import services as catalog_services
+from apps.catalog.codes import build_catalog_qr_payload
 from apps.catalog.models import (
     BarcodeType,
     GenderAudience,
@@ -24,6 +25,7 @@ from apps.catalog.models import (
     ProductPhotoType,
     ProductStatus,
     ProductVariant,
+    ShopCatalogCounter,
 )
 from apps.organizations.models import (
     MembershipStatus,
@@ -1030,6 +1032,189 @@ class CatalogAndVariantTests(APITestCase):
             )
             self.assertTrue(os.path.exists(new_abs_path))
 
+    def test_monotonic_identifier_sequences_non_reuse_on_delete_and_shop_isolation(self):
+        p1 = catalog_services.create_product(self.shop1.id, self.owner1, {"name": "Item One"})
+        p2 = catalog_services.create_product(self.shop1.id, self.owner1, {"name": "Item Two"})
+        self.assertEqual(p1.product_code, "PRD-0001")
+        self.assertEqual(p2.product_code, "PRD-0002")
+
+        # Deleting a product must NOT reuse its sequence number
+        p2.delete()
+        p3 = catalog_services.create_product(self.shop1.id, self.owner1, {"name": "Item Three"})
+        self.assertEqual(p3.product_code, "PRD-0003")
+
+        p1.delete()
+        p4 = catalog_services.create_product(self.shop1.id, self.owner1, {"name": "Item Four"})
+        self.assertEqual(p4.product_code, "PRD-0004")
+
+        # Manual PRD-0007 advances sequence counter; deleting it still moves forward to PRD-0008
+        p7 = catalog_services.create_product(
+            self.shop1.id, self.owner1, {"name": "Item Seven", "product_code": "PRD-0007"}
+        )
+        p7.delete()
+        p8 = catalog_services.create_product(self.shop1.id, self.owner1, {"name": "Item Eight"})
+        self.assertEqual(p8.product_code, "PRD-0008")
+
+        # Variant internal barcodes are also monotonic & never reused after deletion
+        v1 = catalog_services.create_variant(
+            self.shop1.id, p3.id, self.owner1, {"size": "S", "color": "Ivory"}
+        )
+        v2 = catalog_services.create_variant(
+            self.shop1.id, p3.id, self.owner1, {"size": "M", "color": "Ivory"}
+        )
+        self.assertEqual(v1.internal_barcode, "INT-DTWN-000001")
+        self.assertEqual(v2.internal_barcode, "INT-DTWN-000002")
+        v2.delete()
+        v3 = catalog_services.create_variant(
+            self.shop1.id, p3.id, self.owner1, {"size": "L", "color": "Ivory"}
+        )
+        self.assertEqual(v3.internal_barcode, "INT-DTWN-000003")
+
+        # Shop 2 keeps an independent ShopCatalogCounter starting cleanly at PRD-0001 & INT-EXTB-000001
+        ext_p = catalog_services.create_product(self.shop2.id, self.outsider, {"name": "External Shirt"})
+        ext_v = catalog_services.create_variant(
+            self.shop2.id, ext_p.id, self.outsider, {"size": "M", "color": "Black"}
+        )
+        self.assertEqual(ext_p.product_code, "PRD-0001")
+        self.assertEqual(ext_v.internal_barcode, "INT-EXTB-000001")
+
+    def test_code128_barcode_dynamic_qr_rendering_resolver_and_permissions(self):
+        client = self._client(self.owner1, self.org1, self.shop1)
+        staff_c = self._client(self.shop_staff, self.org1, self.shop1)
+        viewer_c = self._client(self.shop_viewer, self.org1, self.shop1)
+        outsider_c = self._client(self.outsider, self.org2, self.shop2)
+        anon_c = APIClient()
+
+        prod = catalog_services.create_product(
+            self.shop1.id,
+            self.owner1,
+            {"name": "Heritage Indigo Kurta", "product_code": "PRD-0042", "base_price": "1499.00"},
+        )
+        var_bc = catalog_services.create_variant(
+            self.shop1.id,
+            prod.id,
+            self.owner1,
+            {"size": "M", "color": "Indigo", "sku": "KRT-IND-M", "price_override": "1599.00"},
+        )
+        var_none = catalog_services.create_variant(
+            self.shop1.id,
+            prod.id,
+            self.owner1,
+            {"size": "L", "color": "Indigo", "sku": "KRT-IND-L", "barcode_type": BarcodeType.NONE},
+        )
+        var_inactive = catalog_services.create_variant(
+            self.shop1.id,
+            prod.id,
+            self.owner1,
+            {"size": "XL", "color": "Indigo", "sku": "KRT-IND-XL", "is_active": False},
+        )
+
+        # Other shop's product & variant for tenant isolation checks
+        ext_prod = catalog_services.create_product(self.shop2.id, self.outsider, {"name": "Other Shop Coat"})
+        catalog_services.activate_product(self.shop2.id, ext_prod.id, self.outsider)
+        ext_var = catalog_services.create_variant(
+            self.shop2.id, ext_prod.id, self.outsider, {"size": "M", "color": "Tan"}
+        )
+
+        bc_url = f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/variants/{var_bc.id}/barcode/"
+        bc_none_url = f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/variants/{var_none.id}/barcode/"
+        bc_inact_url = f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/variants/{var_inactive.id}/barcode/"
+        prod_qr_url = f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/qr/"
+        var_qr_url = f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/variants/{var_bc.id}/qr/"
+        resolve_url = f"/api/v1/shops/{self.shop1.id}/catalog/qr/resolve/"
+
+        # Unauthenticated denied (401)
+        self.assertEqual(anon_c.get(bc_url).status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(anon_c.get(prod_qr_url).status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(anon_c.get(resolve_url, {"product_id": str(prod.id)}).status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Non-managers cannot see DRAFT product barcode/QR or resolver
+        self.assertEqual(staff_c.get(bc_url).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(viewer_c.get(prod_qr_url).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(
+            staff_c.get(resolve_url, {"product_id": str(prod.id)}).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Catalog manager CAN render DRAFT barcode/QR and resolve
+        res_svg = client.get(bc_url)
+        self.assertEqual(res_svg.status_code, status.HTTP_200_OK)
+        self.assertTrue(res_svg["Content-Type"].startswith("image/svg+xml"))
+        self.assertEqual(res_svg["X-Content-Type-Options"], "nosniff")
+        self.assertIn("inline;", res_svg["Content-Disposition"])
+        self.assertIn("default-src 'none'", res_svg["Content-Security-Policy"])
+        self.assertIn("<svg", res_svg.content.decode("utf-8"))
+        self.assertIn(var_bc.internal_barcode, res_svg.content.decode("utf-8"))
+
+        res_png_dl = client.get(bc_url, {"format": "png", "download": "1"})
+        self.assertEqual(res_png_dl.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_png_dl["Content-Type"], "image/png")
+        self.assertIn('attachment; filename="barcode-KRT-IND-M.png"', res_png_dl["Content-Disposition"])
+        with Image.open(io.BytesIO(res_png_dl.content)) as bc_im:
+            self.assertEqual(bc_im.format, "PNG")
+
+        res_png_output = client.get(bc_url, {"output": "png"})
+        self.assertEqual(res_png_output.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_png_output["Content-Type"], "image/png")
+
+        # Variant without internal barcode (NONE) rejected cleanly; never synthesizes EAN/UPC or SKU
+        self.assertEqual(client.get(bc_none_url).status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(client.get(bc_url, {"format": "jpg"}).status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Dynamic QR rendering (SVG & PNG) for product and variant
+        res_pqr_svg = client.get(prod_qr_url)
+        self.assertEqual(res_pqr_svg.status_code, status.HTTP_200_OK)
+        self.assertTrue(res_pqr_svg["Content-Type"].startswith("image/svg+xml"))
+        self.assertIn("<svg", res_pqr_svg.content.decode("utf-8"))
+
+        res_vqr_png = client.get(var_qr_url, {"format": "png", "download": "true"})
+        self.assertEqual(res_vqr_png.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_vqr_png["Content-Type"], "image/png")
+        self.assertIn('attachment; filename="qr-KRT-IND-M.png"', res_vqr_png["Content-Disposition"])
+        with Image.open(io.BytesIO(res_vqr_png.content)) as qr_im:
+            self.assertEqual(qr_im.format, "PNG")
+
+        # Activate product -> staff and viewer can access ACTIVE variant codes, still blocked on inactive variant
+        catalog_services.activate_product(self.shop1.id, prod.id, self.owner1)
+        self.assertEqual(viewer_c.get(bc_url).status_code, status.HTTP_200_OK)
+        self.assertEqual(staff_c.get(var_qr_url).status_code, status.HTTP_200_OK)
+        self.assertEqual(staff_c.get(bc_inact_url).status_code, status.HTTP_404_NOT_FOUND)
+
+        # Resolver returns non-secret product & variant details and works via full QR payload
+        r_res_prod = staff_c.get(resolve_url, {"product_id": str(prod.id)})
+        self.assertEqual(r_res_prod.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_res_prod.data["entity_type"], "PRODUCT")
+        self.assertFalse(r_res_prod.data["is_public_verification"])
+        self.assertIsNone(r_res_prod.data["variant"])
+        self.assertEqual(r_res_prod.data["product"]["product_code"], "PRD-0042")
+        self.assertIn(f"product_id={prod.id}", r_res_prod.data["qr_url"])
+
+        r_res_var = staff_c.get(resolve_url, {"qr": build_catalog_qr_payload(None, self.shop1.id, prod.id, var_bc.id)})
+        self.assertEqual(r_res_var.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_res_var.data["entity_type"], "VARIANT")
+        self.assertEqual(r_res_var.data["variant"]["sku"], "KRT-IND-M")
+        self.assertEqual(r_res_var.data["variant"]["internal_barcode"], var_bc.internal_barcode)
+        self.assertEqual(r_res_var.data["variant"]["effective_price"], "1599.00")
+
+        # Inactive variant cannot be resolved by non-manager
+        self.assertEqual(
+            staff_c.get(resolve_url, {"product_id": str(prod.id), "variant_id": str(var_inactive.id)}).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Cross-tenant outsider denied (403) and cross-shop QR payload rejected (403)
+        self.assertEqual(outsider_c.get(bc_url).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(outsider_c.get(prod_qr_url).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(outsider_c.get(resolve_url, {"product_id": str(prod.id)}).status_code, status.HTTP_403_FORBIDDEN)
+        ext_qr = build_catalog_qr_payload(None, self.shop2.id, ext_prod.id, ext_var.id)
+        self.assertEqual(client.get(resolve_url, {"qr": ext_qr}).status_code, status.HTTP_403_FORBIDDEN)
+        # External variant UUID without shop2 QR also cannot be resolved in shop1
+        self.assertEqual(client.get(resolve_url, {"variant_id": str(ext_var.id)}).status_code, status.HTTP_404_NOT_FOUND)
+
+        # Verify no duplicate binaries or files saved anywhere in storage
+        self.assertEqual(os.listdir(self.media_dir), [])
+
+
 
 class CatalogConcurrencyTests(TransactionTestCase):
     """PostgreSQL locking and constraint verification under concurrent catalog writes."""
@@ -1119,3 +1304,67 @@ class CatalogConcurrencyTests(TransactionTestCase):
             pb.result()
 
         self.assertEqual(ProductImage.objects.filter(product=p1, is_primary=True).count(), 1)
+
+        # 4. High-concurrency PostgreSQL monotonic allocation of PRD-#### & INT-<SHOP>-######
+        def _create_conc_prod(idx):
+            connections.close_all()
+            try:
+                return catalog_services.create_product(
+                    self.shop.id, self.owner, {"name": f"Concurrent Apparel {idx}"}
+                )
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            prod_futs = [pool.submit(_create_conc_prod, i) for i in range(4)]
+            conc_prods = [f.result() for f in prod_futs]
+
+        created_codes = sorted(p.product_code for p in conc_prods)
+        self.assertEqual(len(set(created_codes)), 4)
+        self.assertEqual(created_codes, ["PRD-0003", "PRD-0004", "PRD-0005", "PRD-0006"])
+
+        def _create_conc_variant(idx):
+            connections.close_all()
+            try:
+                return catalog_services.create_variant(
+                    self.shop.id,
+                    conc_prods[idx].id,
+                    self.owner,
+                    {"size": f"S{idx}", "color": "Slate"},
+                )
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            var_futs = [pool.submit(_create_conc_variant, i) for i in range(4)]
+            conc_vars = [f.result() for f in var_futs]
+
+        barcodes = sorted(v.internal_barcode for v in conc_vars)
+        self.assertEqual(len(set(barcodes)), 4)
+        # RACE-SKU-1 in step 2 consumed INT-CONC-000001, so these 4 take 000002..000005
+        self.assertEqual(
+            barcodes,
+            [
+                "INT-CONC-000002",
+                "INT-CONC-000003",
+                "INT-CONC-000004",
+                "INT-CONC-000005",
+            ],
+        )
+
+        # Deletion leaves ShopCatalogCounter ahead so deleted sequences never repeat
+        deleted_code = conc_prods[-1].product_code
+        deleted_bc = conc_vars[-1].internal_barcode
+        conc_prods[-1].delete()
+        next_prod = catalog_services.create_product(self.shop.id, self.owner, {"name": "Post-Delete Tee"})
+        next_var = catalog_services.create_variant(
+            self.shop.id, next_prod.id, self.owner, {"size": "M", "color": "White"}
+        )
+        self.assertEqual(next_prod.product_code, "PRD-0007")
+        self.assertEqual(next_var.internal_barcode, "INT-CONC-000006")
+        self.assertNotEqual(next_prod.product_code, deleted_code)
+        self.assertNotEqual(next_var.internal_barcode, deleted_bc)
+
+        counter = ShopCatalogCounter.objects.get(shop=self.shop)
+        self.assertEqual(counter.next_product_seq, 8)
+        self.assertEqual(counter.next_barcode_seq, 7)

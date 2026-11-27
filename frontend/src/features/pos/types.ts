@@ -15,6 +15,7 @@ export interface POSCatalogItem {
   category_name: string;
   sku: string;
   internal_barcode: string;
+  barcode_type?: 'INTERNAL_CODE128' | 'NONE';
   size: string;
   color: string;
   unit_price: string;

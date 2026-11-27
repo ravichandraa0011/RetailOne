@@ -9,6 +9,7 @@ import {
   Minus,
   Plus,
   Printer,
+  QrCode,
   Receipt,
   RefreshCw,
   RotateCcw,
@@ -21,6 +22,7 @@ import {
 import { apiClient } from '../../services/api';
 import { CustomerSummary } from '../customers/types';
 import { Branch, Shop } from '../shops/types';
+import { CodePreviewModal, CodePreviewTarget } from '../catalog/CodePreviewModal';
 import { POSReturnsPanel } from './POSReturnsPanel';
 import {
   PaginatedResponse,
@@ -121,6 +123,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
     setActiveDraft(null);
     setCart([]);
     setReturnSaleIdPrefill(null);
+    setCodePreviewTarget(null);
   }, [shop.id]);
 
   useEffect(() => {
@@ -176,6 +179,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
   const [historySearch, setHistorySearch] = useState('');
   const [onlyRecovery, setOnlyRecovery] = useState(false);
   const [receiptModal, setReceiptModal] = useState<POSReceipt | null>(null);
+  const [codePreviewTarget, setCodePreviewTarget] = useState<CodePreviewTarget | null>(null);
 
   const loadCatalog = useCallback(
     async (queryOverride?: string) => {
@@ -768,7 +772,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
                   type="text"
                   value={catalogSearch}
                   onChange={(e) => setCatalogSearch(e.target.value)}
-                  placeholder="Scan barcode or search SKU, product code, name..."
+                  placeholder="Scan barcode / QR or search SKU, product code, name..."
                   className="w-full pl-9 pr-3 py-1.5 text-sm border border-gray-300 rounded-lg"
                 />
               </div>
@@ -830,6 +834,49 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
                           Avail: {item.available}
                         </div>
                       </div>
+                      <button
+                        type="button"
+                        disabled={!item.internal_barcode || item.barcode_type === 'NONE'}
+                        onClick={() =>
+                          setCodePreviewTarget({
+                            kind: 'BARCODE',
+                            shopId: shop.id,
+                            productId: item.product_id,
+                            variantId: item.variant_id,
+                            title: item.product_name,
+                            subtitle: `SKU: ${item.sku} · ${item.size} / ${item.color}`,
+                            codeText: item.internal_barcode,
+                            shopName: shop.name,
+                          })
+                        }
+                        title={
+                          item.internal_barcode
+                            ? 'Preview / Print Code-128 Barcode'
+                            : 'No internal barcode assigned'
+                        }
+                        className="p-1.5 border border-gray-200 text-gray-600 rounded-lg hover:bg-gray-100 disabled:opacity-30"
+                      >
+                        <Barcode className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCodePreviewTarget({
+                            kind: 'QR',
+                            shopId: shop.id,
+                            productId: item.product_id,
+                            variantId: item.variant_id,
+                            title: item.product_name,
+                            subtitle: `SKU: ${item.sku} · ${item.size} / ${item.color}`,
+                            codeText: item.sku,
+                            shopName: shop.name,
+                          })
+                        }
+                        title="Preview / Verify Dynamic QR Tag"
+                        className="p-1.5 border border-gray-200 text-gray-600 rounded-lg hover:bg-gray-100"
+                      >
+                        <QrCode className="w-3.5 h-3.5" />
+                      </button>
                       <button
                         type="button"
                         disabled={!canOperatePOS || item.available <= 0 || isBusy}
@@ -1578,6 +1625,11 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
           </div>
         </div>
       )}
+
+      <CodePreviewModal
+        target={codePreviewTarget}
+        onClose={() => setCodePreviewTarget(null)}
+      />
     </div>
   );
 };
