@@ -39,6 +39,14 @@ class BarcodeType(models.TextChoices):
     NONE = "NONE", "None"
 
 
+class ProductPhotoType(models.TextChoices):
+    FRONT = "FRONT", "Front"
+    BACK = "BACK", "Back"
+    SIDE = "SIDE", "Side"
+    DETAIL = "DETAIL", "Detail"
+    OTHER = "OTHER", "Other"
+
+
 class ProductCategory(models.Model):
     """Shop-isolated product category hierarchy."""
 
@@ -255,6 +263,12 @@ class ProductImage(models.Model):
     width = models.PositiveIntegerField()
     height = models.PositiveIntegerField()
     alt_text = models.CharField(max_length=255, blank=True)
+    photo_type = models.CharField(
+        max_length=16,
+        choices=ProductPhotoType.choices,
+        default=ProductPhotoType.OTHER,
+        verbose_name="Photo Angle / Type",
+    )
     display_order = models.PositiveIntegerField(default=0)
     is_primary = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)

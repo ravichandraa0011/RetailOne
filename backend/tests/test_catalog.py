@@ -21,6 +21,7 @@ from apps.catalog.models import (
     Product,
     ProductCategory,
     ProductImage,
+    ProductPhotoType,
     ProductStatus,
     ProductVariant,
 )
@@ -871,6 +872,163 @@ class CatalogAndVariantTests(APITestCase):
         )
         self.assertEqual(r_combined.status_code, status.HTTP_200_OK)
         self.assertEqual([p["id"] for p in r_combined.data], [str(p_b.id)])
+
+    def test_photo_types_metadata_and_safe_image_replacement(self):
+        client = self._client(self.owner1, self.org1, self.shop1)
+        staff_c = self._client(self.shop_staff, self.org1, self.shop1)
+        viewer_c = self._client(self.shop_viewer, self.org1, self.shop1)
+        outsider_c = self._client(self.outsider, self.org2, self.shop2)
+
+        prod = catalog_services.create_product(
+            self.shop1.id, self.owner1, {"name": "Tailored Wool Blazer", "base_price": "249.00"}
+        )
+        catalog_services.activate_product(self.shop1.id, prod.id, self.owner1)
+        variant = catalog_services.create_variant(
+            self.shop1.id, prod.id, self.owner1, {"size": "M", "color": "Charcoal", "sku": "BLZ-CHR-M"}
+        )
+
+        with override_settings(MEDIA_ROOT=self.media_dir):
+            base_url = f"/api/v1/shops/{self.shop1.id}/products/{prod.id}/images/"
+
+            # Invalid photo_type rejected
+            self.assertEqual(
+                client.post(
+                    base_url,
+                    {"image": _make_image_file("bad_angle.png"), "photo_type": "AERIAL"},
+                    format="multipart",
+                ).status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+
+            # Upload all valid angles and default OTHER
+            angles = [
+                (ProductPhotoType.FRONT, str(variant.id)),
+                (ProductPhotoType.BACK, ""),
+                (ProductPhotoType.SIDE, str(variant.id)),
+                (ProductPhotoType.DETAIL, None),
+            ]
+            uploaded = []
+            for idx, (angle, vid) in enumerate(angles):
+                payload = {
+                    "image": _make_image_file(f"{angle.lower()}.png", size=(80 + idx * 10, 80)),
+                    "photo_type": angle,
+                    "alt_text": f"{angle.title()} photo",
+                }
+                if vid is not None:
+                    payload["variant_id"] = vid
+                res = client.post(base_url, payload, format="multipart")
+                self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+                self.assertEqual(res.data["photo_type"], angle)
+                uploaded.append(res.data)
+
+            default_res = client.post(
+                base_url,
+                {"image": _make_image_file("default_angle.jpg", "JPEG", content_type="image/jpeg")},
+                format="multipart",
+            )
+            self.assertEqual(default_res.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(default_res.data["photo_type"], ProductPhotoType.OTHER)
+
+            front_id = uploaded[0]["id"]
+            front_detail_url = f"{base_url}{front_id}/"
+            front_obj = ProductImage.objects.get(pk=front_id)
+            old_rel_path = front_obj.image.name
+            old_abs_path = os.path.join(self.media_dir, old_rel_path)
+            self.assertTrue(os.path.exists(old_abs_path))
+            self.assertTrue(front_obj.is_primary)
+            self.assertEqual(front_obj.display_order, 0)
+
+            # Metadata update via JSON changes angle, alt_text, and clears variant link
+            meta_patch = client.patch(
+                front_detail_url,
+                {"photo_type": ProductPhotoType.DETAIL, "alt_text": "Lapel weave", "variant_id": None},
+                format="json",
+            )
+            self.assertEqual(meta_patch.status_code, status.HTTP_200_OK)
+            self.assertEqual(meta_patch.data["photo_type"], ProductPhotoType.DETAIL)
+            self.assertEqual(meta_patch.data["alt_text"], "Lapel weave")
+            self.assertIsNone(meta_patch.data["variant"])
+
+            # Invalid replacement rejected; original record and file stay intact
+            bad_replace = client.patch(
+                front_detail_url,
+                {"image": SimpleUploadedFile("bad.jpg", b"not-image", content_type="image/jpeg")},
+                format="multipart",
+            )
+            self.assertEqual(bad_replace.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertTrue(os.path.exists(old_abs_path))
+
+            # Simulated DB failure during replacement cleans up ONLY newly written file
+            prod_dir = os.path.dirname(old_abs_path)
+            before_files = set(os.listdir(prod_dir))
+            with patch.object(ProductImage, "save", side_effect=IntegrityError("Simulated replace failure")):
+                with self.assertRaises(IntegrityError):
+                    catalog_services.update_product_image(
+                        self.shop1.id,
+                        prod.id,
+                        front_id,
+                        self.owner1,
+                        {"image": _make_image_file("fail_replace.webp", "WEBP", size=(120, 120), content_type="image/webp")},
+                    )
+            self.assertEqual(set(os.listdir(prod_dir)), before_files)
+            self.assertTrue(os.path.exists(old_abs_path))
+
+            # Valid replacement preserves ID/order/primary, updates dimensions/MIME, deletes old file on commit
+            with self.captureOnCommitCallbacks(execute=True):
+                rep_res = staff_c.patch(
+                    front_detail_url,
+                    {
+                        "image": _make_image_file("front_v2.webp", "WEBP", size=(160, 140), content_type="image/webp"),
+                        "photo_type": ProductPhotoType.FRONT,
+                        "variant_id": str(variant.id),
+                    },
+                    format="multipart",
+                )
+            self.assertEqual(rep_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(rep_res.data["id"], front_id)
+            self.assertTrue(rep_res.data["is_primary"])
+            self.assertEqual(rep_res.data["display_order"], 0)
+            self.assertEqual(rep_res.data["photo_type"], ProductPhotoType.FRONT)
+            self.assertEqual(str(rep_res.data["variant"]), str(variant.id))
+            self.assertEqual(rep_res.data["content_type"], "image/webp")
+            self.assertEqual(rep_res.data["width"], 160)
+            self.assertEqual(rep_res.data["height"], 140)
+            self.assertNotEqual(rep_res.data["image_url"], uploaded[0]["image_url"])
+
+            front_obj.refresh_from_db()
+            new_abs_path = os.path.join(self.media_dir, front_obj.image.name)
+            self.assertTrue(os.path.exists(new_abs_path))
+            self.assertFalse(os.path.exists(old_abs_path))
+
+            # Viewer and cross-tenant replacement denied (403)
+            self.assertEqual(
+                viewer_c.patch(
+                    front_detail_url,
+                    {"image": _make_image_file("v.png")},
+                    format="multipart",
+                ).status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+            self.assertEqual(
+                outsider_c.patch(
+                    front_detail_url,
+                    {"image": _make_image_file("o.png")},
+                    format="multipart",
+                ).status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+
+            # Archiving product blocks image replacement (400) and keeps stored file intact
+            catalog_services.archive_product(self.shop1.id, prod.id, self.owner1)
+            self.assertEqual(
+                client.patch(
+                    front_detail_url,
+                    {"image": _make_image_file("arch.png")},
+                    format="multipart",
+                ).status_code,
+                status.HTTP_400_BAD_REQUEST,
+            )
+            self.assertTrue(os.path.exists(new_abs_path))
 
 
 class CatalogConcurrencyTests(TransactionTestCase):

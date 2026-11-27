@@ -1,6 +1,12 @@
+import io
+import shutil
+import tempfile
 from decimal import Decimal
+from PIL import Image
 
 from django.contrib.auth import get_user_model
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
 
@@ -278,3 +284,62 @@ class MarketplaceSettingsListingsAndDiscoveryTests(APITestCase):
         self._client(self.manager).post(f"{listings_url}{listing_id}/pause/", {}, format="json")
         self.assertEqual(anon.get("/api/v1/marketplace/products/").data["count"], 0)
         self.assertEqual(anon.get(f"/api/v1/marketplace/products/{listing_id}/").status_code, 404)
+
+    def test_marketplace_listing_exposes_multi_angle_and_variant_images(self):
+        media_dir = tempfile.mkdtemp(prefix="retailone_mkt_img_")
+        self.addCleanup(lambda: shutil.rmtree(media_dir, ignore_errors=True))
+
+        def _img(name):
+            buf = io.BytesIO()
+            Image.new("RGB", (60, 60), color=(40, 90, 120)).save(buf, format="PNG")
+            buf.seek(0)
+            return SimpleUploadedFile(name, buf.read(), content_type="image/png")
+
+        with override_settings(MEDIA_ROOT=media_dir):
+            catalog_services.upload_product_image(
+                self.shop.id,
+                self.prod.id,
+                self.owner,
+                _img("front.png"),
+                {"photo_type": "FRONT", "alt_text": "Kurta front", "is_primary": True},
+            )
+            catalog_services.upload_product_image(
+                self.shop.id,
+                self.prod.id,
+                self.owner,
+                _img("detail.png"),
+                {
+                    "photo_type": "DETAIL",
+                    "variant_id": self.var_m.id,
+                    "alt_text": "Embroidery closeup",
+                    "is_primary": False,
+                },
+            )
+
+            self._client(self.owner).patch(f"/api/v1/shops/{self.shop.id}/", {"is_marketplace_enabled": True}, format="json")
+            r_create = self._client(self.manager).post(
+                f"/api/v1/shops/{self.shop.id}/marketplace/listings/",
+                {
+                    "product_id": str(self.prod.id),
+                    "variant_offers": [{"variant_id": str(self.var_m.id), "is_listed": True}],
+                },
+                format="json",
+            )
+            self.assertEqual(r_create.status_code, status.HTTP_201_CREATED)
+            listing_id = r_create.data["id"]
+            r_pub = self._client(self.manager).post(
+                f"/api/v1/shops/{self.shop.id}/marketplace/listings/{listing_id}/publish/",
+                {},
+                format="json",
+            )
+            self.assertEqual(r_pub.status_code, status.HTTP_200_OK)
+
+            res = APIClient().get(f"/api/v1/marketplace/products/{listing_id}/")
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            imgs = res.data["images"]
+            self.assertEqual(len(imgs), 2)
+            self.assertEqual(imgs[0]["photo_type"], "FRONT")
+            self.assertTrue(imgs[0]["is_primary"])
+            self.assertIsNone(imgs[0]["variant_id"])
+            self.assertEqual(imgs[1]["photo_type"], "DETAIL")
+            self.assertEqual(imgs[1]["variant_id"], str(self.var_m.id))

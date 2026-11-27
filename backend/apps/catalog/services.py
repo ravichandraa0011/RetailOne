@@ -27,6 +27,7 @@ from .models import (
     Product,
     ProductCategory,
     ProductImage,
+    ProductPhotoType,
     ProductStatus,
     ProductVariant,
     catalog_image_upload_path,
@@ -686,6 +687,7 @@ def upload_product_image(shop_id, product_id, actor, uploaded_file, validated_da
                 width=file_meta["width"],
                 height=file_meta["height"],
                 alt_text=validated_data.get("alt_text", "").strip(),
+                photo_type=validated_data.get("photo_type", ProductPhotoType.OTHER),
                 display_order=display_order,
                 is_primary=req_primary,
             )
@@ -708,41 +710,78 @@ def upload_product_image(shop_id, product_id, actor, uploaded_file, validated_da
 
 
 def update_product_image(shop_id, product_id, image_id, actor, validated_data):
-    with transaction.atomic():
-        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
-        product = Product.objects.select_for_update().filter(pk=product_id, shop=shop).first()
-        if not product:
-            raise ValidationError({"product_id": "Product not found in this shop."})
+    """
+    Update image metadata (variant, angle/photo_type, alt_text, display_order) and/or
+    safely replace the stored image file. Cleans up newly saved files on DB rollback
+    and removes the superseded storage file only after transaction commit.
+    """
+    new_file = validated_data.get("image")
+    file_meta = _validate_image_file(new_file) if new_file is not None else None
+    new_storage_name = None
 
-        _require_image_manager(shop, caller_org_mem, caller_shop_mem, product)
+    try:
+        with transaction.atomic():
+            _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+            product = Product.objects.select_for_update().filter(pk=product_id, shop=shop).first()
+            if not product:
+                raise ValidationError({"product_id": "Product not found in this shop."})
 
-        locked_variants = list(
-            ProductVariant.objects.select_for_update().filter(product=product).order_by("id")
-        )
-        locked_images = list(
-            ProductImage.objects.select_for_update().filter(product=product).order_by("id")
-        )
-        target = next((img for img in locked_images if str(img.id) == str(image_id)), None)
-        if not target:
-            raise ValidationError({"image_id": "Product image not found for this product."})
+            _require_image_manager(shop, caller_org_mem, caller_shop_mem, product)
 
-        if "variant_id" in validated_data:
-            vid = validated_data["variant_id"]
-            if vid is None:
-                target.variant = None
-            else:
-                variant = next((v for v in locked_variants if str(v.id) == str(vid)), None)
-                if not variant:
-                    raise ValidationError({"variant_id": "Variant does not belong to this product."})
-                target.variant = variant
+            locked_variants = list(
+                ProductVariant.objects.select_for_update().filter(product=product).order_by("id")
+            )
+            locked_images = list(
+                ProductImage.objects.select_for_update().filter(product=product).order_by("id")
+            )
+            target = next((img for img in locked_images if str(img.id) == str(image_id)), None)
+            if not target:
+                raise ValidationError({"image_id": "Product image not found for this product."})
 
-        if "alt_text" in validated_data:
-            target.alt_text = validated_data["alt_text"].strip()
-        if "display_order" in validated_data:
-            target.display_order = validated_data["display_order"]
+            if "variant_id" in validated_data:
+                vid = validated_data["variant_id"]
+                if vid is None:
+                    target.variant = None
+                else:
+                    variant = next((v for v in locked_variants if str(v.id) == str(vid)), None)
+                    if not variant:
+                        raise ValidationError({"variant_id": "Variant does not belong to this product."})
+                    target.variant = variant
 
-        target.save()
-        return target
+            if "photo_type" in validated_data:
+                target.photo_type = validated_data["photo_type"]
+            if "alt_text" in validated_data:
+                target.alt_text = validated_data["alt_text"].strip()
+            if "display_order" in validated_data:
+                target.display_order = validated_data["display_order"]
+
+            old_storage_name = None
+            if new_file is not None:
+                old_storage_name = target.image.name
+                upload_path = catalog_image_upload_path(target, getattr(new_file, "name", ""))
+                new_storage_name = default_storage.save(upload_path, new_file)
+                target.image.name = new_storage_name
+                target.original_filename = file_meta["original_filename"]
+                target.content_type = file_meta["content_type"]
+                target.file_size_bytes = file_meta["file_size_bytes"]
+                target.width = file_meta["width"]
+                target.height = file_meta["height"]
+
+            target.save()
+            if transaction.get_rollback():
+                raise RuntimeError("Database transaction marked for rollback during image update.")
+
+            if old_storage_name and old_storage_name != new_storage_name:
+                transaction.on_commit(lambda name=old_storage_name: default_storage.delete(name))
+
+            return target
+    except Exception:
+        if new_storage_name:
+            try:
+                default_storage.delete(new_storage_name)
+            except Exception:
+                pass
+        raise
 
 
 def set_primary_product_image(shop_id, product_id, image_id, actor):

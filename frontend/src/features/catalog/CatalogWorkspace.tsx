@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -16,6 +16,8 @@ import {
   Trash2,
   Archive,
   Edit3,
+  Upload,
+  X,
 } from 'lucide-react';
 import { apiClient } from '../../services/api';
 import { Shop } from '../shops/types';
@@ -25,8 +27,60 @@ import {
   Product,
   ProductCategory,
   ProductImage,
+  ProductPhotoType,
   ProductVariant,
 } from './types';
+
+interface PendingImageUpload {
+  localId: string;
+  file: File;
+  previewUrl: string;
+  photoType: ProductPhotoType;
+  variantId: string;
+  altText: string;
+  isPrimary: boolean;
+}
+
+const MAX_IMAGES_PER_PRODUCT = 10;
+const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_IMAGE_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'webp']);
+
+const isClientAllowedImageFile = (file: File): boolean => {
+  const mime = (file.type || '').trim().toLowerCase();
+  if (mime) {
+    return ALLOWED_IMAGE_MIME_TYPES.has(mime);
+  }
+  const dotIdx = file.name.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? file.name.slice(dotIdx + 1).trim().toLowerCase() : '';
+  return ALLOWED_IMAGE_EXTENSIONS.has(ext);
+};
+
+const validateClientImageFile = (file: File): string | null => {
+  if (!isClientAllowedImageFile(file)) {
+    return `${file.name}: unsupported format (use JPEG, PNG, or WEBP).`;
+  }
+  if (file.size <= 0 || file.size > MAX_IMAGE_SIZE_BYTES) {
+    return `${file.name}: file size must be between 1 B and 5 MB.`;
+  }
+  return null;
+};
+
+const PHOTO_TYPE_OPTIONS: { value: ProductPhotoType; label: string }[] = [
+  { value: 'FRONT', label: 'Front' },
+  { value: 'BACK', label: 'Back' },
+  { value: 'SIDE', label: 'Side' },
+  { value: 'DETAIL', label: 'Detail' },
+  { value: 'OTHER', label: 'Other' },
+];
+
+const PHOTO_TYPE_LABELS: Record<ProductPhotoType, string> = {
+  FRONT: 'Front',
+  BACK: 'Back',
+  SIDE: 'Side',
+  DETAIL: 'Detail',
+  OTHER: 'Other',
+};
 
 interface CatalogWorkspaceProps {
   shop: Shop;
@@ -108,11 +162,60 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
   const [varBarcode, setVarBarcode] = useState('');
   const [varPriceOverride, setVarPriceOverride] = useState('');
 
-  // Image upload state
-  const [imageFile, setImageFile] = useState<File | null>(null);
-  const [imageAltText, setImageAltText] = useState('');
-  const [imageVariantId, setImageVariantId] = useState('');
-  const [imageIsPrimary, setImageIsPrimary] = useState(false);
+  // Image upload queue, edit metadata, and replace state
+  const [uploadQueue, setUploadQueue] = useState<PendingImageUpload[]>([]);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceInputRef = useRef<HTMLInputElement | null>(null);
+  const activePreviewUrlsRef = useRef<Set<string>>(new Set());
+
+  const [editingImageId, setEditingImageId] = useState<string | null>(null);
+  const [editImagePhotoType, setEditImagePhotoType] = useState<ProductPhotoType>('OTHER');
+  const [editImageVariantId, setEditImageVariantId] = useState('');
+  const [editImageAltText, setEditImageAltText] = useState('');
+
+  const [replaceTargetId, setReplaceTargetId] = useState<string | null>(null);
+  const [replaceFile, setReplaceFile] = useState<File | null>(null);
+  const [replacePreviewUrl, setReplacePreviewUrl] = useState<string | null>(null);
+
+  const registerPreviewUrl = useCallback((file: File): string => {
+    const url = URL.createObjectURL(file);
+    activePreviewUrlsRef.current.add(url);
+    return url;
+  }, []);
+
+  const revokePreviewUrl = useCallback((url: string | null | undefined) => {
+    if (!url || !activePreviewUrlsRef.current.has(url)) return;
+    URL.revokeObjectURL(url);
+    activePreviewUrlsRef.current.delete(url);
+  }, []);
+
+  const clearPendingImageState = useCallback(() => {
+    setUploadQueue((prev) => {
+      prev.forEach((item) => revokePreviewUrl(item.previewUrl));
+      return [];
+    });
+    setReplacePreviewUrl((prev) => {
+      revokePreviewUrl(prev);
+      return null;
+    });
+    setReplaceFile(null);
+    setReplaceTargetId(null);
+    setEditingImageId(null);
+    if (uploadInputRef.current) uploadInputRef.current.value = '';
+    if (replaceInputRef.current) replaceInputRef.current.value = '';
+  }, [revokePreviewUrl]);
+
+  useEffect(() => {
+    const tracked = activePreviewUrlsRef.current;
+    return () => {
+      tracked.forEach((url) => URL.revokeObjectURL(url));
+      tracked.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    clearPendingImageState();
+  }, [selectedProductId, shop.id, clearPendingImageState]);
 
   const shopWritable = shop.status !== 'INACTIVE' && shop.status !== 'SUSPENDED';
 
@@ -363,31 +466,214 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
     }
   };
 
-  const handleUploadImage = async (e: React.FormEvent) => {
+  const handleSelectUploadFiles = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (uploadInputRef.current) uploadInputRef.current.value = '';
+    if (!selectedProduct || files.length === 0) return;
+
+    setError(null);
+    const existingCount = selectedProduct.images.length;
+    const availableSlots = Math.max(0, MAX_IMAGES_PER_PRODUCT - existingCount - uploadQueue.length);
+    const issues: string[] = [];
+    const additions: PendingImageUpload[] = [];
+
+    for (const file of files) {
+      if (additions.length >= availableSlots) {
+        issues.push(`Maximum limit of ${MAX_IMAGES_PER_PRODUCT} photos per product reached.`);
+        break;
+      }
+      const validationErr = validateClientImageFile(file);
+      if (validationErr) {
+        issues.push(validationErr);
+        continue;
+      }
+      const noImagesYet = existingCount === 0 && uploadQueue.length === 0 && additions.length === 0;
+      additions.push({
+        localId: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+        file,
+        previewUrl: registerPreviewUrl(file),
+        photoType: noImagesYet ? 'FRONT' : 'OTHER',
+        variantId: '',
+        altText: '',
+        isPrimary: noImagesYet,
+      });
+    }
+
+    if (issues.length > 0) {
+      setError(issues.join(' '));
+    }
+    if (additions.length > 0) {
+      setUploadQueue((prev) => [...prev, ...additions]);
+    }
+  };
+
+  const handleUpdateQueuedItem = (
+    localId: string,
+    patch: Partial<Pick<PendingImageUpload, 'photoType' | 'variantId' | 'altText' | 'isPrimary'>>
+  ) => {
+    setUploadQueue((prev) =>
+      prev.map((item) => {
+        if (item.localId === localId) {
+          return { ...item, ...patch };
+        }
+        if (patch.isPrimary) {
+          return { ...item, isPrimary: false };
+        }
+        return item;
+      })
+    );
+  };
+
+  const handleMoveQueuedItem = (index: number, direction: -1 | 1) => {
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= uploadQueue.length) return;
+    setUploadQueue((prev) => {
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(targetIdx, 0, moved);
+      return next;
+    });
+  };
+
+  const handleRemoveQueuedItem = (localId: string) => {
+    setUploadQueue((prev) => {
+      const target = prev.find((item) => item.localId === localId);
+      if (target) revokePreviewUrl(target.previewUrl);
+      return prev.filter((item) => item.localId !== localId);
+    });
+  };
+
+  const handleUploadQueue = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedProduct || !canManageSelectedImages || !imageFile || isSubmitting) return;
+    if (!selectedProduct || !canManageSelectedImages || uploadQueue.length === 0 || isSubmitting) return;
+    setError(null);
+    setNotice(null);
+    setIsSubmitting(true);
+    let uploadedCount = 0;
+    try {
+      const snapshot = [...uploadQueue];
+      for (const item of snapshot) {
+        const formData = new FormData();
+        formData.append('image', item.file);
+        formData.append('photo_type', item.photoType);
+        formData.append('alt_text', item.altText);
+        formData.append('is_primary', item.isPrimary ? 'true' : 'false');
+        if (item.variantId) formData.append('variant_id', item.variantId);
+
+        await apiClient.post(
+          `/api/v1/shops/${shop.id}/products/${selectedProduct.id}/images/`,
+          formData
+        );
+        uploadedCount += 1;
+        revokePreviewUrl(item.previewUrl);
+        setUploadQueue((prev) => prev.filter((q) => q.localId !== item.localId));
+      }
+      if (uploadInputRef.current) uploadInputRef.current.value = '';
+      await loadCatalog();
+      setNotice(`Uploaded ${uploadedCount} product photo${uploadedCount === 1 ? '' : 's'}.`);
+    } catch (err: any) {
+      if (uploadedCount > 0) {
+        await loadCatalog();
+      }
+      setError(extractErr(err, 'Unable to upload photo.'));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const openEditImageMetadata = (img: ProductImage) => {
+    setReplacePreviewUrl((prev) => {
+      revokePreviewUrl(prev);
+      return null;
+    });
+    setReplaceFile(null);
+    setReplaceTargetId(null);
+    if (replaceInputRef.current) replaceInputRef.current.value = '';
+    setEditingImageId(img.id);
+    setEditImagePhotoType(img.photo_type || 'OTHER');
+    setEditImageVariantId(img.variant || '');
+    setEditImageAltText(img.alt_text || '');
+  };
+
+  const handleSaveImageMetadata = async (imageId: string) => {
+    if (!selectedProduct || !canManageSelectedImages || isSubmitting) return;
+    setError(null);
+    setNotice(null);
+    setIsSubmitting(true);
+    try {
+      await apiClient.patch(
+        `/api/v1/shops/${shop.id}/products/${selectedProduct.id}/images/${imageId}/`,
+        {
+          photo_type: editImagePhotoType,
+          variant_id: editImageVariantId || null,
+          alt_text: editImageAltText,
+        }
+      );
+      setEditingImageId(null);
+      await loadCatalog();
+      setNotice('Photo details updated.');
+    } catch (err: any) {
+      setError(extractErr(err, 'Unable to update photo details.'));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const openReplaceImage = (imageId: string) => {
+    setEditingImageId(null);
+    setReplacePreviewUrl((prev) => {
+      revokePreviewUrl(prev);
+      return null;
+    });
+    setReplaceFile(null);
+    setReplaceTargetId(imageId);
+    if (replaceInputRef.current) replaceInputRef.current.value = '';
+  };
+
+  const handleSelectReplaceFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    if (replaceInputRef.current) replaceInputRef.current.value = '';
+    if (!file) return;
+    setError(null);
+    const validationErr = validateClientImageFile(file);
+    if (validationErr) {
+      setError(validationErr);
+      return;
+    }
+    setReplacePreviewUrl((prev) => {
+      revokePreviewUrl(prev);
+      return registerPreviewUrl(file);
+    });
+    setReplaceFile(file);
+  };
+
+  const cancelReplaceImage = () => {
+    setReplacePreviewUrl((prev) => {
+      revokePreviewUrl(prev);
+      return null;
+    });
+    setReplaceFile(null);
+    setReplaceTargetId(null);
+    if (replaceInputRef.current) replaceInputRef.current.value = '';
+  };
+
+  const handleConfirmReplaceImage = async (imageId: string) => {
+    if (!selectedProduct || !canManageSelectedImages || !replaceFile || isSubmitting) return;
     setError(null);
     setNotice(null);
     setIsSubmitting(true);
     try {
       const formData = new FormData();
-      formData.append('image', imageFile);
-      formData.append('alt_text', imageAltText);
-      formData.append('is_primary', imageIsPrimary ? 'true' : 'false');
-      if (imageVariantId) formData.append('variant_id', imageVariantId);
-
-      await apiClient.post(
-        `/api/v1/shops/${shop.id}/products/${selectedProduct.id}/images/`,
+      formData.append('image', replaceFile);
+      await apiClient.patch(
+        `/api/v1/shops/${shop.id}/products/${selectedProduct.id}/images/${imageId}/`,
         formData
       );
-      setImageFile(null);
-      setImageAltText('');
-      setImageVariantId('');
-      setImageIsPrimary(false);
+      cancelReplaceImage();
       await loadCatalog();
-      setNotice('Product image uploaded.');
+      setNotice('Product photo replaced safely.');
     } catch (err: any) {
-      setError(extractErr(err, 'Unable to upload image.'));
+      setError(extractErr(err, 'Unable to replace product photo.'));
     } finally {
       setIsSubmitting(false);
     }
@@ -444,6 +730,12 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
       await apiClient.delete(
         `/api/v1/shops/${shop.id}/products/${selectedProduct.id}/images/${imageId}/`
       );
+      if (replaceTargetId === imageId) {
+        cancelReplaceImage();
+      }
+      if (editingImageId === imageId) {
+        setEditingImageId(null);
+      }
       await loadCatalog();
       setNotice('Product image deleted.');
     } catch (err: any) {
@@ -1102,137 +1394,376 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
                   </div>
 
                   {selectedProduct.images.length > 0 ? (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                      {selectedProduct.images.map((img, idx) => (
-                        <div
-                          key={img.id}
-                          className="border border-gray-200 rounded-lg overflow-hidden bg-gray-50 flex flex-col"
-                        >
-                          <div className="relative h-28 bg-white">
-                            {img.image_url && (
-                              <img
-                                src={resolveImageUrl(img.image_url)}
-                                alt={img.alt_text || selectedProduct.name}
-                                className="w-full h-full object-cover"
-                              />
-                            )}
-                            {img.is_primary && (
-                              <span className="absolute top-1.5 left-1.5 bg-amber-500 text-white text-[10px] font-semibold px-1.5 py-0.5 rounded">
-                                Primary
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {selectedProduct.images.map((img, idx) => {
+                        const linkedVariant = img.variant
+                          ? selectedProduct.variants.find((v) => v.id === img.variant)
+                          : null;
+                        const isEditingMeta = editingImageId === img.id;
+                        const isReplacing = replaceTargetId === img.id;
+                        return (
+                          <div
+                            key={img.id}
+                            className="border border-gray-200 rounded-lg overflow-hidden bg-gray-50 flex flex-col"
+                          >
+                            <div className="relative h-32 bg-white">
+                              {img.image_url && (
+                                <img
+                                  src={resolveImageUrl(img.image_url)}
+                                  alt={img.alt_text || selectedProduct.name}
+                                  className="w-full h-full object-cover"
+                                />
+                              )}
+                              {img.is_primary && (
+                                <span className="absolute top-1.5 left-1.5 bg-amber-500 text-white text-[10px] font-semibold px-1.5 py-0.5 rounded">
+                                  Primary
+                                </span>
+                              )}
+                              <span className="absolute top-1.5 right-1.5 bg-gray-900/75 text-white text-[10px] font-medium px-1.5 py-0.5 rounded">
+                                {PHOTO_TYPE_LABELS[img.photo_type || 'OTHER']}
                               </span>
-                            )}
-                          </div>
-                          <div className="p-2 text-[11px] text-gray-600 space-y-1 flex-1 flex flex-col justify-between">
-                            <div>
-                              <p className="truncate font-medium text-gray-800">
-                                {img.alt_text || img.original_filename || 'Product photo'}
-                              </p>
-                              <p className="text-gray-400">
-                                {img.width}×{img.height} · {Math.round(img.file_size_bytes / 1024)} KB
-                              </p>
                             </div>
-                            {canManageSelectedImages && (
-                              <div className="flex items-center justify-between pt-1 border-t border-gray-200">
-                                <div className="flex items-center space-x-1">
-                                  <button
-                                    type="button"
-                                    disabled={idx === 0}
-                                    onClick={() => handleMoveImage(selectedProduct.images, idx, -1)}
-                                    className="p-1 rounded hover:bg-gray-200 disabled:opacity-30"
-                                    title="Move Earlier"
-                                  >
-                                    <ArrowLeft className="w-3 h-3" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={idx === selectedProduct.images.length - 1}
-                                    onClick={() => handleMoveImage(selectedProduct.images, idx, 1)}
-                                    className="p-1 rounded hover:bg-gray-200 disabled:opacity-30"
-                                    title="Move Later"
-                                  >
-                                    <ArrowRight className="w-3 h-3" />
-                                  </button>
+
+                            <div className="p-2.5 text-[11px] text-gray-600 space-y-2 flex-1 flex flex-col justify-between">
+                              <div className="space-y-1">
+                                <p className="truncate font-medium text-gray-800">
+                                  {img.alt_text || img.original_filename || 'Product photo'}
+                                </p>
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <span className="px-1.5 py-0.5 rounded bg-white border border-gray-200 text-gray-600">
+                                    {linkedVariant
+                                      ? `${linkedVariant.size} / ${linkedVariant.color} (${linkedVariant.sku})`
+                                      : 'All Variants'}
+                                  </span>
                                 </div>
-                                <div className="flex items-center space-x-1">
-                                  {!img.is_primary && (
+                                <p className="text-gray-400">
+                                  {img.width}×{img.height} · {Math.round(img.file_size_bytes / 1024)} KB
+                                </p>
+                              </div>
+
+                              {isEditingMeta && canManageSelectedImages && (
+                                <div className="bg-white border border-gray-200 rounded p-2 space-y-1.5">
+                                  <select
+                                    value={editImagePhotoType}
+                                    onChange={(e) => setEditImagePhotoType(e.target.value as ProductPhotoType)}
+                                    className="w-full px-2 py-1 text-[11px] border border-gray-300 rounded bg-white"
+                                  >
+                                    {PHOTO_TYPE_OPTIONS.map((opt) => (
+                                      <option key={opt.value} value={opt.value}>
+                                        Angle: {opt.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <select
+                                    value={editImageVariantId}
+                                    onChange={(e) => setEditImageVariantId(e.target.value)}
+                                    className="w-full px-2 py-1 text-[11px] border border-gray-300 rounded bg-white"
+                                  >
+                                    <option value="">All Variants / Main Product</option>
+                                    {selectedProduct.variants.map((v) => (
+                                      <option key={v.id} value={v.id}>
+                                        {v.sku} ({v.size} / {v.color})
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <input
+                                    type="text"
+                                    placeholder="Alt text"
+                                    value={editImageAltText}
+                                    onChange={(e) => setEditImageAltText(e.target.value)}
+                                    className="w-full px-2 py-1 text-[11px] border border-gray-300 rounded bg-white"
+                                  />
+                                  <div className="flex justify-end gap-1">
                                     <button
                                       type="button"
-                                      onClick={() => handleSetPrimaryImage(img.id)}
-                                      className="p-1 text-amber-600 hover:bg-amber-50 rounded"
-                                      title="Set Primary"
+                                      onClick={() => setEditingImageId(null)}
+                                      className="px-2 py-0.5 text-[11px] text-gray-600 hover:bg-gray-100 rounded"
                                     >
-                                      <Star className="w-3.5 h-3.5" />
+                                      Cancel
                                     </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteImage(img.id)}
-                                    className="p-1 text-red-600 hover:bg-red-50 rounded"
-                                    title="Delete Image"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
+                                    <button
+                                      type="button"
+                                      disabled={isSubmitting}
+                                      onClick={() => handleSaveImageMetadata(img.id)}
+                                      className="px-2 py-0.5 text-[11px] font-medium bg-brand-600 text-white rounded hover:bg-brand-700"
+                                    >
+                                      Save
+                                    </button>
+                                  </div>
                                 </div>
-                              </div>
-                            )}
+                              )}
+
+                              {isReplacing && canManageSelectedImages && (
+                                <div className="bg-white border border-blue-200 rounded p-2 space-y-1.5">
+                                  <input
+                                    ref={replaceInputRef}
+                                    type="file"
+                                    accept="image/jpeg,image/png,image/webp"
+                                    onChange={handleSelectReplaceFile}
+                                    className="w-full text-[11px] text-gray-700"
+                                  />
+                                  {replacePreviewUrl && replaceFile && (
+                                    <div className="space-y-1">
+                                      <img
+                                        src={replacePreviewUrl}
+                                        alt="Replacement preview"
+                                        className="w-full h-20 object-cover rounded border border-gray-200"
+                                      />
+                                      <p className="truncate text-[10px] text-gray-500">
+                                        {replaceFile.name} ({Math.round(replaceFile.size / 1024)} KB)
+                                      </p>
+                                    </div>
+                                  )}
+                                  <div className="flex justify-end gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={cancelReplaceImage}
+                                      className="px-2 py-0.5 text-[11px] text-gray-600 hover:bg-gray-100 rounded"
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isSubmitting || !replaceFile}
+                                      onClick={() => handleConfirmReplaceImage(img.id)}
+                                      className="px-2 py-0.5 text-[11px] font-medium bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
+                                    >
+                                      Replace File
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {canManageSelectedImages && (
+                                <div className="flex items-center justify-between pt-1.5 border-t border-gray-200">
+                                  <div className="flex items-center space-x-1">
+                                    <button
+                                      type="button"
+                                      disabled={idx === 0 || isSubmitting}
+                                      onClick={() => handleMoveImage(selectedProduct.images, idx, -1)}
+                                      className="p-1 rounded hover:bg-gray-200 disabled:opacity-30"
+                                      title="Move Earlier"
+                                    >
+                                      <ArrowLeft className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={idx === selectedProduct.images.length - 1 || isSubmitting}
+                                      onClick={() => handleMoveImage(selectedProduct.images, idx, 1)}
+                                      className="p-1 rounded hover:bg-gray-200 disabled:opacity-30"
+                                      title="Move Later"
+                                    >
+                                      <ArrowRight className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                  <div className="flex items-center space-x-1">
+                                    {!img.is_primary && (
+                                      <button
+                                        type="button"
+                                        disabled={isSubmitting}
+                                        onClick={() => handleSetPrimaryImage(img.id)}
+                                        className="p-1 text-amber-600 hover:bg-amber-50 rounded"
+                                        title="Set Primary"
+                                      >
+                                        <Star className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={isSubmitting}
+                                      onClick={() => openEditImageMetadata(img)}
+                                      className="p-1 text-gray-600 hover:bg-gray-200 rounded"
+                                      title="Edit Photo Metadata"
+                                    >
+                                      <Edit3 className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isSubmitting}
+                                      onClick={() => openReplaceImage(img.id)}
+                                      className="p-1 text-blue-600 hover:bg-blue-50 rounded"
+                                      title="Replace Photo File"
+                                    >
+                                      <Upload className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isSubmitting}
+                                      onClick={() => handleDeleteImage(img.id)}
+                                      className="p-1 text-red-600 hover:bg-red-50 rounded"
+                                      title="Delete Image"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <p className="text-xs text-gray-500">No images uploaded for this product.</p>
                   )}
 
-                  {canManageSelectedImages && selectedProduct.images.length < 10 && (
+                  {canManageSelectedImages && selectedProduct.images.length < MAX_IMAGES_PER_PRODUCT && (
                     <form
-                      onSubmit={handleUploadImage}
-                      className="bg-gray-50 border border-gray-200 rounded-lg p-3 space-y-2.5"
+                      onSubmit={handleUploadQueue}
+                      className="bg-gray-50 border border-gray-200 rounded-lg p-3.5 space-y-3"
                     >
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700">
+                            Add Product Photos (Front, Back, Side, Detail)
+                          </label>
+                          <p className="text-[11px] text-gray-500">
+                            Select one or multiple JPEG, PNG, or WEBP files (max 5 MB each, up to 10 total).
+                          </p>
+                        </div>
                         <input
+                          ref={uploadInputRef}
                           type="file"
-                          required
+                          multiple
                           accept="image/jpeg,image/png,image/webp"
-                          onChange={(e) => setImageFile(e.target.files?.[0] || null)}
-                          className="text-xs text-gray-700"
+                          onChange={handleSelectUploadFiles}
+                          disabled={uploadQueue.length + selectedProduct.images.length >= MAX_IMAGES_PER_PRODUCT}
+                          className="text-xs text-gray-700 file:mr-3 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-medium file:bg-brand-50 file:text-brand-700 hover:file:bg-brand-100"
                         />
-                        <input
-                          type="text"
-                          placeholder="Alt text (optional)"
-                          value={imageAltText}
-                          onChange={(e) => setImageAltText(e.target.value)}
-                          className="px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white"
-                        />
-                        <select
-                          value={imageVariantId}
-                          onChange={(e) => setImageVariantId(e.target.value)}
-                          className="px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white"
-                        >
-                          <option value="">All Variants / Main Product</option>
-                          {selectedProduct.variants.map((v) => (
-                            <option key={v.id} value={v.id}>
-                              {v.sku} ({v.size} / {v.color})
-                            </option>
-                          ))}
-                        </select>
                       </div>
-                      <div className="flex items-center justify-between">
-                        <label className="inline-flex items-center space-x-1.5 text-xs text-gray-700">
-                          <input
-                            type="checkbox"
-                            checked={imageIsPrimary}
-                            onChange={(e) => setImageIsPrimary(e.target.checked)}
-                          />
-                          <span>Set as primary image (JPEG, PNG, WEBP up to 5 MB)</span>
-                        </label>
-                        <button
-                          type="submit"
-                          disabled={isSubmitting || !imageFile}
-                          className="px-3 py-1 text-xs font-medium bg-brand-600 text-white rounded-lg hover:bg-brand-700 disabled:opacity-50"
-                        >
-                          Upload Image
-                        </button>
-                      </div>
+
+                      {uploadQueue.length > 0 && (
+                        <div className="space-y-3">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            {uploadQueue.map((item, qIdx) => (
+                              <div
+                                key={item.localId}
+                                className="bg-white border border-gray-200 rounded-lg p-2.5 flex gap-2.5"
+                              >
+                                <div className="relative w-20 h-20 rounded bg-gray-100 border border-gray-200 overflow-hidden shrink-0">
+                                  <img
+                                    src={item.previewUrl}
+                                    alt={item.altText || item.file.name}
+                                    className="w-full h-full object-cover"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveQueuedItem(item.localId)}
+                                    title="Remove from queue"
+                                    className="absolute top-1 right-1 p-0.5 rounded-full bg-gray-900/75 text-white hover:bg-red-600"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                </div>
+                                <div className="flex-1 min-w-0 space-y-1.5 text-[11px]">
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="truncate font-medium text-gray-800">{item.file.name}</span>
+                                    <span className="text-gray-400 shrink-0">
+                                      {Math.round(item.file.size / 1024)} KB
+                                    </span>
+                                  </div>
+                                  <div className="grid grid-cols-2 gap-1.5">
+                                    <select
+                                      value={item.photoType}
+                                      onChange={(e) =>
+                                        handleUpdateQueuedItem(item.localId, {
+                                          photoType: e.target.value as ProductPhotoType,
+                                        })
+                                      }
+                                      className="px-1.5 py-1 border border-gray-300 rounded bg-white text-[11px]"
+                                    >
+                                      {PHOTO_TYPE_OPTIONS.map((opt) => (
+                                        <option key={opt.value} value={opt.value}>
+                                          {opt.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <select
+                                      value={item.variantId}
+                                      onChange={(e) =>
+                                        handleUpdateQueuedItem(item.localId, {
+                                          variantId: e.target.value,
+                                        })
+                                      }
+                                      className="px-1.5 py-1 border border-gray-300 rounded bg-white text-[11px]"
+                                    >
+                                      <option value="">All Variants</option>
+                                      {selectedProduct.variants.map((v) => (
+                                        <option key={v.id} value={v.id}>
+                                          {v.sku} ({v.size}/{v.color})
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  <input
+                                    type="text"
+                                    placeholder="Alt text (optional)"
+                                    value={item.altText}
+                                    onChange={(e) =>
+                                      handleUpdateQueuedItem(item.localId, { altText: e.target.value })
+                                    }
+                                    className="w-full px-1.5 py-1 border border-gray-300 rounded bg-white text-[11px]"
+                                  />
+                                  <div className="flex items-center justify-between pt-0.5">
+                                    <label className="inline-flex items-center gap-1 text-gray-700 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={item.isPrimary}
+                                        onChange={(e) =>
+                                          handleUpdateQueuedItem(item.localId, {
+                                            isPrimary: e.target.checked,
+                                          })
+                                        }
+                                      />
+                                      <span>Primary cover</span>
+                                    </label>
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={qIdx === 0}
+                                        onClick={() => handleMoveQueuedItem(qIdx, -1)}
+                                        className="p-0.5 rounded hover:bg-gray-100 disabled:opacity-30"
+                                        title="Move Earlier in Queue"
+                                      >
+                                        <ArrowLeft className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={qIdx === uploadQueue.length - 1}
+                                        onClick={() => handleMoveQueuedItem(qIdx, 1)}
+                                        className="p-0.5 rounded hover:bg-gray-100 disabled:opacity-30"
+                                        title="Move Later in Queue"
+                                      >
+                                        <ArrowRight className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              disabled={isSubmitting}
+                              onClick={clearPendingImageState}
+                              className="px-3 py-1 text-xs text-gray-600 border border-gray-300 rounded-lg hover:bg-white"
+                            >
+                              Clear Queue
+                            </button>
+                            <button
+                              type="submit"
+                              disabled={isSubmitting || uploadQueue.length === 0}
+                              className="px-3 py-1.5 text-xs font-medium bg-brand-600 text-white rounded-lg hover:bg-brand-700 disabled:opacity-50"
+                            >
+                              {isSubmitting
+                                ? 'Uploading...'
+                                : `Upload ${uploadQueue.length} Photo${uploadQueue.length === 1 ? '' : 's'}`}
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </form>
                   )}
                 </div>

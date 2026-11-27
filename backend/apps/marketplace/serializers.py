@@ -137,6 +137,8 @@ def serialize_listing_dict(
             "id": str(im.id),
             "url": request.build_absolute_uri(im.image.url) if request else im.image.url,
             "alt_text": im.alt_text,
+            "photo_type": im.photo_type,
+            "variant_id": str(im.variant_id) if im.variant_id else None,
             "is_primary": im.is_primary,
             "display_order": im.display_order,
         }

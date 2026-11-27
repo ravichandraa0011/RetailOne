@@ -11,6 +11,8 @@ export type GenderAudience =
 
 export type BarcodeType = 'INTERNAL_CODE128' | 'NONE';
 
+export type ProductPhotoType = 'FRONT' | 'BACK' | 'SIDE' | 'DETAIL' | 'OTHER';
+
 export interface ProductCategory {
   id: string;
   shop: string;
@@ -48,6 +50,7 @@ export interface ProductImage {
   width: number;
   height: number;
   alt_text: string;
+  photo_type: ProductPhotoType;
   display_order: number;
   is_primary: boolean;
   created_at: string;

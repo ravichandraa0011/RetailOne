@@ -87,6 +87,8 @@ export interface MarketplaceListingImage {
   id: string;
   url: string;
   alt_text: string;
+  photo_type?: 'FRONT' | 'BACK' | 'SIDE' | 'DETAIL' | 'OTHER';
+  variant_id?: string | null;
   is_primary: boolean;
   display_order: number;
 }

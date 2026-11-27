@@ -39,6 +39,14 @@ interface MarketplaceStorefrontProps {
   onConsumeNavIntent?: () => void;
 }
 
+const MKT_PHOTO_TYPE_LABEL: Record<string, string> = {
+  FRONT: 'Front',
+  BACK: 'Back',
+  SIDE: 'Side',
+  DETAIL: 'Detail',
+  OTHER: 'Other',
+};
+
 const makeIdempotencyKey = (): string => {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -75,6 +83,7 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
   const [orders, setOrders] = useState<MarketplaceOrder[]>([]);
   const [selectedListing, setSelectedListing] = useState<MarketplaceListing | null>(null);
   const [selectedVariantId, setSelectedVariantId] = useState<string>('');
+  const [selectedModalImageId, setSelectedModalImageId] = useState<string>('');
   const [addQty, setAddQty] = useState<number>(1);
 
   const [search, setSearch] = useState('');
@@ -209,6 +218,11 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
     setSelectedListing(lst);
     const firstValid = lst.variant_offers.find((v) => v.is_listed && v.is_active && v.in_stock) || lst.variant_offers[0];
     setSelectedVariantId(firstValid?.id || '');
+    const variantImage = firstValid
+      ? lst.images.find((im) => im.variant_id === firstValid.variant_id)
+      : undefined;
+    const initialImage = variantImage || lst.images.find((im) => im.is_primary) || lst.images[0];
+    setSelectedModalImageId(initialImage?.id || '');
     setAddQty(1);
     setError(null);
   };
@@ -1272,9 +1286,16 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
       )}
 
       {/* PRODUCT DETAIL MODAL */}
-      {selectedListing && (
+      {selectedListing && (() => {
+        const gallery = selectedListing.images || [];
+        const activeImage =
+          gallery.find((im) => im.id === selectedModalImageId) ||
+          gallery.find((im) => im.is_primary) ||
+          gallery[0] ||
+          null;
+        return (
         <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-xl">
+          <div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <div className="text-xs font-semibold text-brand-700">{selectedListing.shop_name}</div>
@@ -1292,6 +1313,51 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
               </button>
             </div>
 
+            {gallery.length > 0 && activeImage && (
+              <div className="space-y-2">
+                <div className="relative h-56 w-full rounded-xl bg-gray-50 border border-gray-200 overflow-hidden flex items-center justify-center">
+                  <img
+                    src={activeImage.url}
+                    alt={activeImage.alt_text || selectedListing.title}
+                    className="w-full h-full object-contain"
+                  />
+                  {activeImage.photo_type && (
+                    <span className="absolute top-2 right-2 px-2 py-0.5 rounded bg-gray-900/75 text-white text-[10px] font-medium">
+                      {MKT_PHOTO_TYPE_LABEL[activeImage.photo_type] || activeImage.photo_type}
+                    </span>
+                  )}
+                </div>
+                {gallery.length > 1 && (
+                  <div className="flex gap-2 overflow-x-auto pb-1">
+                    {gallery.map((im) => (
+                      <button
+                        key={im.id}
+                        type="button"
+                        onClick={() => setSelectedModalImageId(im.id)}
+                        className={`relative w-14 h-14 rounded-lg overflow-hidden border shrink-0 bg-gray-50 ${
+                          im.id === activeImage.id
+                            ? 'border-brand-600 ring-2 ring-brand-500/30'
+                            : 'border-gray-200 hover:border-gray-300'
+                        }`}
+                        title={im.alt_text || (im.photo_type ? MKT_PHOTO_TYPE_LABEL[im.photo_type] : 'Product photo')}
+                      >
+                        <img
+                          src={im.url}
+                          alt={im.alt_text || selectedListing.title}
+                          className="w-full h-full object-cover"
+                        />
+                        {im.photo_type && im.photo_type !== 'OTHER' && (
+                          <span className="absolute bottom-0 inset-x-0 bg-black/60 text-white text-[9px] text-center leading-tight py-0.5">
+                            {MKT_PHOTO_TYPE_LABEL[im.photo_type] || im.photo_type}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {selectedListing.description && (
               <p className="text-sm text-gray-600">{selectedListing.description}</p>
             )}
@@ -1304,7 +1370,11 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
                     key={off.id}
                     type="button"
                     disabled={!off.in_stock}
-                    onClick={() => setSelectedVariantId(off.id)}
+                    onClick={() => {
+                      setSelectedVariantId(off.id);
+                      const matchImg = gallery.find((im) => im.variant_id === off.variant_id);
+                      if (matchImg) setSelectedModalImageId(matchImg.id);
+                    }}
                     className={`p-2.5 rounded-lg border text-left text-xs flex justify-between items-center ${
                       selectedVariantId === off.id
                         ? 'border-brand-600 bg-brand-50/50'
@@ -1352,7 +1422,8 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

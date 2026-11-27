@@ -7,6 +7,7 @@ from .models import (
     Product,
     ProductCategory,
     ProductImage,
+    ProductPhotoType,
     ProductStatus,
     ProductVariant,
 )
@@ -56,6 +57,7 @@ class ProductImageSerializer(serializers.ModelSerializer):
             "width",
             "height",
             "alt_text",
+            "photo_type",
             "display_order",
             "is_primary",
             "created_at",
@@ -69,16 +71,32 @@ class ProductImageSerializer(serializers.ModelSerializer):
         return obj.image.url
 
 
-class ProductImageUploadSerializer(serializers.Serializer):
+class _EmptyStringToNullVariantMixin:
+    def to_internal_value(self, data):
+        if hasattr(data, "get") and data.get("variant_id") == "":
+            mutable = data.copy()
+            mutable["variant_id"] = None
+            data = mutable
+        return super().to_internal_value(data)
+
+
+class ProductImageUploadSerializer(_EmptyStringToNullVariantMixin, serializers.Serializer):
     image = serializers.FileField(required=True)
     variant_id = serializers.UUIDField(required=False, allow_null=True)
+    photo_type = serializers.ChoiceField(
+        choices=ProductPhotoType.choices,
+        required=False,
+        default=ProductPhotoType.OTHER,
+    )
     alt_text = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
     display_order = serializers.IntegerField(min_value=0, required=False, allow_null=True)
     is_primary = serializers.BooleanField(required=False, default=False)
 
 
-class ProductImageUpdateSerializer(serializers.Serializer):
+class ProductImageUpdateSerializer(_EmptyStringToNullVariantMixin, serializers.Serializer):
+    image = serializers.FileField(required=False)
     variant_id = serializers.UUIDField(required=False, allow_null=True)
+    photo_type = serializers.ChoiceField(choices=ProductPhotoType.choices, required=False)
     alt_text = serializers.CharField(max_length=255, required=False, allow_blank=True)
     display_order = serializers.IntegerField(min_value=0, required=False)
 
