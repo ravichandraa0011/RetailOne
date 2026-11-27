@@ -1,6 +1,12 @@
 from django.urls import path
 from .views import (
     BranchInventoryListView,
+    BranchSerialDamageView,
+    BranchSerialReconciliationView,
+    BranchSerialRegisterView,
+    BranchSerialReleaseView,
+    BranchSerialReserveView,
+    BranchSerialRestockView,
     MovementListView,
     MovementReverseView,
     ShopInventorySummaryView,
@@ -41,6 +47,36 @@ urlpatterns = [
         "<uuid:shop_id>/branches/<uuid:branch_id>/inventory/adjustments/",
         StockAdjustmentCreateView.as_view(),
         name="inventory-adjustments",
+    ),
+    path(
+        "<uuid:shop_id>/branches/<uuid:branch_id>/inventory/serial-reconciliation/",
+        BranchSerialReconciliationView.as_view(),
+        name="inventory-serial-reconciliation",
+    ),
+    path(
+        "<uuid:shop_id>/branches/<uuid:branch_id>/inventory/serials/register/",
+        BranchSerialRegisterView.as_view(),
+        name="inventory-serials-register",
+    ),
+    path(
+        "<uuid:shop_id>/branches/<uuid:branch_id>/inventory/serials/reserve/",
+        BranchSerialReserveView.as_view(),
+        name="inventory-serials-reserve",
+    ),
+    path(
+        "<uuid:shop_id>/branches/<uuid:branch_id>/inventory/serials/release/",
+        BranchSerialReleaseView.as_view(),
+        name="inventory-serials-release",
+    ),
+    path(
+        "<uuid:shop_id>/branches/<uuid:branch_id>/inventory/serials/mark-damaged/",
+        BranchSerialDamageView.as_view(),
+        name="inventory-serials-mark-damaged",
+    ),
+    path(
+        "<uuid:shop_id>/branches/<uuid:branch_id>/inventory/serials/restock-returned/",
+        BranchSerialRestockView.as_view(),
+        name="inventory-serials-restock-returned",
     ),
     path(
         "<uuid:shop_id>/inventory/transfers/",

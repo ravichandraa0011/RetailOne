@@ -5,7 +5,9 @@ from decimal import Decimal, InvalidOperation
 from PIL import Image, UnidentifiedImageError
 from django.core.files.storage import default_storage
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from django.utils.text import slugify
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
@@ -17,6 +19,7 @@ from apps.organizations.models import (
 )
 from apps.shops.models import (
     AssignmentStatus,
+    Branch,
     BranchAccessScope,
     Shop,
     ShopMembership,
@@ -25,17 +28,20 @@ from apps.shops.models import (
 )
 from .codes import (
     build_catalog_qr_payload,
-    parse_catalog_qr_payload,
+    parse_catalog_qr_target,
     parse_optional_uuid,
 )
 from .models import (
     BarcodeType,
+    ItemSerialEvent,
+    ItemSerialNumber,
     Product,
     ProductCategory,
     ProductImage,
     ProductPhotoType,
     ProductStatus,
     ProductVariant,
+    SerialStatus,
     ShopCatalogCounter,
     catalog_image_upload_path,
 )
@@ -196,10 +202,27 @@ def _extract_barcode_seq(shop, code: str):
     return seq if 1 <= seq < MAX_COUNTER_SEQ else None
 
 
-def compute_initial_catalog_seqs(shop) -> tuple[int, int]:
+ALLOWED_SERIAL_TRANSITIONS = {
+    SerialStatus.IN_STOCK: {SerialStatus.RESERVED, SerialStatus.SOLD, SerialStatus.DAMAGED},
+    SerialStatus.RESERVED: {SerialStatus.IN_STOCK, SerialStatus.SOLD, SerialStatus.DAMAGED},
+    SerialStatus.SOLD: {SerialStatus.RETURNED},
+    SerialStatus.RETURNED: {SerialStatus.IN_STOCK, SerialStatus.DAMAGED},
+    SerialStatus.DAMAGED: set(),
+}
+
+
+def _extract_serial_seq(code: str):
+    match = re.match(r"^ITEM-(\d+)$", (code or "").strip().upper())
+    if not match:
+        return None
+    seq = int(match.group(1))
+    return seq if 1 <= seq < MAX_COUNTER_SEQ else None
+
+
+def compute_initial_catalog_seqs(shop) -> tuple[int, int, int]:
     """
-    Compute initial monotonic counter values above any existing product codes
-    or internal barcodes in the shop so sequences never collide or backtrack.
+    Compute initial monotonic counter values above any existing product codes,
+    internal barcodes, or serial numbers in the shop so sequences never collide or backtrack.
     """
     max_prod_seq = 0
     for code in Product.objects.filter(shop=shop).values_list("product_code", flat=True):
@@ -217,24 +240,42 @@ def compute_initial_catalog_seqs(shop) -> tuple[int, int]:
         if seq and seq > max_bc_seq:
             max_bc_seq = seq
 
-    return max_prod_seq + 1, max_bc_seq + 1
+    max_serial_seq = 0
+    for sn in ItemSerialNumber.objects.filter(shop=shop).values_list("serial_number", flat=True):
+        seq = _extract_serial_seq(sn)
+        if seq and seq > max_serial_seq:
+            max_serial_seq = seq
+
+    return max_prod_seq + 1, max_bc_seq + 1, max_serial_seq + 1
 
 
 def _lock_shop_catalog_counter(shop) -> ShopCatalogCounter:
     counter = ShopCatalogCounter.objects.select_for_update().filter(shop=shop).first()
     if counter is None:
-        init_prod_seq, init_bc_seq = compute_initial_catalog_seqs(shop)
+        init_prod_seq, init_bc_seq, init_serial_seq = compute_initial_catalog_seqs(shop)
         try:
             with transaction.atomic():
                 ShopCatalogCounter.objects.create(
                     shop=shop,
                     next_product_seq=init_prod_seq,
                     next_barcode_seq=init_bc_seq,
+                    next_serial_seq=init_serial_seq,
                 )
         except IntegrityError:
             pass
         counter = ShopCatalogCounter.objects.select_for_update().get(shop=shop)
     return counter
+
+
+def _allocate_next_serial_number(shop, counter=None) -> str:
+    counter = counter or _lock_shop_catalog_counter(shop)
+    seq = counter.next_serial_seq
+    while ItemSerialNumber.objects.filter(shop=shop, serial_number=f"ITEM-{seq:06d}").exists():
+        seq += 1
+    candidate = f"ITEM-{seq:06d}"
+    counter.next_serial_seq = seq + 1
+    counter.save(update_fields=["next_serial_seq", "updated_at"])
+    return candidate
 
 
 def _allocate_next_product_code(shop, counter=None) -> str:
@@ -499,6 +540,7 @@ def create_product(shop_id, actor, validated_data):
             care_instructions=validated_data.get("care_instructions", ""),
             base_price=base_price,
             status=ProductStatus.DRAFT,
+            track_serial_numbers=bool(validated_data.get("track_serial_numbers", False)),
         )
 
 
@@ -539,6 +581,27 @@ def update_product(shop_id, product_id, actor, validated_data):
             product.gender_audience = validated_data["gender_audience"]
         if "care_instructions" in validated_data:
             product.care_instructions = validated_data["care_instructions"]
+        if "track_serial_numbers" in validated_data:
+            requested_tracked = bool(validated_data["track_serial_numbers"])
+            if product.track_serial_numbers and not requested_tracked:
+                has_active_serials = ItemSerialNumber.objects.filter(
+                    product=product,
+                    status__in=[
+                        SerialStatus.IN_STOCK,
+                        SerialStatus.RESERVED,
+                        SerialStatus.RETURNED,
+                    ],
+                ).exists()
+                if has_active_serials:
+                    raise ValidationError(
+                        {
+                            "track_serial_numbers": (
+                                "Cannot disable serial tracking while in-stock, reserved, "
+                                "or returned serial numbers remain for this product."
+                            )
+                        }
+                    )
+            product.track_serial_numbers = requested_tracked
 
         for field in ["brand", "fabric", "fit", "season"]:
             if field in validated_data:
@@ -962,35 +1025,55 @@ def resolve_catalog_qr(
     qr_raw: str = "",
     product_id=None,
     variant_id=None,
+    serial_id=None,
     request=None,
 ) -> dict:
     """
-    Resolve an authenticated RetailOne QR payload or product/variant UUID into
+    Resolve an authenticated RetailOne QR payload or product/variant/serial UUID into
     non-secret catalog metadata while enforcing tenant and visibility rules.
     """
     clean_qr = (qr_raw or "").strip()
     resolved_prod_id = parse_optional_uuid(product_id, "product_id")
     resolved_var_id = parse_optional_uuid(variant_id, "variant_id")
+    resolved_ser_id = parse_optional_uuid(serial_id, "serial_id")
 
     if clean_qr:
-        parsed = parse_catalog_qr_payload(clean_qr)
+        parsed = parse_catalog_qr_target(clean_qr)
         if parsed is None:
             raise ValidationError({"qr": "Unrecognized RetailOne QR payload."})
-        qr_shop_id, qr_prod_id, qr_var_id = parsed
+        qr_shop_id, qr_prod_id, qr_var_id, qr_ser_id = parsed
         if qr_shop_id != shop.id:
             raise PermissionDenied("Scanned QR code belongs to a different shop.")
         if resolved_prod_id is not None and qr_prod_id is not None and resolved_prod_id != qr_prod_id:
             raise ValidationError({"qr": "QR payload conflicts with provided product_id."})
         if resolved_var_id is not None and qr_var_id is not None and resolved_var_id != qr_var_id:
             raise ValidationError({"qr": "QR payload conflicts with provided variant_id."})
+        if resolved_ser_id is not None and qr_ser_id is not None and resolved_ser_id != qr_ser_id:
+            raise ValidationError({"qr": "QR payload conflicts with provided serial_id."})
         resolved_prod_id = resolved_prod_id or qr_prod_id
         resolved_var_id = resolved_var_id or qr_var_id
+        resolved_ser_id = resolved_ser_id or qr_ser_id
 
-    if resolved_prod_id is None and resolved_var_id is None:
-        raise ValidationError({"product_id": "Provide product_id, variant_id, or a RetailOne QR payload."})
+    if resolved_prod_id is None and resolved_var_id is None and resolved_ser_id is None:
+        raise ValidationError({"product_id": "Provide product_id, variant_id, serial_id, or a RetailOne QR payload."})
 
-    variant = None
-    if resolved_var_id is not None:
+    serial_item = None
+    if resolved_ser_id is not None:
+        ser_qs = ItemSerialNumber.objects.filter(pk=resolved_ser_id, shop=shop).select_related(
+            "product", "product__category", "variant", "branch"
+        )
+        if not is_manager:
+            ser_qs = ser_qs.filter(product__status=ProductStatus.ACTIVE).filter(
+                Q(variant__isnull=True) | Q(variant__is_active=True)
+            )
+        serial_item = get_object_or_404(ser_qs)
+        if resolved_prod_id is not None and serial_item.product_id != resolved_prod_id:
+            raise ValidationError({"qr": "Serial item does not belong to provided product_id."})
+        if resolved_var_id is not None and serial_item.variant_id != resolved_var_id:
+            raise ValidationError({"qr": "Serial item does not belong to provided variant_id."})
+        product = serial_item.product
+        variant = serial_item.variant
+    elif resolved_var_id is not None:
         var_qs = ProductVariant.objects.filter(pk=resolved_var_id, shop=shop).select_related(
             "product", "product__category"
         )
@@ -1001,6 +1084,7 @@ def resolve_catalog_qr(
         variant = get_object_or_404(var_qs)
         product = variant.product
     else:
+        variant = None
         prod_qs = Product.objects.filter(pk=resolved_prod_id, shop=shop).select_related("category")
         if not is_manager:
             prod_qs = prod_qs.filter(status=ProductStatus.ACTIVE)
@@ -1011,14 +1095,22 @@ def resolve_catalog_qr(
         raw_eff = variant.price_override if variant.price_override is not None else product.base_price
         effective_price = f"{raw_eff:.2f}" if raw_eff is not None else None
 
+    if serial_item is not None:
+        entity_type = "SERIAL"
+    elif variant is not None:
+        entity_type = "VARIANT"
+    else:
+        entity_type = "PRODUCT"
+
     return {
-        "entity_type": "VARIANT" if variant is not None else "PRODUCT",
+        "entity_type": entity_type,
         "is_public_verification": False,
         "qr_url": build_catalog_qr_payload(
             request,
             shop.id,
             product.id,
             variant.id if variant is not None else None,
+            serial_item.id if serial_item is not None else None,
         ),
         "shop": {
             "id": str(shop.id),
@@ -1036,6 +1128,7 @@ def resolve_catalog_qr(
             "status": product.status,
             "category_name": product.category.name if product.category else None,
             "gender_audience": product.gender_audience,
+            "track_serial_numbers": product.track_serial_numbers,
             "base_price": f"{product.base_price:.2f}" if product.base_price is not None else None,
         },
         "variant": (
@@ -1053,4 +1146,256 @@ def resolve_catalog_qr(
             if variant is not None
             else None
         ),
+        "serial": (
+            {
+                "id": str(serial_item.id),
+                "serial_number": serial_item.serial_number,
+                "status": serial_item.status,
+                "branch_id": str(serial_item.branch_id) if serial_item.branch_id else None,
+                "branch_code": serial_item.branch.code if serial_item.branch_id else None,
+                "branch_name": serial_item.branch.name if serial_item.branch_id else None,
+                "variant_id": str(serial_item.variant_id) if serial_item.variant_id else None,
+                "product_id": str(serial_item.product_id),
+            }
+            if serial_item is not None
+            else None
+        ),
     }
+
+
+# =============================================================================
+# ITEM SERIAL NUMBER DOMAIN HELPERS (LOCKED PRIMITIVES & METADATA SERVICES)
+# =============================================================================
+
+
+def normalize_and_validate_serial_code(raw_value, field_name: str = "serial_number") -> str:
+    return _normalize_code(raw_value, field_name)
+
+
+def allocate_next_serial_number_locked(shop, counter=None) -> str:
+    return _allocate_next_serial_number(shop, counter=counter)
+
+
+def create_serial_event(
+    *,
+    serial_item: ItemSerialNumber,
+    from_status: str,
+    to_status: str,
+    from_branch=None,
+    to_branch=None,
+    reference_type: str = "",
+    reference_id=None,
+    reference_code: str = "",
+    reason: str = "",
+    notes: str = "",
+    actor=None,
+) -> ItemSerialEvent:
+    return ItemSerialEvent.objects.create(
+        shop=serial_item.shop,
+        serial_item=serial_item,
+        from_status=from_status,
+        to_status=to_status,
+        from_branch=from_branch,
+        branch=to_branch,
+        reference_type=(reference_type or "").strip()[:32],
+        reference_id=reference_id,
+        reference_code=(reference_code or "").strip()[:64],
+        reason=(reason or "").strip()[:255],
+        notes=(notes or "").strip(),
+        actor=actor,
+    )
+
+
+def mint_serial_record_locked(
+    *,
+    shop,
+    product: Product,
+    variant: ProductVariant | None,
+    branch: Branch | None,
+    actor,
+    serial_number: str | None = None,
+    status: str = SerialStatus.IN_STOCK,
+    reference_type: str = "",
+    reference_id=None,
+    reference_code: str = "",
+    notes: str = "",
+    reason: str = "Initial serial registration",
+) -> ItemSerialNumber:
+    """
+    Create one atomic ItemSerialNumber + ItemSerialEvent under caller-held shop/product/variant/branch locks.
+    Allocates ITEM-000001 monotonically when `serial_number` is omitted, or validates & advances counter when manual.
+    """
+    if not product.track_serial_numbers:
+        raise ValidationError(
+            {"product": f"Serial tracking is not enabled on product '{product.product_code}'."}
+        )
+    if product.shop_id != shop.id:
+        raise ValidationError({"product": "Product does not belong to this shop."})
+    if variant is not None and (variant.shop_id != shop.id or variant.product_id != product.id):
+        raise ValidationError({"variant": "Variant does not belong to this product/shop."})
+    if branch is not None and branch.shop_id != shop.id:
+        raise ValidationError({"branch": "Branch does not belong to this shop."})
+
+    counter = _lock_shop_catalog_counter(shop)
+    if serial_number:
+        norm_serial = _normalize_code(serial_number, "serial_number")
+        if ItemSerialNumber.objects.filter(shop=shop, serial_number=norm_serial).exists():
+            raise ValidationError(
+                {"serial_number": f"Serial number '{norm_serial}' already exists in this shop."}
+            )
+        manual_seq = _extract_serial_seq(norm_serial)
+        if manual_seq and manual_seq >= counter.next_serial_seq:
+            counter.next_serial_seq = manual_seq + 1
+            counter.save(update_fields=["next_serial_seq", "updated_at"])
+    else:
+        norm_serial = _allocate_next_serial_number(shop, counter=counter)
+
+    now = timezone.now()
+    clean_notes = (notes or "").strip()
+    clean_ref_type = (reference_type or "").strip()[:32]
+    clean_ref_code = (reference_code or "").strip()[:64]
+
+    serial_item = ItemSerialNumber.objects.create(
+        shop=shop,
+        product=product,
+        variant=variant,
+        branch=branch,
+        serial_number=norm_serial,
+        status=status,
+        reference_type=clean_ref_type,
+        reference_id=reference_id,
+        reference_code=clean_ref_code,
+        notes=clean_notes,
+        created_by=actor,
+        updated_by=actor,
+        status_changed_at=now,
+    )
+    create_serial_event(
+        serial_item=serial_item,
+        from_status="",
+        to_status=status,
+        from_branch=None,
+        to_branch=branch,
+        reference_type=clean_ref_type,
+        reference_id=reference_id,
+        reference_code=clean_ref_code,
+        reason=reason,
+        notes=clean_notes,
+        actor=actor,
+    )
+    return serial_item
+
+
+def transition_serial_record_locked(
+    serial_item: ItemSerialNumber,
+    *,
+    target_status: str,
+    actor,
+    branch=None,
+    update_branch: bool = False,
+    reference_type: str | None = None,
+    reference_id=None,
+    reference_code: str | None = None,
+    reason: str = "",
+    notes: str | None = None,
+    allow_same_status: bool = False,
+) -> ItemSerialNumber:
+    """
+    Enforce ALLOWED_SERIAL_TRANSITIONS on a caller-locked ItemSerialNumber row and append ItemSerialEvent.
+    Only authorized domain workflows (inventory, POS, orders) should invoke status/branch transitions.
+    """
+    old_status = serial_item.status
+    old_branch = serial_item.branch
+
+    if target_status != old_status:
+        allowed = ALLOWED_SERIAL_TRANSITIONS.get(old_status, set())
+        if target_status not in allowed:
+            raise ValidationError(
+                {
+                    "serial_number": (
+                        f"Invalid lifecycle transition for serial '{serial_item.serial_number}': "
+                        f"'{old_status}' -> '{target_status}'."
+                    )
+                }
+            )
+        serial_item.status = target_status
+        serial_item.status_changed_at = timezone.now()
+    elif not allow_same_status:
+        raise ValidationError(
+            {
+                "serial_number": (
+                    f"Serial '{serial_item.serial_number}' is already in '{old_status}' status."
+                )
+            }
+        )
+
+    new_branch = old_branch
+    if update_branch:
+        if branch is not None and branch.shop_id != serial_item.shop_id:
+            raise ValidationError({"branch": "Branch does not belong to the serial item's shop."})
+        serial_item.branch = branch
+        new_branch = branch
+
+    if reference_type is not None:
+        serial_item.reference_type = (reference_type or "").strip()[:32]
+        serial_item.reference_id = reference_id
+        serial_item.reference_code = (reference_code or "").strip()[:64]
+
+    if notes is not None:
+        serial_item.notes = (notes or "").strip()
+
+    serial_item.updated_by = actor
+    serial_item.save()
+
+    create_serial_event(
+        serial_item=serial_item,
+        from_status=old_status,
+        to_status=serial_item.status,
+        from_branch=old_branch,
+        to_branch=new_branch,
+        reference_type=(reference_type if reference_type is not None else serial_item.reference_type),
+        reference_id=(reference_id if reference_type is not None else serial_item.reference_id),
+        reference_code=(reference_code if reference_type is not None else serial_item.reference_code),
+        reason=reason or f"Lifecycle transition {old_status} -> {serial_item.status}",
+        notes=serial_item.notes,
+        actor=actor,
+    )
+    return serial_item
+
+
+def update_serial_notes(shop_id, serial_id, actor, validated_data):
+    """
+    Safely update non-workflow descriptive `notes` on an ItemSerialNumber without
+    modifying lifecycle status, branch location, or inventory quantities.
+    """
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        _require_catalog_manager(caller_org_mem, caller_shop_mem)
+
+        serial_item = (
+            ItemSerialNumber.objects.select_for_update()
+            .filter(pk=serial_id, shop=shop)
+            .first()
+        )
+        if not serial_item:
+            raise ValidationError({"serial_id": "Serial number record not found in this shop."})
+
+        new_notes = (validated_data.get("notes") or "").strip()
+        if new_notes != serial_item.notes:
+            serial_item.notes = new_notes
+            serial_item.updated_by = actor
+            serial_item.save(update_fields=["notes", "updated_by", "updated_at"])
+            create_serial_event(
+                serial_item=serial_item,
+                from_status=serial_item.status,
+                to_status=serial_item.status,
+                from_branch=serial_item.branch,
+                to_branch=serial_item.branch,
+                reference_type="NOTES",
+                reference_id=serial_item.id,
+                reference_code=serial_item.serial_number,
+                reason="Serial notes updated",
+                notes=new_notes,
+                actor=actor,
+            )
+        return serial_item

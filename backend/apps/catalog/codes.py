@@ -60,7 +60,7 @@ def render_code128_barcode(barcode_value: str, fmt: str = "svg") -> tuple[bytes,
         raise ValidationError({"internal_barcode": f"Unable to encode value as Code-128: {exc}"}) from exc
 
 
-def build_catalog_qr_payload(request, shop_id, product_id, variant_id=None) -> str:
+def build_catalog_qr_payload(request, shop_id, product_id, variant_id=None, serial_id=None) -> str:
     """
     Build a deterministic, non-secret RetailOne QR target pointing to the
     authenticated server-side catalog QR resolver endpoint.
@@ -69,6 +69,8 @@ def build_catalog_qr_payload(request, shop_id, product_id, variant_id=None) -> s
     params = [("product_id", str(product_id))]
     if variant_id is not None:
         params.append(("variant_id", str(variant_id)))
+    if serial_id is not None:
+        params.append(("serial_id", str(serial_id)))
     relative_url = f"{resolve_path}?{urlencode(params)}"
     if request is not None:
         return request.build_absolute_uri(relative_url)
@@ -84,10 +86,10 @@ def parse_optional_uuid(raw_value, field_name: str):
         raise ValidationError({field_name: f"Invalid UUID for '{field_name}'."}) from exc
 
 
-def parse_catalog_qr_payload(raw_value: str):
+def parse_catalog_qr_target(raw_value: str):
     """
-    Parse a scanned RetailOne catalog QR payload URL/path.
-    Returns (shop_id, product_id, variant_id) when raw_value matches the
+    Parse a scanned RetailOne catalog/serial QR payload URL/path.
+    Returns (shop_id, product_id, variant_id, serial_id) when raw_value matches the
     RetailOne catalog QR resolver route; returns None for ordinary search strings.
     """
     text = (raw_value or "").strip()
@@ -103,10 +105,24 @@ def parse_catalog_qr_payload(raw_value: str):
     qs = parse_qs(parsed.query, keep_blank_values=False)
     raw_prod = qs.get("product_id", [None])[0]
     raw_var = qs.get("variant_id", [None])[0]
+    raw_ser = qs.get("serial_id", [None])[0]
     product_id = parse_optional_uuid(raw_prod, "qr")
     variant_id = parse_optional_uuid(raw_var, "qr")
-    if product_id is None and variant_id is None:
-        raise ValidationError({"qr": "QR payload does not specify a product_id or variant_id."})
+    serial_id = parse_optional_uuid(raw_ser, "qr")
+    if product_id is None and variant_id is None and serial_id is None:
+        raise ValidationError({"qr": "QR payload does not specify a product_id, variant_id, or serial_id."})
+    return shop_id, product_id, variant_id, serial_id
+
+
+def parse_catalog_qr_payload(raw_value: str):
+    """
+    Backward-compatible 3-tuple QR parser returning (shop_id, product_id, variant_id)
+    or None for ordinary search strings.
+    """
+    parsed = parse_catalog_qr_target(raw_value)
+    if parsed is None:
+        return None
+    shop_id, product_id, variant_id, _serial_id = parsed
     return shop_id, product_id, variant_id
 
 

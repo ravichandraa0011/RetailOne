@@ -9,7 +9,8 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 
-from apps.catalog.models import Product, ProductStatus, ProductVariant
+from apps.catalog import services as catalog_services
+from apps.catalog.models import ItemSerialEvent, ItemSerialNumber, Product, ProductStatus, ProductVariant, SerialStatus
 from apps.organizations.models import (
     MembershipStatus,
     Organization,
@@ -34,6 +35,7 @@ from .models import (
     BranchInventory,
     BranchTransfer,
     BranchTransferItem,
+    BranchTransferItemSerial,
     InventoryOperation,
     MovementType,
     OperationType,
@@ -170,7 +172,11 @@ def serialize_movement_dict(m: StockMovement) -> dict:
 
 
 def serialize_transfer_dict(t: BranchTransfer, items=None) -> dict:
-    item_list = list(items if items is not None else t.items.select_related("variant__product").order_by("variant__sku"))
+    item_list = list(
+        items
+        if items is not None
+        else t.items.select_related("variant__product").prefetch_related("serial_links").order_by("variant__sku")
+    )
     return {
         "id": str(t.id),
         "shop": str(t.shop_id),
@@ -193,9 +199,11 @@ def serialize_transfer_dict(t: BranchTransfer, items=None) -> dict:
                 "variant": str(it.variant_id),
                 "sku": it.variant.sku,
                 "product_name": it.variant.product.name,
+                "track_serial_numbers": it.variant.product.track_serial_numbers,
                 "size": it.variant.size,
                 "color": it.variant.color,
                 "quantity": it.quantity,
+                "serial_numbers": [link.serial_number_snapshot for link in it.serial_links.all()],
             }
             for it in item_list
         ],
@@ -213,7 +221,17 @@ def serialize_transfer_dict(t: BranchTransfer, items=None) -> dict:
     }
 
 
-def serialize_operation_batch_dict(op: InventoryOperation, movements: list) -> dict:
+def serialize_operation_batch_dict(
+    op: InventoryOperation,
+    movements: list,
+    serials_by_variant: dict | None = None,
+) -> dict:
+    serialized_movements = []
+    for m in movements:
+        row = serialize_movement_dict(m)
+        if serials_by_variant and str(m.variant_id) in serials_by_variant:
+            row["serial_numbers"] = serials_by_variant[str(m.variant_id)]
+        serialized_movements.append(row)
     return {
         "operation_id": str(op.id),
         "shop": str(op.shop_id),
@@ -225,7 +243,7 @@ def serialize_operation_batch_dict(op: InventoryOperation, movements: list) -> d
         "reference_code": op.reference_code,
         "reason": op.reason,
         "created_at": op.created_at.isoformat(),
-        "movements": [serialize_movement_dict(m) for m in movements],
+        "movements": serialized_movements,
     }
 
 
@@ -426,6 +444,143 @@ def _validate_distinct_items(raw_items):
     return cleaned
 
 
+def _normalize_serial_number_inputs(raw_serial_numbers, *, seen_global=None, field_name="serial_numbers"):
+    if not raw_serial_numbers:
+        return []
+    seen_local = set()
+    normalized = []
+    for raw in raw_serial_numbers:
+        norm = catalog_services.normalize_and_validate_serial_code(raw, field_name=field_name)
+        if norm in seen_local or (seen_global is not None and norm in seen_global):
+            raise ValidationError({field_name: f"Duplicate serial number '{norm}' in request."})
+        seen_local.add(norm)
+        if seen_global is not None:
+            seen_global.add(norm)
+        normalized.append(norm)
+    return normalized
+
+
+def _normalize_serial_id_inputs(raw_serial_ids, *, seen_global=None, field_name="serial_ids"):
+    if not raw_serial_ids:
+        return []
+    seen_local = set()
+    normalized = []
+    for raw in raw_serial_ids:
+        sid = _canon_uuid(raw)
+        if sid in seen_local or (seen_global is not None and sid in seen_global):
+            raise ValidationError({field_name: f"Duplicate serial_id '{sid}' in request."})
+        seen_local.add(sid)
+        if seen_global is not None:
+            seen_global.add(sid)
+        normalized.append(sid)
+    return normalized
+
+
+def _validate_distinct_items_with_serials(raw_items):
+    if not raw_items:
+        raise ValidationError({"items": "At least one item is required."})
+    seen_variants = set()
+    seen_serial_nums = set()
+    seen_serial_ids = set()
+    cleaned = []
+    for entry in raw_items:
+        vid = _canon_uuid(entry["variant_id"])
+        if vid in seen_variants:
+            raise ValidationError({"items": f"Duplicate variant_id '{vid}' in items list."})
+        qty = int(entry["quantity"])
+        if qty <= 0:
+            raise ValidationError({"items": "Item quantity must be a positive integer."})
+        seen_variants.add(vid)
+
+        raw_snums = entry.get("serial_numbers") or []
+        raw_sids = entry.get("serial_ids") or []
+        if raw_snums and raw_sids:
+            raise ValidationError(
+                {"items": "Specify either serial_ids or serial_numbers per item, not both."}
+            )
+        norm_entry = {"variant_id": vid, "quantity": qty}
+        if raw_snums:
+            snums = _normalize_serial_number_inputs(raw_snums, seen_global=seen_serial_nums)
+            if len(snums) != qty:
+                raise ValidationError(
+                    {"serial_numbers": f"Provided serial_numbers count ({len(snums)}) must equal quantity ({qty})."}
+                )
+            norm_entry["serial_numbers"] = snums
+        elif raw_sids:
+            sids = _normalize_serial_id_inputs(raw_sids, seen_global=seen_serial_ids)
+            if len(sids) != qty:
+                raise ValidationError(
+                    {"serial_ids": f"Provided serial_ids count ({len(sids)}) must equal quantity ({qty})."}
+                )
+            norm_entry["serial_ids"] = sids
+        cleaned.append(norm_entry)
+    cleaned.sort(key=lambda x: x["variant_id"])
+    return cleaned
+
+
+def _resolve_target_serials_locked(
+    shop,
+    *,
+    branch=None,
+    require_branch_match: bool = True,
+    variant=None,
+    raw_serial_ids=None,
+    raw_serial_numbers=None,
+    allowed_statuses=(SerialStatus.IN_STOCK,),
+    reference_type=None,
+    reference_id=None,
+):
+    raw_sids = _normalize_serial_id_inputs(raw_serial_ids or [])
+    raw_snums = _normalize_serial_number_inputs(raw_serial_numbers or [])
+    if raw_sids and raw_snums:
+        raise ValidationError({"serial_numbers": "Provide either serial_ids or serial_numbers, not both."})
+    if not raw_sids and not raw_snums:
+        raise ValidationError({"serial_numbers": "At least one serial_id or serial_number is required."})
+
+    qs = ItemSerialNumber.objects.select_for_update().filter(shop=shop)
+    if raw_sids:
+        serials = list(qs.filter(pk__in=[uuid.UUID(s) for s in raw_sids]).order_by("id"))
+        by_id = {str(s.id): s for s in serials}
+        missing = [s for s in raw_sids if s not in by_id]
+        if missing:
+            raise ValidationError({"serial_ids": f"Serial ID '{missing[0]}' was not found in this shop."})
+    else:
+        serials = list(qs.filter(serial_number__in=raw_snums).order_by("id"))
+        by_num = {s.serial_number: s for s in serials}
+        missing = [n for n in raw_snums if n not in by_num]
+        if missing:
+            raise ValidationError({"serial_numbers": f"Serial number '{missing[0]}' was not found in this shop."})
+
+    for s in serials:
+        if variant is not None and (s.variant_id != variant.id or s.product_id != variant.product_id):
+            raise ValidationError(
+                {"serial_numbers": f"Serial '{s.serial_number}' does not belong to SKU '{variant.sku}'."}
+            )
+        if require_branch_match and branch is not None and s.branch_id != branch.id:
+            loc = s.branch.code if s.branch_id else "IN_TRANSIT/UNASSIGNED"
+            raise ValidationError(
+                {"serial_numbers": f"Serial '{s.serial_number}' is currently at '{loc}', not branch '{branch.code}'."}
+            )
+        if allowed_statuses and s.status not in allowed_statuses:
+            raise ValidationError(
+                {
+                    "serial_numbers": (
+                        f"Serial '{s.serial_number}' is '{s.status}' and not eligible for this operation."
+                    )
+                }
+            )
+        if reference_type is not None and s.reference_type != reference_type:
+            raise ValidationError(
+                {"serial_numbers": f"Serial '{s.serial_number}' is reserved/linked to another reference."}
+            )
+        if reference_id is not None and s.reference_id != reference_id:
+            raise ValidationError(
+                {"serial_numbers": f"Serial '{s.serial_number}' does not belong to reference '{reference_id}'."}
+            )
+
+    return serials
+
+
 def _generate_next_transfer_number(shop):
     existing = set(BranchTransfer.objects.filter(shop=shop).values_list("transfer_number", flat=True))
     seq = len(existing) + 1
@@ -455,7 +610,7 @@ def record_stock_receipt(
     if receipt_type not in (MovementType.OPENING_STOCK, MovementType.PURCHASE_RECEIPT):
         raise ValidationError({"receipt_type": "Receipt type must be OPENING_STOCK or PURCHASE_RECEIPT."})
 
-    items = _validate_distinct_items(validated_data.get("items"))
+    items = _validate_distinct_items_with_serials(validated_data.get("items"))
     reference_code = (validated_data.get("reference_code") or "").strip()
     reason = (validated_data.get("reason") or "").strip()
     norm_ref_type = (reference_type or "RECEIPT").strip().upper()
@@ -503,6 +658,14 @@ def record_stock_receipt(
                 raise ValidationError(
                     {"items": f"SKU '{v.sku}' must belong to an ACTIVE product and active variant."}
                 )
+            if not v.product.track_serial_numbers and (i.get("serial_numbers") or i.get("serial_ids")):
+                raise ValidationError(
+                    {"serial_numbers": f"Product '{v.product.name}' does not have track_serial_numbers enabled."}
+                )
+            if v.product.track_serial_numbers and i.get("serial_ids"):
+                raise ValidationError(
+                    {"serial_ids": "Pass new serial_numbers (or omit to auto-generate ITEM-xxxxxx) when receiving stock."}
+                )
 
         inv_map = _lock_and_ensure_branch_inventories(
             shop, [(branch.id, uuid.UUID(i["variant_id"])) for i in items], create_missing=True
@@ -529,19 +692,42 @@ def record_stock_receipt(
         )
         final_reason = reason or ("Opening stock load" if receipt_type == MovementType.OPENING_STOCK else "Purchase receipt")
         created_movements = []
+        serials_by_variant = {}
         for i in items:
             vid = uuid.UUID(i["variant_id"])
+            v = variant_map[vid]
             inv = inv_map[(branch.id, vid)]
             before = inv.on_hand
             after = before + i["quantity"]
             inv.on_hand = after
             inv.save(update_fields=["on_hand", "updated_at"])
 
+            if v.product.track_serial_numbers:
+                supplied = i.get("serial_numbers")
+                minted_list = []
+                for idx in range(i["quantity"]):
+                    sn = supplied[idx] if supplied else None
+                    serial_obj = catalog_services.mint_serial_record_locked(
+                        shop=shop,
+                        product=v.product,
+                        variant=v,
+                        branch=branch,
+                        actor=actor,
+                        serial_number=sn,
+                        status=SerialStatus.IN_STOCK,
+                        reference_type=norm_ref_type,
+                        reference_id=op_id,
+                        reference_code=reference_code,
+                        reason=final_reason,
+                    )
+                    minted_list.append(serial_obj.serial_number)
+                serials_by_variant[str(vid)] = minted_list
+
             mv = StockMovement.objects.create(
                 shop=shop,
                 operation=op,
                 branch=branch,
-                variant=variant_map[vid],
+                variant=v,
                 movement_type=receipt_type,
                 quantity_delta=i["quantity"],
                 before_on_hand=before,
@@ -555,7 +741,9 @@ def record_stock_receipt(
             )
             created_movements.append(mv)
 
-        payload_out = serialize_operation_batch_dict(op, created_movements)
+        payload_out = serialize_operation_batch_dict(
+            op, created_movements, serials_by_variant=serials_by_variant or None
+        )
         InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
         return payload_out, status.HTTP_201_CREATED
 
@@ -596,6 +784,13 @@ def record_stock_adjustment(shop_id, branch_id, actor, validated_data, raw_heade
             raise ValidationError({"quantity": f"quantity must be positive for {adj_type}."})
         canon_qty = {"quantity": raw_qty}
 
+    raw_sids = validated_data.get("serial_ids") or []
+    raw_snums = validated_data.get("serial_numbers") or []
+    if raw_sids and raw_snums:
+        raise ValidationError({"serial_numbers": "Provide either serial_ids or serial_numbers, not both."})
+    clean_sids = _normalize_serial_id_inputs(raw_sids) if raw_sids else None
+    clean_snums = _normalize_serial_number_inputs(raw_snums) if raw_snums else None
+
     canonical_payload = {
         "adjustment_type": adj_type,
         "variant_id": variant_id_str,
@@ -603,6 +798,10 @@ def record_stock_adjustment(shop_id, branch_id, actor, validated_data, raw_heade
         "reference_code": reference_code,
         **canon_qty,
     }
+    if clean_sids is not None:
+        canonical_payload["serial_ids"] = sorted(clean_sids)
+    if clean_snums is not None:
+        canonical_payload["serial_numbers"] = sorted(clean_snums)
 
     with transaction.atomic():
         _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
@@ -627,6 +826,11 @@ def record_stock_adjustment(shop_id, branch_id, actor, validated_data, raw_heade
         vid = uuid.UUID(variant_id_str)
         variant_map = _lock_products_and_variants(shop, [vid])
         variant = variant_map[vid]
+        if not variant.product.track_serial_numbers and (clean_sids is not None or clean_snums is not None):
+            raise ValidationError(
+                {"serial_numbers": f"Product '{variant.product.name}' does not track serial numbers."}
+            )
+
         inv_map = _lock_and_ensure_branch_inventories(shop, [(branch.id, vid)], create_missing=True)
         inv = inv_map[(branch.id, vid)]
         before = inv.on_hand
@@ -658,6 +862,45 @@ def record_stock_adjustment(shop_id, branch_id, actor, validated_data, raw_heade
                 {"quantity": f"Insufficient available stock ({inv.available}) for negative adjustment of {abs(delta)}."}
             )
 
+        target_serials_out = None
+        if variant.product.track_serial_numbers:
+            abs_delta = abs(delta)
+            if delta < 0:
+                if clean_sids is None and clean_snums is None:
+                    raise ValidationError(
+                        {
+                            "serial_numbers": (
+                                f"Serial-tracked SKU '{variant.sku}' requires {abs_delta} exact IN_STOCK "
+                                f"serial number(s) at branch '{branch.code}' for downward adjustment."
+                            )
+                        }
+                    )
+                target_serials_out = _resolve_target_serials_locked(
+                    shop,
+                    branch=branch,
+                    variant=variant,
+                    raw_serial_ids=clean_sids,
+                    raw_serial_numbers=clean_snums,
+                    allowed_statuses=(SerialStatus.IN_STOCK,),
+                )
+                if len(target_serials_out) != abs_delta:
+                    raise ValidationError(
+                        {
+                            "serial_numbers": (
+                                f"Expected {abs_delta} serial number(s) for adjustment, got {len(target_serials_out)}."
+                            )
+                        }
+                    )
+            else:
+                if clean_sids is not None:
+                    raise ValidationError(
+                        {"serial_ids": "Existing serial_ids cannot be used to increase stock; provide new serial_numbers or omit to auto-generate."}
+                    )
+                if clean_snums is not None and len(clean_snums) != abs_delta:
+                    raise ValidationError(
+                        {"serial_numbers": f"Expected {abs_delta} serial number(s) for positive adjustment, got {len(clean_snums)}."}
+                    )
+
         inv.on_hand = after
         inv.save(update_fields=["on_hand", "updated_at"])
 
@@ -674,6 +917,39 @@ def record_stock_adjustment(shop_id, branch_id, actor, validated_data, raw_heade
             reason=reason,
             actor=actor,
         )
+
+        serial_numbers_applied = []
+        if variant.product.track_serial_numbers:
+            if delta < 0:
+                for ser in target_serials_out:
+                    catalog_services.transition_serial_record_locked(
+                        ser,
+                        target_status=SerialStatus.DAMAGED,
+                        actor=actor,
+                        reference_type="ADJUSTMENT",
+                        reference_id=op.id,
+                        reference_code=reference_code,
+                        reason=f"{adj_type}: {reason}",
+                    )
+                    serial_numbers_applied.append(ser.serial_number)
+            else:
+                for idx in range(delta):
+                    sn = clean_snums[idx] if clean_snums else None
+                    ser = catalog_services.mint_serial_record_locked(
+                        shop=shop,
+                        product=variant.product,
+                        variant=variant,
+                        branch=branch,
+                        actor=actor,
+                        serial_number=sn,
+                        status=SerialStatus.IN_STOCK,
+                        reference_type="ADJUSTMENT",
+                        reference_id=op.id,
+                        reference_code=reference_code,
+                        reason=f"{adj_type}: {reason}",
+                    )
+                    serial_numbers_applied.append(ser.serial_number)
+
         mv = StockMovement.objects.create(
             shop=shop,
             operation=op,
@@ -690,7 +966,8 @@ def record_stock_adjustment(shop_id, branch_id, actor, validated_data, raw_heade
             reference_code=reference_code,
             actor=actor,
         )
-        payload_out = serialize_operation_batch_dict(op, [mv])
+        serials_map = {str(vid): serial_numbers_applied} if serial_numbers_applied else None
+        payload_out = serialize_operation_batch_dict(op, [mv], serials_by_variant=serials_map)
         InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out, reference_id=op.id)
         return payload_out, status.HTTP_201_CREATED
 
@@ -700,6 +977,103 @@ def record_stock_adjustment(shop_id, branch_id, actor, validated_data, raw_heade
 # =============================================================================
 
 
+def _link_transfer_serials_locked(shop, transfer, src_branch, item_objects, variant_map, serial_inputs_by_vid):
+    """
+    Validate and persist explicit BranchTransferItemSerial allocations for DRAFT/DISPATCH transfers.
+    `serial_inputs_by_vid` maps variant_id(UUID) -> dict with 'serial_ids' or 'serial_numbers'.
+    Returns dict mapping transfer_item.id -> list[ItemSerialNumber].
+    """
+    BranchTransferItemSerial.objects.filter(transfer=transfer).delete()
+    used_serial_ids = set()
+    resolved_by_item = {}
+    for it in item_objects:
+        v = variant_map[it.variant_id]
+        inp = serial_inputs_by_vid.get(it.variant_id) or {}
+        raw_sids = inp.get("serial_ids")
+        raw_snums = inp.get("serial_numbers")
+        if not v.product.track_serial_numbers:
+            if raw_sids or raw_snums:
+                raise ValidationError(
+                    {"serial_numbers": f"SKU '{v.sku}' does not have track_serial_numbers enabled."}
+                )
+            continue
+        if not raw_sids and not raw_snums:
+            continue
+        serials = _resolve_target_serials_locked(
+            shop,
+            branch=src_branch,
+            variant=v,
+            raw_serial_ids=raw_sids,
+            raw_serial_numbers=raw_snums,
+            allowed_statuses=(SerialStatus.IN_STOCK,),
+        )
+        if len(serials) != it.quantity:
+            raise ValidationError(
+                {
+                    "items": (
+                        f"SKU '{v.sku}' requires {it.quantity} serial number(s), "
+                        f"got {len(serials)}."
+                    )
+                }
+            )
+        for s in serials:
+            if s.id in used_serial_ids:
+                raise ValidationError(
+                    {"items": f"Serial '{s.serial_number}' cannot be assigned twice in one transfer."}
+                )
+            used_serial_ids.add(s.id)
+            BranchTransferItemSerial.objects.create(
+                shop=shop,
+                transfer=transfer,
+                transfer_item=it,
+                serial_item=s,
+                serial_number_snapshot=s.serial_number,
+            )
+        resolved_by_item[it.id] = serials
+    return resolved_by_item
+
+
+def _arrive_transfer_serials_locked(shop, transfer, items, variant_map, arrival_branch, actor, reason):
+    """Transition in-transit TRANSFER serials from RESERVED -> IN_STOCK at `arrival_branch`."""
+    for it in items:
+        v = variant_map[it.variant_id]
+        if not v.product.track_serial_numbers:
+            continue
+        links = list(
+            BranchTransferItemSerial.objects.select_for_update()
+            .filter(transfer=transfer, transfer_item=it)
+            .order_by("serial_item_id")
+        )
+        if len(links) != it.quantity:
+            raise ConflictError(
+                f"Transfer {transfer.transfer_number} is missing serial allocations for SKU '{v.sku}'."
+            )
+        serial_ids = [lnk.serial_item_id for lnk in links]
+        serials = list(
+            ItemSerialNumber.objects.select_for_update()
+            .filter(shop=shop, pk__in=serial_ids)
+            .order_by("id")
+        )
+        if len(serials) != len(serial_ids):
+            raise ConflictError("Some allocated transfer serial records could not be found.")
+        for s in serials:
+            if s.status != SerialStatus.RESERVED or s.reference_type != "TRANSFER" or s.reference_id != transfer.id:
+                raise ConflictError(
+                    f"Serial '{s.serial_number}' is not held by transfer {transfer.transfer_number}."
+                )
+            catalog_services.transition_serial_record_locked(
+                s,
+                target_status=SerialStatus.IN_STOCK,
+                actor=actor,
+                branch=arrival_branch,
+                update_branch=True,
+                reference_type="TRANSFER",
+                reference_id=transfer.id,
+                reference_code=transfer.transfer_number,
+                reason=reason,
+            )
+
+
 def create_transfer(shop_id, actor, validated_data, raw_header_key=None):
     key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
     src_id = _canon_uuid(validated_data["source_branch_id"])
@@ -707,7 +1081,7 @@ def create_transfer(shop_id, actor, validated_data, raw_header_key=None):
     if src_id == dst_id:
         raise ValidationError({"destination_branch_id": "Source and destination branches must be distinct."})
 
-    items = _validate_distinct_items(validated_data.get("items"))
+    items = _validate_distinct_items_with_serials(validated_data.get("items"))
     notes = (validated_data.get("notes") or "").strip()
     canonical_payload = {
         "source_branch_id": src_id,
@@ -759,6 +1133,13 @@ def create_transfer(shop_id, actor, validated_data, raw_header_key=None):
             )
             for i in items
         ]
+        serial_inputs = {
+            uuid.UUID(i["variant_id"]): i for i in items if i.get("serial_ids") or i.get("serial_numbers")
+        }
+        _link_transfer_serials_locked(shop, transfer, src_branch, created_items, variant_map, serial_inputs)
+        created_items = list(
+            transfer.items.select_related("variant__product").prefetch_related("serial_links").order_by("variant__sku")
+        )
         payload_out = serialize_transfer_dict(transfer, items=created_items)
         InventoryOperation.objects.create(
             shop=shop,
@@ -794,7 +1175,7 @@ def _preread_transfer_scope(shop, transfer_id):
 def edit_transfer(shop_id, transfer_id, actor, validated_data, raw_header_key=None):
     key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
     raw_items = validated_data.get("items")
-    items = _validate_distinct_items(raw_items) if raw_items is not None else None
+    items = _validate_distinct_items_with_serials(raw_items) if raw_items is not None else None
     notes = (validated_data["notes"] or "").strip() if "notes" in validated_data else None
     canon_payload = {}
     if items is not None:
@@ -844,8 +1225,9 @@ def edit_transfer(shop_id, transfer_id, actor, validated_data, raw_header_key=No
                 v = variant_map[uuid.UUID(i["variant_id"])]
                 if not v.is_active or v.product.status != ProductStatus.ACTIVE:
                     raise ValidationError({"items": f"SKU '{v.sku}' must be active on an ACTIVE product."})
+            BranchTransferItemSerial.objects.filter(transfer=transfer).delete()
             BranchTransferItem.objects.filter(transfer=transfer).delete()
-            new_items = [
+            created_items = [
                 BranchTransferItem.objects.create(
                     transfer=transfer,
                     variant=variant_map[uuid.UUID(i["variant_id"])],
@@ -853,9 +1235,14 @@ def edit_transfer(shop_id, transfer_id, actor, validated_data, raw_header_key=No
                 )
                 for i in items
             ]
-        else:
-            new_items = list(transfer.items.select_related("variant__product").order_by("variant__sku"))
+            serial_inputs = {
+                uuid.UUID(i["variant_id"]): i for i in items if i.get("serial_ids") or i.get("serial_numbers")
+            }
+            _link_transfer_serials_locked(shop, transfer, src_branch, created_items, variant_map, serial_inputs)
 
+        new_items = list(
+            transfer.items.select_related("variant__product").prefetch_related("serial_links").order_by("variant__sku")
+        )
         payload_out = serialize_transfer_dict(transfer, items=new_items)
         InventoryOperation.objects.create(
             shop=shop,
@@ -929,6 +1316,34 @@ def cancel_transfer(shop_id, transfer_id, actor, validated_data, raw_header_key=
 def dispatch_transfer(shop_id, transfer_id, actor, validated_data=None, raw_header_key=None):
     validated_data = validated_data or {}
     key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    raw_override_items = validated_data.get("items") or []
+    override_by_vid = {}
+    canon_payload = {}
+    if raw_override_items:
+        seen_ovr_vids = set()
+        seen_snums = set()
+        seen_sids = set()
+        canon_ovr = []
+        for entry in raw_override_items:
+            vid = _canon_uuid(entry["variant_id"])
+            if vid in seen_ovr_vids:
+                raise ValidationError({"items": f"Duplicate variant_id '{vid}' in dispatch serials."})
+            seen_ovr_vids.add(vid)
+            raw_sids = entry.get("serial_ids") or []
+            raw_snums = entry.get("serial_numbers") or []
+            if raw_sids and raw_snums:
+                raise ValidationError({"items": "Specify either serial_ids or serial_numbers per item, not both."})
+            rec = {"variant_id": vid}
+            if raw_sids:
+                rec["serial_ids"] = _normalize_serial_id_inputs(raw_sids, seen_global=seen_sids)
+            elif raw_snums:
+                rec["serial_numbers"] = _normalize_serial_number_inputs(raw_snums, seen_global=seen_snums)
+            else:
+                raise ValidationError({"items": "Provide serial_ids or serial_numbers when specifying dispatch items."})
+            override_by_vid[uuid.UUID(vid)] = rec
+            canon_ovr.append(rec)
+        canon_ovr.sort(key=lambda x: x["variant_id"])
+        canon_payload["items"] = canon_ovr
 
     with transaction.atomic():
         _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
@@ -942,14 +1357,19 @@ def dispatch_transfer(shop_id, transfer_id, actor, validated_data=None, raw_head
         _assert_branch_manager(caller_org_mem, caller_shop_mem, src_branch)
 
         req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
-            shop, OperationType.TRANSFER_DISPATCH, transfer_id, key, {}
+            shop, OperationType.TRANSFER_DISPATCH, transfer_id, key, canon_payload
         )
         if is_replay:
             return replay_payload, replay_status
 
         variant_map = _lock_products_and_variants(shop, item_vids)
         transfer = BranchTransfer.objects.select_for_update().get(shop=shop, pk=transfer_id)
-        items = list(BranchTransferItem.objects.select_for_update().filter(transfer=transfer).order_by("id"))
+        items = list(
+            BranchTransferItem.objects.select_for_update()
+            .filter(transfer=transfer)
+            .prefetch_related("serial_links")
+            .order_by("id")
+        )
 
         if transfer.status != TransferStatus.DRAFT:
             raise ConflictError(f"Cannot dispatch transfer in '{transfer.status}' status.")
@@ -961,6 +1381,10 @@ def dispatch_transfer(shop_id, transfer_id, actor, validated_data=None, raw_head
             if not v.is_active or v.product.status != ProductStatus.ACTIVE:
                 raise ValidationError(f"Cannot dispatch inactive variant or non-ACTIVE product '{v.sku}'.")
 
+        for extra_vid in override_by_vid:
+            if extra_vid not in {it.variant_id for it in items}:
+                raise ValidationError({"items": f"Variant '{extra_vid}' is not part of this transfer."})
+
         inv_map = _lock_and_ensure_branch_inventories(
             shop, [(src_branch.id, it.variant_id) for it in items], create_missing=False
         )
@@ -971,6 +1395,75 @@ def dispatch_transfer(shop_id, transfer_id, actor, validated_data=None, raw_head
                 raise ValidationError(
                     {"items": f"Insufficient available stock for SKU '{variant_map[it.variant_id].sku}' ({avail} < {it.quantity})."}
                 )
+
+        # Resolve and validate serials for any serial-tracked transfer items BEFORE mutating stock
+        serials_to_dispatch = {}
+        seen_dispatch_serial_ids = set()
+        for it in items:
+            v = variant_map[it.variant_id]
+            ovr = override_by_vid.get(it.variant_id)
+            if not v.product.track_serial_numbers:
+                if ovr:
+                    raise ValidationError(
+                        {"serial_numbers": f"SKU '{v.sku}' does not have track_serial_numbers enabled."}
+                    )
+                continue
+
+            if ovr:
+                resolved = _resolve_target_serials_locked(
+                    shop,
+                    branch=src_branch,
+                    variant=v,
+                    raw_serial_ids=ovr.get("serial_ids"),
+                    raw_serial_numbers=ovr.get("serial_numbers"),
+                    allowed_statuses=(SerialStatus.IN_STOCK,),
+                )
+            else:
+                links = list(it.serial_links.all())
+                if not links:
+                    raise ValidationError(
+                        {
+                            "items": (
+                                f"Serial-tracked SKU '{v.sku}' requires {it.quantity} exact IN_STOCK serial "
+                                f"number(s) at branch '{src_branch.code}' to dispatch."
+                            )
+                        }
+                    )
+                resolved = _resolve_target_serials_locked(
+                    shop,
+                    branch=src_branch,
+                    variant=v,
+                    raw_serial_ids=[lnk.serial_item_id for lnk in links],
+                    allowed_statuses=(SerialStatus.IN_STOCK,),
+                )
+
+            if len(resolved) != it.quantity:
+                raise ValidationError(
+                    {
+                        "items": (
+                            f"SKU '{v.sku}' transfer quantity is {it.quantity}, but {len(resolved)} serial(s) were selected."
+                        )
+                    }
+                )
+            for s in resolved:
+                if s.id in seen_dispatch_serial_ids:
+                    raise ValidationError(
+                        {"items": f"Serial '{s.serial_number}' cannot appear twice in one transfer."}
+                    )
+                seen_dispatch_serial_ids.add(s.id)
+            serials_to_dispatch[it.id] = (it, resolved)
+
+        if override_by_vid:
+            for it_id, (it, resolved) in serials_to_dispatch.items():
+                BranchTransferItemSerial.objects.filter(transfer=transfer, transfer_item=it).delete()
+                for s in resolved:
+                    BranchTransferItemSerial.objects.create(
+                        shop=shop,
+                        transfer=transfer,
+                        transfer_item=it,
+                        serial_item=s,
+                        serial_number_snapshot=s.serial_number,
+                    )
 
         op = InventoryOperation.objects.create(
             shop=shop,
@@ -990,6 +1483,21 @@ def dispatch_transfer(shop_id, transfer_id, actor, validated_data=None, raw_head
             after = before - it.quantity
             inv.on_hand = after
             inv.save(update_fields=["on_hand", "updated_at"])
+
+            if it.id in serials_to_dispatch:
+                _, resolved = serials_to_dispatch[it.id]
+                for s in resolved:
+                    catalog_services.transition_serial_record_locked(
+                        s,
+                        target_status=SerialStatus.RESERVED,
+                        actor=actor,
+                        branch=None,
+                        update_branch=True,
+                        reference_type="TRANSFER",
+                        reference_id=transfer.id,
+                        reference_code=transfer.transfer_number,
+                        reason=f"Transfer {transfer.transfer_number} dispatched to {dst_branch.code}",
+                    )
 
             StockMovement.objects.create(
                 shop=shop,
@@ -1013,6 +1521,9 @@ def dispatch_transfer(shop_id, transfer_id, actor, validated_data=None, raw_head
         transfer.dispatched_at = timezone.now()
         transfer.save(update_fields=["status", "dispatched_by", "dispatched_at", "updated_at"])
 
+        items = list(
+            transfer.items.select_related("variant__product").prefetch_related("serial_links").order_by("variant__sku")
+        )
         payload_out = serialize_transfer_dict(transfer, items=items)
         InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
         return payload_out, status.HTTP_200_OK
@@ -1054,6 +1565,15 @@ def receive_transfer(shop_id, transfer_id, actor, validated_data=None, raw_heade
 
         inv_map = _lock_and_ensure_branch_inventories(
             shop, [(dst_branch.id, it.variant_id) for it in items], create_missing=True
+        )
+        _arrive_transfer_serials_locked(
+            shop,
+            transfer,
+            items,
+            variant_map,
+            dst_branch,
+            actor,
+            f"Transfer {transfer.transfer_number} received at {dst_branch.code}",
         )
         op = InventoryOperation.objects.create(
             shop=shop,
@@ -1097,6 +1617,9 @@ def receive_transfer(shop_id, transfer_id, actor, validated_data=None, raw_heade
         transfer.received_at = timezone.now()
         transfer.save(update_fields=["status", "received_branch", "received_by", "received_at", "updated_at"])
 
+        items = list(
+            transfer.items.select_related("variant__product").prefetch_related("serial_links").order_by("variant__sku")
+        )
         payload_out = serialize_transfer_dict(transfer, items=items)
         InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
         return payload_out, status.HTTP_200_OK
@@ -1137,6 +1660,15 @@ def return_dispatched_transfer(shop_id, transfer_id, actor, validated_data, raw_
 
         inv_map = _lock_and_ensure_branch_inventories(
             shop, [(src_branch.id, it.variant_id) for it in items], create_missing=True
+        )
+        _arrive_transfer_serials_locked(
+            shop,
+            transfer,
+            items,
+            variant_map,
+            src_branch,
+            actor,
+            f"Returned transfer {transfer.transfer_number} to source {src_branch.code}: {reason}",
         )
         op = InventoryOperation.objects.create(
             shop=shop,
@@ -1181,6 +1713,9 @@ def return_dispatched_transfer(shop_id, transfer_id, actor, validated_data, raw_
         transfer.returned_at = timezone.now()
         transfer.save(update_fields=["status", "recovery_reason", "returned_by", "returned_at", "updated_at"])
 
+        items = list(
+            transfer.items.select_related("variant__product").prefetch_related("serial_links").order_by("variant__sku")
+        )
         payload_out = serialize_transfer_dict(transfer, items=items)
         InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
         return payload_out, status.HTTP_200_OK
@@ -1223,6 +1758,15 @@ def redirect_dispatched_transfer(shop_id, transfer_id, actor, validated_data, ra
 
         inv_map = _lock_and_ensure_branch_inventories(
             shop, [(target_branch.id, it.variant_id) for it in items], create_missing=True
+        )
+        _arrive_transfer_serials_locked(
+            shop,
+            transfer,
+            items,
+            variant_map,
+            target_branch,
+            actor,
+            f"Redirected transfer {transfer.transfer_number} to {target_branch.code}: {reason}",
         )
         op = InventoryOperation.objects.create(
             shop=shop,
@@ -1277,6 +1821,9 @@ def redirect_dispatched_transfer(shop_id, transfer_id, actor, validated_data, ra
             ]
         )
 
+        items = list(
+            transfer.items.select_related("variant__product").prefetch_related("serial_links").order_by("variant__sku")
+        )
         payload_out = serialize_transfer_dict(transfer, items=items)
         InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
         return payload_out, status.HTTP_200_OK
@@ -1364,6 +1911,53 @@ def reverse_stock_movement(shop_id, movement_id, actor, validated_data, raw_head
                 }
             )
 
+        serials_to_retire = []
+        if variant.product.track_serial_numbers:
+            if target_mv.quantity_delta < 0:
+                raise ValidationError(
+                    {
+                        "movement_id": (
+                            "Outflow adjustments on serial-tracked SKUs retire specific serial numbers "
+                            "and cannot be silently restored via movement reversal."
+                        )
+                    }
+                )
+            minted_ids = list(
+                ItemSerialEvent.objects.filter(
+                    shop=shop,
+                    serial_item__variant=variant,
+                    from_status="",
+                    reference_id=target_mv.operation_id,
+                ).values_list("serial_item_id", flat=True)
+            )
+            if minted_ids:
+                serials_to_retire = list(
+                    ItemSerialNumber.objects.select_for_update()
+                    .filter(shop=shop, variant=variant, pk__in=minted_ids)
+                    .order_by("id")
+                )
+            else:
+                serials_to_retire = list(
+                    ItemSerialNumber.objects.select_for_update()
+                    .filter(shop=shop, variant=variant, reference_id=target_mv.operation_id)
+                    .order_by("id")
+                )
+            eligible = [
+                s
+                for s in serials_to_retire
+                if s.branch_id == branch.id and s.status == SerialStatus.IN_STOCK
+            ]
+            if len(eligible) < abs(rev_delta):
+                raise ValidationError(
+                    {
+                        "movement_id": (
+                            f"Cannot reverse receipt/adjustment for SKU '{variant.sku}': "
+                            f"only {len(eligible)} of {abs(rev_delta)} linked serials remain IN_STOCK at branch {branch.code}."
+                        )
+                    }
+                )
+            serials_to_retire = eligible[: abs(rev_delta)]
+
         inv.on_hand = after
         inv.save(update_fields=["on_hand", "updated_at"])
 
@@ -1381,6 +1975,19 @@ def reverse_stock_movement(shop_id, movement_id, actor, validated_data, raw_head
             reason=reason,
             actor=actor,
         )
+        retired_serial_numbers = []
+        for s in serials_to_retire:
+            catalog_services.transition_serial_record_locked(
+                s,
+                target_status=SerialStatus.DAMAGED,
+                actor=actor,
+                reference_type="MOVEMENT_REVERSAL",
+                reference_id=op.id,
+                reference_code=target_mv.reference_code,
+                reason=f"Movement reversal: {reason}",
+            )
+            retired_serial_numbers.append(s.serial_number)
+
         rev_mv = StockMovement.objects.create(
             shop=shop,
             operation=op,
@@ -1398,7 +2005,8 @@ def reverse_stock_movement(shop_id, movement_id, actor, validated_data, raw_head
             reference_code=target_mv.reference_code,
             actor=actor,
         )
-        payload_out = serialize_operation_batch_dict(op, [rev_mv])
+        serials_map = {str(variant.id): retired_serial_numbers} if retired_serial_numbers else None
+        payload_out = serialize_operation_batch_dict(op, [rev_mv], serials_by_variant=serials_map)
         InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
         return payload_out, status.HTTP_201_CREATED
 
@@ -1411,11 +2019,13 @@ def record_sale_deduction(
     raw_header_key=None,
     reference_type="POS_SALE",
     reference_id=None,
+    serial_ids_by_variant=None,
+    from_reserved_for_pos: bool = False,
 ):
     """
     Atomically deduct branch stock for a completed POS counter sale.
     Validates branch POS operator permission, branch & product active status,
-    idempotency replay/conflict, and sufficient available inventory.
+    idempotency replay/conflict, and sufficient available/reserved inventory.
     """
     key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
     items = _validate_distinct_items(validated_data.get("items"))
@@ -1434,6 +2044,12 @@ def record_sale_deduction(
         "reference_type": norm_ref_type,
         "reference_id": str(norm_ref_id) if norm_ref_id is not None else None,
     }
+    if serial_ids_by_variant:
+        canonical_payload["serial_ids_by_variant"] = {
+            str(k): sorted(str(x) for x in v) for k, v in sorted(serial_ids_by_variant.items())
+        }
+    if from_reserved_for_pos:
+        canonical_payload["from_reserved_for_pos"] = True
 
     with transaction.atomic():
         _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
@@ -1464,20 +2080,70 @@ def record_sale_deduction(
         inv_map = _lock_and_ensure_branch_inventories(
             shop, [(branch.id, uuid.UUID(i["variant_id"])) for i in items], create_missing=False
         )
+        serials_locked_by_vid = {}
         for i in items:
-            vid = uuid.UUID(i["variant_id"])
+            vid_str = i["variant_id"]
+            vid = uuid.UUID(vid_str)
+            qty = i["quantity"]
             v = variant_map[vid]
             inv = inv_map.get((branch.id, vid))
-            avail = inv.available if inv else 0
-            if avail < i["quantity"]:
-                raise ValidationError(
-                    {
-                        "items": (
-                            f"Insufficient available stock for SKU '{v.sku}' at branch {branch.code}: "
-                            f"requested {i['quantity']}, available {avail}."
+            req_sids = (serial_ids_by_variant or {}).get(vid_str)
+            if v.product.track_serial_numbers:
+                if from_reserved_for_pos:
+                    if inv is None or inv.reserved < qty or inv.on_hand < qty:
+                        raise ValidationError(
+                            {
+                                "items": (
+                                    f"Insufficient reserved stock for SKU '{v.sku}' at branch {branch.code}: "
+                                    f"requested {qty}, reserved {inv.reserved if inv else 0}."
+                                )
+                            }
                         )
-                    }
+                else:
+                    avail = inv.available if inv else 0
+                    if avail < qty:
+                        raise ValidationError(
+                            {
+                                "items": (
+                                    f"Insufficient available stock for SKU '{v.sku}' at branch {branch.code}: "
+                                    f"requested {qty}, available {avail}."
+                                )
+                            }
+                        )
+                if not req_sids or len(req_sids) != qty:
+                    raise ValidationError(
+                        {
+                            "items": (
+                                f"Serial-tracked SKU '{v.sku}' requires {qty} exact serial number(s)."
+                            )
+                        }
+                    )
+                allowed_st = (SerialStatus.RESERVED,) if from_reserved_for_pos else (SerialStatus.IN_STOCK,)
+                resolved = _resolve_target_serials_locked(
+                    shop,
+                    branch=branch,
+                    variant=v,
+                    raw_serial_ids=req_sids,
+                    allowed_statuses=allowed_st,
+                    reference_type=("POS_SALE" if from_reserved_for_pos else None),
+                    reference_id=(norm_ref_id if from_reserved_for_pos else None),
                 )
+                serials_locked_by_vid[vid_str] = resolved
+            else:
+                if req_sids:
+                    raise ValidationError(
+                        {"items": f"Non-serialized SKU '{v.sku}' cannot include serial numbers."}
+                    )
+                avail = inv.available if inv else 0
+                if avail < qty:
+                    raise ValidationError(
+                        {
+                            "items": (
+                                f"Insufficient available stock for SKU '{v.sku}' at branch {branch.code}: "
+                                f"requested {qty}, available {avail}."
+                            )
+                        }
+                    )
 
         op = InventoryOperation(
             shop=shop,
@@ -1497,14 +2163,35 @@ def record_sale_deduction(
 
         final_reason = reason or f"POS sale deduction {reference_code}".strip()
         created_movements = []
+        serial_nums_out = {}
         for i in items:
-            vid = uuid.UUID(i["variant_id"])
+            vid_str = i["variant_id"]
+            vid = uuid.UUID(vid_str)
             qty = i["quantity"]
             inv = inv_map[(branch.id, vid)]
             before = inv.on_hand
             after = before - qty
             inv.on_hand = after
-            inv.save(update_fields=["on_hand", "updated_at"])
+            update_flds = ["on_hand", "updated_at"]
+            if variant_map[vid].product.track_serial_numbers and from_reserved_for_pos:
+                inv.reserved -= qty
+                update_flds.append("reserved")
+            inv.save(update_fields=update_flds)
+
+            if vid_str in serials_locked_by_vid:
+                sn_list = []
+                for ser in serials_locked_by_vid[vid_str]:
+                    catalog_services.transition_serial_record_locked(
+                        ser,
+                        target_status=SerialStatus.SOLD,
+                        actor=actor,
+                        reference_type=norm_ref_type,
+                        reference_id=norm_ref_id or op_id,
+                        reference_code=reference_code,
+                        reason=final_reason,
+                    )
+                    sn_list.append(ser.serial_number)
+                serial_nums_out[vid_str] = sn_list
 
             mv = StockMovement.objects.create(
                 shop=shop,
@@ -1524,7 +2211,9 @@ def record_sale_deduction(
             )
             created_movements.append(mv)
 
-        payload_out = serialize_operation_batch_dict(op, created_movements)
+        payload_out = serialize_operation_batch_dict(
+            op, created_movements, serials_by_variant=serial_nums_out or None
+        )
         InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
         return payload_out, status.HTTP_201_CREATED
 
@@ -1537,9 +2226,10 @@ def record_customer_return(
     raw_header_key=None,
     reference_type="POS_RETURN",
     reference_id=None,
+    serial_ids_by_variant=None,
 ):
     """
-    Atomically restock sellable returned units for a completed POS customer return.
+    Atomically restock sellable returned units for a completed POS or marketplace customer return.
     Requires Branch Manager+ permission, ACTIVE shop and branch, ACTIVE product/variant,
     and valid idempotency before modifying BranchInventory and StockMovement.
     """
@@ -1560,11 +2250,15 @@ def record_customer_return(
         "reference_type": norm_ref_type,
         "reference_id": str(norm_ref_id) if norm_ref_id is not None else None,
     }
+    if serial_ids_by_variant:
+        canonical_payload["serial_ids_by_variant"] = {
+            str(k): sorted(str(x) for x in v) for k, v in sorted(serial_ids_by_variant.items())
+        }
 
     with transaction.atomic():
         _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
         if shop.status != ShopStatus.ACTIVE:
-            raise ValidationError({"shop": "POS customer return restocks require an ACTIVE shop."})
+            raise ValidationError({"shop": "Customer return restocks require an ACTIVE shop."})
 
         branch_map = _lock_branches_and_assignments(shop, [branch_id])
         branch = branch_map[uuid.UUID(str(branch_id))]
@@ -1577,7 +2271,7 @@ def record_customer_return(
             return replay_payload, replay_status
 
         if branch.status != BranchStatus.ACTIVE:
-            raise ValidationError({"branch": "POS customer return restocks require an ACTIVE branch."})
+            raise ValidationError({"branch": "Customer return restocks require an ACTIVE branch."})
 
         variant_map = _lock_products_and_variants(shop, [i["variant_id"] for i in items])
         for i in items:
@@ -1596,6 +2290,42 @@ def record_customer_return(
             shop, [(branch.id, uuid.UUID(i["variant_id"])) for i in items], create_missing=True
         )
 
+        serials_locked_by_vid = {}
+        for i in items:
+            vid_str = i["variant_id"]
+            vid = uuid.UUID(vid_str)
+            qty = i["quantity"]
+            v = variant_map[vid]
+            req_sids = (serial_ids_by_variant or {}).get(vid_str)
+            if v.product.track_serial_numbers:
+                if not req_sids or len(req_sids) != qty:
+                    raise ValidationError(
+                        {"items": f"Serial-tracked SKU '{v.sku}' requires {qty} exact RETURNED serial ID(s) to restock."}
+                    )
+                resolved = _resolve_target_serials_locked(
+                    shop,
+                    branch=branch,
+                    require_branch_match=False,
+                    variant=v,
+                    raw_serial_ids=req_sids,
+                    allowed_statuses=(SerialStatus.RETURNED,),
+                )
+                for ser in resolved:
+                    if ser.branch_id is not None and ser.branch_id != branch.id:
+                        raise ValidationError(
+                            {
+                                "items": (
+                                    f"Returned serial '{ser.serial_number}' belongs to branch '{ser.branch.code}', "
+                                    f"not '{branch.code}'."
+                                )
+                            }
+                        )
+                serials_locked_by_vid[vid_str] = resolved
+            elif req_sids:
+                raise ValidationError(
+                    {"items": f"Non-serialized SKU '{v.sku}' cannot include serial numbers."}
+                )
+
         op = InventoryOperation(
             shop=shop,
             branch=branch,
@@ -1612,16 +2342,35 @@ def record_customer_return(
         op_id = op.id
         op.save()
 
-        final_reason = reason or f"POS customer return restock {reference_code}".strip()
+        final_reason = reason or f"Customer return restock {reference_code}".strip()
         created_movements = []
+        serial_nums_out = {}
         for i in items:
-            vid = uuid.UUID(i["variant_id"])
+            vid_str = i["variant_id"]
+            vid = uuid.UUID(vid_str)
             qty = i["quantity"]
             inv = inv_map[(branch.id, vid)]
             before = inv.on_hand
             after = before + qty
             inv.on_hand = after
             inv.save(update_fields=["on_hand", "updated_at"])
+
+            if vid_str in serials_locked_by_vid:
+                sn_list = []
+                for ser in serials_locked_by_vid[vid_str]:
+                    catalog_services.transition_serial_record_locked(
+                        ser,
+                        target_status=SerialStatus.IN_STOCK,
+                        actor=actor,
+                        branch=branch,
+                        update_branch=(ser.branch_id != branch.id),
+                        reference_type=norm_ref_type,
+                        reference_id=norm_ref_id or op_id,
+                        reference_code=reference_code,
+                        reason=final_reason,
+                    )
+                    sn_list.append(ser.serial_number)
+                serial_nums_out[vid_str] = sn_list
 
             mv = StockMovement.objects.create(
                 shop=shop,
@@ -1641,7 +2390,9 @@ def record_customer_return(
             )
             created_movements.append(mv)
 
-        payload_out = serialize_operation_batch_dict(op, created_movements)
+        payload_out = serialize_operation_batch_dict(
+            op, created_movements, serials_by_variant=serial_nums_out or None
+        )
         InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
         return payload_out, status.HTTP_201_CREATED
 
@@ -1803,6 +2554,7 @@ def _execute_marketplace_inventory_op(
     reference_code="",
     reason="",
     expected_reserved_map=None,
+    serial_ids_by_pair=None,
 ):
     """
     Shared atomic helper for marketplace reserve, release, and fulfill operations.
@@ -1876,47 +2628,167 @@ def _execute_marketplace_inventory_op(
 
         created_movements = []
         final_reason = reason or f"Marketplace {action_slug} for order {reference_code or shop_order_uuid}"
+        op_serials_by_pair = {}
+        op_serial_nums_by_vid = {}
 
         for it in cleaned_items:
             bid = it["branch_id"]
             vid = it["variant_id"]
             qty = it["quantity"]
             inv = inv_map.get((bid, vid))
+            variant_obj = variant_map[vid]
+            explicit_sids = (serial_ids_by_pair or {}).get((bid, vid))
 
             if op_type == OperationType.MKT_ORDER_RESERVE:
                 avail = inv.available if inv is not None else 0
                 if avail < qty:
-                    variant_obj = variant_map[vid]
                     raise ConflictError(
                         f"Insufficient available stock for SKU '{variant_obj.sku}' "
                         f"(requested {qty}, available {avail})."
                     )
+                selected_serials = []
+                if variant_obj.product.track_serial_numbers:
+                    if explicit_sids:
+                        if len(explicit_sids) != qty:
+                            raise ConflictError(
+                                f"Serial reservation mismatch for SKU '{variant_obj.sku}'."
+                            )
+                        selected_serials = list(
+                            ItemSerialNumber.objects.select_for_update()
+                            .filter(
+                                shop=shop,
+                                branch_id=bid,
+                                variant_id=vid,
+                                status=SerialStatus.IN_STOCK,
+                                pk__in=explicit_sids,
+                            )
+                            .order_by("id")
+                        )
+                    else:
+                        selected_serials = list(
+                            ItemSerialNumber.objects.select_for_update()
+                            .filter(
+                                shop=shop,
+                                branch_id=bid,
+                                variant_id=vid,
+                                status=SerialStatus.IN_STOCK,
+                            )
+                            .order_by("id")[:qty]
+                        )
+                    if len(selected_serials) != qty:
+                        raise ConflictError(
+                            f"Insufficient available IN_STOCK serial numbers for SKU '{variant_obj.sku}' "
+                            f"(requested {qty}, available {len(selected_serials)})."
+                        )
+
                 inv.reserved += qty
                 inv.save(update_fields=["reserved", "updated_at"])
+                for ser in selected_serials:
+                    catalog_services.transition_serial_record_locked(
+                        ser,
+                        target_status=SerialStatus.RESERVED,
+                        actor=actor,
+                        reference_type="SHOP_ORDER",
+                        reference_id=shop_order_uuid,
+                        reference_code=reference_code or "",
+                        reason=final_reason,
+                    )
+                if selected_serials:
+                    op_serials_by_pair[f"{bid}:{vid}"] = [
+                        {"id": str(s.id), "serial_number": s.serial_number} for s in selected_serials
+                    ]
 
             elif op_type == OperationType.MKT_ORDER_RELEASE:
                 if inv is None or inv.reserved < qty:
                     raise InventoryIntegrityError(
                         "Cannot release more stock than currently reserved in BranchInventory."
                     )
+                selected_serials = []
+                if variant_obj.product.track_serial_numbers:
+                    qs = ItemSerialNumber.objects.select_for_update().filter(
+                        shop=shop,
+                        branch_id=bid,
+                        variant_id=vid,
+                        status=SerialStatus.RESERVED,
+                        reference_type="SHOP_ORDER",
+                        reference_id=shop_order_uuid,
+                    )
+                    if explicit_sids:
+                        qs = qs.filter(pk__in=explicit_sids)
+                    selected_serials = list(qs.order_by("id"))
+                    if len(selected_serials) != qty:
+                        raise InventoryIntegrityError(
+                            f"Cannot release reserved serials for SKU '{variant_obj.sku}': "
+                            f"expected {qty}, found {len(selected_serials)}."
+                        )
+
                 inv.reserved -= qty
                 inv.save(update_fields=["reserved", "updated_at"])
+                for ser in selected_serials:
+                    catalog_services.transition_serial_record_locked(
+                        ser,
+                        target_status=SerialStatus.IN_STOCK,
+                        actor=actor,
+                        reference_type="",
+                        reference_id=None,
+                        reference_code="",
+                        reason=final_reason,
+                    )
+                if selected_serials:
+                    op_serials_by_pair[f"{bid}:{vid}"] = [
+                        {"id": str(s.id), "serial_number": s.serial_number} for s in selected_serials
+                    ]
 
             elif op_type == OperationType.MKT_ORDER_FULFILL:
                 if inv is None or inv.reserved < qty or inv.on_hand < qty:
                     raise InventoryIntegrityError(
                         "Insufficient reserved or on-hand stock for marketplace order fulfillment."
                     )
+                selected_serials = []
+                if variant_obj.product.track_serial_numbers:
+                    qs = ItemSerialNumber.objects.select_for_update().filter(
+                        shop=shop,
+                        branch_id=bid,
+                        variant_id=vid,
+                        status=SerialStatus.RESERVED,
+                        reference_type="SHOP_ORDER",
+                        reference_id=shop_order_uuid,
+                    )
+                    if explicit_sids:
+                        qs = qs.filter(pk__in=explicit_sids)
+                    selected_serials = list(qs.order_by("id"))
+                    if len(selected_serials) != qty:
+                        raise ConflictError(
+                            f"Assigned serial count mismatch for SKU '{variant_obj.sku}' "
+                            f"(expected {qty}, reserved/assigned {len(selected_serials)})."
+                        )
+
                 before_on_hand = inv.on_hand
                 inv.reserved -= qty
                 inv.on_hand = before_on_hand - qty
                 inv.save(update_fields=["reserved", "on_hand", "updated_at"])
 
+                for ser in selected_serials:
+                    catalog_services.transition_serial_record_locked(
+                        ser,
+                        target_status=SerialStatus.SOLD,
+                        actor=actor,
+                        reference_type="SHOP_ORDER",
+                        reference_id=shop_order_uuid,
+                        reference_code=reference_code or "",
+                        reason=final_reason,
+                    )
+                if selected_serials:
+                    op_serials_by_pair[f"{bid}:{vid}"] = [
+                        {"id": str(s.id), "serial_number": s.serial_number} for s in selected_serials
+                    ]
+                    op_serial_nums_by_vid[str(vid)] = [s.serial_number for s in selected_serials]
+
                 mv = StockMovement.objects.create(
                     shop=shop,
                     operation=op,
                     branch_id=bid,
-                    variant=variant_map[vid],
+                    variant=variant_obj,
                     movement_type=MovementType.ONLINE_ORDER_OUT,
                     quantity_delta=-qty,
                     before_on_hand=before_on_hand,
@@ -1930,7 +2802,11 @@ def _execute_marketplace_inventory_op(
                 )
                 created_movements.append(mv)
 
-        payload_out = serialize_operation_batch_dict(op, created_movements)
+        payload_out = serialize_operation_batch_dict(
+            op, created_movements, serials_by_variant=op_serial_nums_by_vid or None
+        )
+        if op_serials_by_pair:
+            payload_out["serials_by_pair"] = op_serials_by_pair
         InventoryOperation.objects.filter(pk=op.pk).update(response_payload=payload_out)
         return payload_out, status_code
 
@@ -1944,6 +2820,7 @@ def reserve_marketplace_order_stock(
     reference_code="",
     reason="",
     expected_reserved_map=None,
+    serial_ids_by_pair=None,
 ):
     """Reserve BranchInventory.reserved atomically at marketplace checkout."""
     return _execute_marketplace_inventory_op(
@@ -1955,6 +2832,7 @@ def reserve_marketplace_order_stock(
         reference_code=reference_code,
         reason=reason,
         expected_reserved_map=expected_reserved_map,
+        serial_ids_by_pair=serial_ids_by_pair,
     )
 
 
@@ -1967,6 +2845,7 @@ def release_marketplace_order_stock(
     reference_code="",
     reason="",
     expected_reserved_map=None,
+    serial_ids_by_pair=None,
 ):
     """Release reserved stock atomically on buyer or seller cancellation."""
     return _execute_marketplace_inventory_op(
@@ -1978,6 +2857,7 @@ def release_marketplace_order_stock(
         reference_code=reference_code,
         reason=reason,
         expected_reserved_map=expected_reserved_map,
+        serial_ids_by_pair=serial_ids_by_pair,
     )
 
 
@@ -1990,6 +2870,7 @@ def fulfill_marketplace_order_stock(
     reference_code="",
     reason="",
     expected_reserved_map=None,
+    serial_ids_by_pair=None,
 ):
     """Deduct reserved & on_hand and emit ONLINE_ORDER_OUT StockMovement on dispatch/handover."""
     return _execute_marketplace_inventory_op(
@@ -2001,5 +2882,734 @@ def fulfill_marketplace_order_stock(
         reference_code=reference_code,
         reason=reason,
         expected_reserved_map=expected_reserved_map,
+        serial_ids_by_pair=serial_ids_by_pair,
     )
+
+
+# =============================================================================
+# SERIALIZED BRANCH INVENTORY OPERATIONS & RECONCILIATION (PHASE 16C)
+# =============================================================================
+
+
+def _serialize_item_serial_brief(ser: ItemSerialNumber) -> dict:
+    return {
+        "id": str(ser.id),
+        "serial_number": ser.serial_number,
+        "status": ser.status,
+        "product": str(ser.product_id),
+        "variant": str(ser.variant_id) if ser.variant_id else None,
+        "branch": str(ser.branch_id) if ser.branch_id else None,
+        "reference_type": ser.reference_type,
+        "reference_id": str(ser.reference_id) if ser.reference_id else None,
+        "reference_code": ser.reference_code,
+    }
+
+
+def _reconcile_branch_variant_row(shop, branch, variant: ProductVariant, inv: BranchInventory | None) -> dict:
+    on_hand = inv.on_hand if inv else 0
+    reserved = inv.reserved if inv else 0
+    available = inv.available if inv else 0
+    serials_qs = ItemSerialNumber.objects.filter(shop=shop, variant=variant)
+    in_stock_serials = serials_qs.filter(branch=branch, status=SerialStatus.IN_STOCK).count()
+    reserved_serials = serials_qs.filter(branch=branch, status=SerialStatus.RESERVED).count()
+    returned_serials = serials_qs.filter(branch=branch, status=SerialStatus.RETURNED).count()
+    damaged_serials = serials_qs.filter(branch=branch, status=SerialStatus.DAMAGED).count()
+    sold_serials = serials_qs.filter(branch=branch, status=SerialStatus.SOLD).count()
+    tracked_on_hand = in_stock_serials + reserved_serials
+    return {
+        "branch_id": str(branch.id),
+        "branch_code": branch.code,
+        "variant_id": str(variant.id),
+        "sku": variant.sku,
+        "product_id": str(variant.product_id),
+        "product_code": variant.product.product_code,
+        "product_name": variant.product.name,
+        "track_serial_numbers": variant.product.track_serial_numbers,
+        "on_hand": on_hand,
+        "reserved": reserved,
+        "available": available,
+        "in_stock_serials": in_stock_serials,
+        "reserved_serials": reserved_serials,
+        "returned_serials": returned_serials,
+        "damaged_serials": damaged_serials,
+        "sold_serials": sold_serials,
+        "unserialized_on_hand_gap": max(0, on_hand - tracked_on_hand),
+        "is_reconciled": bool(
+            in_stock_serials == available
+            and reserved_serials == reserved
+            and tracked_on_hand == on_hand
+        ),
+    }
+
+
+def get_branch_serial_reconciliation(shop, branch, variant_id=None) -> list[dict]:
+    variants_qs = (
+        ProductVariant.objects.filter(shop=shop, product__track_serial_numbers=True)
+        .select_related("product")
+        .order_by("product__name", "sku", "id")
+    )
+    if variant_id is not None:
+        variants_qs = variants_qs.filter(pk=variant_id)
+    variants = list(variants_qs)
+    inv_map = {
+        inv.variant_id: inv
+        for inv in BranchInventory.objects.filter(shop=shop, branch=branch, variant_id__in=[v.id for v in variants])
+    }
+    return [_reconcile_branch_variant_row(shop, branch, v, inv_map.get(v.id)) for v in variants]
+
+
+def register_branch_serials(shop_id, branch_id, actor, validated_data, raw_header_key=None):
+    """
+    Mint manual or sequential serial numbers (`ITEM-000001`) at `branch` strictly
+    reconciled against existing unserialized `BranchInventory.on_hand` capacity.
+    """
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    vid_str = _canon_uuid(validated_data["variant_id"])
+    raw_snums = validated_data.get("serial_numbers") or []
+    clean_snums = _normalize_serial_number_inputs(raw_snums) if raw_snums else None
+    raw_qty = validated_data.get("quantity")
+
+    if clean_snums is not None:
+        if raw_qty is not None and int(raw_qty) != len(clean_snums):
+            raise ValidationError(
+                {"serial_numbers": f"Provided serial_numbers count ({len(clean_snums)}) must equal quantity ({raw_qty})."}
+            )
+        qty = len(clean_snums)
+    else:
+        if raw_qty is None:
+            raise ValidationError({"quantity": "Provide either quantity or explicit serial_numbers."})
+        qty = int(raw_qty)
+    if qty <= 0:
+        raise ValidationError({"quantity": "Quantity must be a positive integer."})
+
+    notes = (validated_data.get("notes") or "").strip()
+    reason = (validated_data.get("reason") or "Serial registration against branch stock").strip()
+    canonical_payload = {
+        "variant_id": vid_str,
+        "quantity": qty,
+        "notes": notes,
+        "reason": reason,
+    }
+    if clean_snums is not None:
+        canonical_payload["serial_numbers"] = clean_snums
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if shop.status == ShopStatus.SUSPENDED or shop.status == ShopStatus.INACTIVE:
+            raise PermissionDenied("Shop cannot be modified.")
+        branch_map = _lock_branches_and_assignments(shop, [branch_id])
+        branch = branch_map[uuid.UUID(str(branch_id))]
+        _assert_branch_manager(caller_org_mem, caller_shop_mem, branch)
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.SERIAL_REGISTER, branch.id, key, canonical_payload
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        if branch.status != BranchStatus.ACTIVE:
+            raise ValidationError({"branch": "Registering branch serials requires an ACTIVE branch."})
+
+        vid = uuid.UUID(vid_str)
+        variant = _lock_products_and_variants(shop, [vid])[vid]
+        if not variant.product.track_serial_numbers:
+            raise ValidationError(
+                {
+                    "variant_id": (
+                        f"Product '{variant.product.name}' does not have track_serial_numbers enabled."
+                    )
+                }
+            )
+        if not variant.is_active or variant.product.status != ProductStatus.ACTIVE:
+            raise ValidationError(
+                {"variant_id": f"SKU '{variant.sku}' must belong to an ACTIVE product and active variant."}
+            )
+
+        inv_map = _lock_and_ensure_branch_inventories(shop, [(branch.id, vid)], create_missing=False)
+        inv = inv_map.get((branch.id, vid))
+        on_hand = inv.on_hand if inv else 0
+        active_serials_count = (
+            ItemSerialNumber.objects.select_for_update()
+            .filter(
+                shop=shop,
+                branch=branch,
+                variant=variant,
+                status__in=[SerialStatus.IN_STOCK, SerialStatus.RESERVED],
+            )
+            .count()
+        )
+        unserialized_capacity = on_hand - active_serials_count
+        if qty > unserialized_capacity:
+            raise ValidationError(
+                {
+                    "quantity": (
+                        f"Only {max(0, unserialized_capacity)} unserialized on-hand unit(s) remain at branch "
+                        f"'{branch.code}' for SKU '{variant.sku}'. Receive additional stock via inventory receipts first."
+                    )
+                }
+            )
+
+        op = InventoryOperation.objects.create(
+            shop=shop,
+            branch=branch,
+            operation_type=OperationType.SERIAL_REGISTER,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_201_CREATED,
+            reference_type="SERIAL_REGISTER",
+            reference_code=variant.sku,
+            reason=reason,
+            actor=actor,
+        )
+        minted = []
+        for idx in range(qty):
+            sn = clean_snums[idx] if clean_snums else None
+            ser = catalog_services.mint_serial_record_locked(
+                shop=shop,
+                product=variant.product,
+                variant=variant,
+                branch=branch,
+                actor=actor,
+                serial_number=sn,
+                status=SerialStatus.IN_STOCK,
+                reference_type="SERIAL_REGISTER",
+                reference_id=op.id,
+                reference_code=variant.sku,
+                notes=notes,
+                reason=reason,
+            )
+            minted.append(_serialize_item_serial_brief(ser))
+
+        payload_out = {
+            "operation_id": str(op.id),
+            "branch": str(branch.id),
+            "variant": str(variant.id),
+            "registered_count": len(minted),
+            "serials": minted,
+            "reconciliation": _reconcile_branch_variant_row(shop, branch, variant, inv),
+        }
+        InventoryOperation.objects.filter(pk=op.pk).update(
+            reference_id=op.id, response_payload=payload_out
+        )
+        return payload_out, status.HTTP_201_CREATED
+
+
+def _group_serials_by_variant(serials: list[ItemSerialNumber]) -> dict[uuid.UUID, list[ItemSerialNumber]]:
+    grouped = {}
+    for ser in serials:
+        if ser.variant_id is None:
+            raise ValidationError(
+                {"serial_numbers": f"Serial '{ser.serial_number}' is not linked to a ProductVariant."}
+            )
+        grouped.setdefault(ser.variant_id, []).append(ser)
+    return grouped
+
+
+def reserve_branch_serials(shop_id, branch_id, actor, validated_data, raw_header_key=None):
+    """Atomically hold IN_STOCK serials (`IN_STOCK -> RESERVED`) and increment `BranchInventory.reserved`."""
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    raw_vid = validated_data.get("variant_id")
+    raw_sids = validated_data.get("serial_ids") or []
+    raw_snums = validated_data.get("serial_numbers") or []
+    clean_sids = _normalize_serial_id_inputs(raw_sids) if raw_sids else None
+    clean_snums = _normalize_serial_number_inputs(raw_snums) if raw_snums else None
+    ref_type = (validated_data.get("reference_type") or "MANUAL_HOLD").strip().upper()[:32]
+    ref_code = (validated_data.get("reference_code") or "").strip()[:64]
+    reason = (validated_data.get("reason") or "Inventory serial reservation").strip()
+
+    canonical_payload = {
+        "variant_id": _canon_uuid(raw_vid) if raw_vid else None,
+        "reference_type": ref_type,
+        "reference_code": ref_code,
+        "reason": reason,
+    }
+    if clean_sids is not None:
+        canonical_payload["serial_ids"] = sorted(clean_sids)
+    if clean_snums is not None:
+        canonical_payload["serial_numbers"] = sorted(clean_snums)
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if shop.status != ShopStatus.ACTIVE:
+            raise ValidationError({"shop": "Reserving serials requires an ACTIVE shop."})
+        branch_map = _lock_branches_and_assignments(shop, [branch_id])
+        branch = branch_map[uuid.UUID(str(branch_id))]
+        _assert_branch_manager(caller_org_mem, caller_shop_mem, branch)
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.SERIAL_RESERVE, branch.id, key, canonical_payload
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        if branch.status != BranchStatus.ACTIVE:
+            raise ValidationError({"branch": "Reserving serials requires an ACTIVE branch."})
+
+        pre_v = None
+        if raw_vid:
+            pre_v = _lock_products_and_variants(shop, [uuid.UUID(str(raw_vid))])[uuid.UUID(str(raw_vid))]
+        serials = _resolve_target_serials_locked(
+            shop,
+            branch=branch,
+            variant=pre_v,
+            raw_serial_ids=clean_sids,
+            raw_serial_numbers=clean_snums,
+            allowed_statuses=(SerialStatus.IN_STOCK,),
+        )
+        grouped = _group_serials_by_variant(serials)
+        variant_map = _lock_products_and_variants(shop, list(grouped.keys()))
+        inv_map = _lock_and_ensure_branch_inventories(
+            shop, [(branch.id, vid) for vid in grouped], create_missing=False
+        )
+        for vid, v_serials in grouped.items():
+            v = variant_map[vid]
+            inv = inv_map.get((branch.id, vid))
+            avail = inv.available if inv else 0
+            if avail < len(v_serials):
+                raise ConflictError(
+                    f"Insufficient available stock for SKU '{v.sku}' ({avail} < {len(v_serials)})."
+                )
+
+        op = InventoryOperation.objects.create(
+            shop=shop,
+            branch=branch,
+            operation_type=OperationType.SERIAL_RESERVE,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_200_OK,
+            reference_type=ref_type,
+            reference_code=ref_code,
+            reason=reason,
+            actor=actor,
+        )
+        out_serials = []
+        for vid, v_serials in grouped.items():
+            inv = inv_map[(branch.id, vid)]
+            inv.reserved += len(v_serials)
+            inv.save(update_fields=["reserved", "updated_at"])
+            for ser in v_serials:
+                catalog_services.transition_serial_record_locked(
+                    ser,
+                    target_status=SerialStatus.RESERVED,
+                    actor=actor,
+                    reference_type=ref_type,
+                    reference_id=op.id,
+                    reference_code=ref_code,
+                    reason=reason,
+                )
+                out_serials.append(_serialize_item_serial_brief(ser))
+
+        payload_out = {
+            "operation_id": str(op.id),
+            "branch": str(branch.id),
+            "reserved_count": len(out_serials),
+            "serials": out_serials,
+        }
+        InventoryOperation.objects.filter(pk=op.pk).update(
+            reference_id=op.id, response_payload=payload_out
+        )
+        return payload_out, status.HTTP_200_OK
+
+
+def release_branch_serials(shop_id, branch_id, actor, validated_data, raw_header_key=None):
+    """Atomically release manually held RESERVED serials (`RESERVED -> IN_STOCK`) and decrement `BranchInventory.reserved`."""
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    raw_vid = validated_data.get("variant_id")
+    raw_sids = validated_data.get("serial_ids") or []
+    raw_snums = validated_data.get("serial_numbers") or []
+    clean_sids = _normalize_serial_id_inputs(raw_sids) if raw_sids else None
+    clean_snums = _normalize_serial_number_inputs(raw_snums) if raw_snums else None
+    reason = (validated_data.get("reason") or "Inventory serial reservation released").strip()
+
+    canonical_payload = {
+        "variant_id": _canon_uuid(raw_vid) if raw_vid else None,
+        "reason": reason,
+    }
+    if clean_sids is not None:
+        canonical_payload["serial_ids"] = sorted(clean_sids)
+    if clean_snums is not None:
+        canonical_payload["serial_numbers"] = sorted(clean_snums)
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if shop.status != ShopStatus.ACTIVE:
+            raise ValidationError({"shop": "Releasing serials requires an ACTIVE shop."})
+        branch_map = _lock_branches_and_assignments(shop, [branch_id])
+        branch = branch_map[uuid.UUID(str(branch_id))]
+        _assert_branch_manager(caller_org_mem, caller_shop_mem, branch)
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.SERIAL_RELEASE, branch.id, key, canonical_payload
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        if branch.status != BranchStatus.ACTIVE:
+            raise ValidationError({"branch": "Releasing serials requires an ACTIVE branch."})
+
+        pre_v = None
+        if raw_vid:
+            pre_v = _lock_products_and_variants(shop, [uuid.UUID(str(raw_vid))])[uuid.UUID(str(raw_vid))]
+        serials = _resolve_target_serials_locked(
+            shop,
+            branch=branch,
+            variant=pre_v,
+            raw_serial_ids=clean_sids,
+            raw_serial_numbers=clean_snums,
+            allowed_statuses=(SerialStatus.RESERVED,),
+        )
+        for ser in serials:
+            if ser.reference_type in ("SHOP_ORDER", "TRANSFER", "POS_SALE"):
+                raise ConflictError(
+                    f"Serial '{ser.serial_number}' is reserved by active {ser.reference_type} workflow and "
+                    "must be released via that order, transfer, or POS draft."
+                )
+
+        grouped = _group_serials_by_variant(serials)
+        variant_map = _lock_products_and_variants(shop, list(grouped.keys()))
+        inv_map = _lock_and_ensure_branch_inventories(
+            shop, [(branch.id, vid) for vid in grouped], create_missing=False
+        )
+        for vid, v_serials in grouped.items():
+            inv = inv_map.get((branch.id, vid))
+            if inv is None or inv.reserved < len(v_serials):
+                raise InventoryIntegrityError(
+                    f"BranchInventory.reserved for SKU '{variant_map[vid].sku}' is lower than release count."
+                )
+
+        op = InventoryOperation.objects.create(
+            shop=shop,
+            branch=branch,
+            operation_type=OperationType.SERIAL_RELEASE,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_200_OK,
+            reference_type="MANUAL_RELEASE",
+            reason=reason,
+            actor=actor,
+        )
+        out_serials = []
+        for vid, v_serials in grouped.items():
+            inv = inv_map[(branch.id, vid)]
+            inv.reserved -= len(v_serials)
+            inv.save(update_fields=["reserved", "updated_at"])
+            for ser in v_serials:
+                catalog_services.transition_serial_record_locked(
+                    ser,
+                    target_status=SerialStatus.IN_STOCK,
+                    actor=actor,
+                    reference_type="",
+                    reference_id=None,
+                    reference_code="",
+                    reason=reason,
+                )
+                out_serials.append(_serialize_item_serial_brief(ser))
+
+        payload_out = {
+            "operation_id": str(op.id),
+            "branch": str(branch.id),
+            "released_count": len(out_serials),
+            "serials": out_serials,
+        }
+        InventoryOperation.objects.filter(pk=op.pk).update(
+            reference_id=op.id, response_payload=payload_out
+        )
+        return payload_out, status.HTTP_200_OK
+
+
+def mark_serials_damaged(shop_id, branch_id, actor, validated_data, raw_header_key=None):
+    """
+    Authorized damage marking:
+    - IN_STOCK serials: atomically deduct BranchInventory.on_hand via ADJUSTMENT_OUT/DAMAGE and set DAMAGED.
+    - RETURNED serials: retire directly `RETURNED -> DAMAGED` without increasing on_hand.
+    """
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    reason = (validated_data.get("reason") or "").strip()
+    if not reason:
+        raise ValidationError({"reason": "A non-empty reason is required when marking serials damaged."})
+    reference_code = (validated_data.get("reference_code") or "").strip()
+    raw_sids = validated_data.get("serial_ids") or []
+    raw_snums = validated_data.get("serial_numbers") or []
+    clean_sids = _normalize_serial_id_inputs(raw_sids) if raw_sids else None
+    clean_snums = _normalize_serial_number_inputs(raw_snums) if raw_snums else None
+
+    canonical_payload = {
+        "reason": reason,
+        "reference_code": reference_code,
+    }
+    if clean_sids is not None:
+        canonical_payload["serial_ids"] = sorted(clean_sids)
+    if clean_snums is not None:
+        canonical_payload["serial_numbers"] = sorted(clean_snums)
+
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if shop.status == ShopStatus.PENDING_SETUP:
+            raise PermissionDenied("Damage retirement is not permitted while the shop is in PENDING_SETUP.")
+        branch_map = _lock_branches_and_assignments(shop, [branch_id])
+        branch = branch_map[uuid.UUID(str(branch_id))]
+        is_shop_wide = _assert_branch_manager(caller_org_mem, caller_shop_mem, branch)
+        if branch.status == BranchStatus.INACTIVE and not is_shop_wide:
+            raise PermissionDenied("Only Shop-Wide Managers may mark damage on an INACTIVE branch.")
+
+        req_hash, replay_status, replay_payload, is_replay = _check_idempotency(
+            shop, OperationType.SERIAL_DAMAGE, branch.id, key, canonical_payload
+        )
+        if is_replay:
+            return replay_payload, replay_status
+
+        serials = _resolve_target_serials_locked(
+            shop,
+            branch=branch,
+            raw_serial_ids=clean_sids,
+            raw_serial_numbers=clean_snums,
+            allowed_statuses=(SerialStatus.IN_STOCK, SerialStatus.RETURNED),
+        )
+        statuses_found = {s.status for s in serials}
+        if len(statuses_found) > 1:
+            raise ValidationError(
+                {"serial_numbers": "All serials in a single damage call must share the same status (IN_STOCK or RETURNED)."}
+            )
+        source_status = next(iter(statuses_found))
+        grouped = _group_serials_by_variant(serials)
+        variant_map = _lock_products_and_variants(shop, list(grouped.keys()))
+
+        op = InventoryOperation.objects.create(
+            shop=shop,
+            branch=branch,
+            operation_type=OperationType.SERIAL_DAMAGE,
+            idempotency_key=key,
+            request_hash=req_hash,
+            response_status=status.HTTP_200_OK,
+            reference_type="SERIAL_DAMAGE",
+            reference_code=reference_code,
+            reason=reason,
+            actor=actor,
+        )
+        movements = []
+        damaged_out = []
+        if source_status == SerialStatus.IN_STOCK:
+            inv_map = _lock_and_ensure_branch_inventories(
+                shop, [(branch.id, vid) for vid in grouped], create_missing=False
+            )
+            for vid, v_serials in grouped.items():
+                v = variant_map[vid]
+                inv = inv_map.get((branch.id, vid))
+                avail = inv.available if inv else 0
+                if avail < len(v_serials):
+                    raise ValidationError(
+                        {"serial_numbers": f"Insufficient available stock for SKU '{v.sku}' ({avail} < {len(v_serials)})."}
+                    )
+                before = inv.on_hand
+                inv.on_hand = before - len(v_serials)
+                inv.save(update_fields=["on_hand", "updated_at"])
+                for ser in v_serials:
+                    catalog_services.transition_serial_record_locked(
+                        ser,
+                        target_status=SerialStatus.DAMAGED,
+                        actor=actor,
+                        reference_type="ADJUSTMENT",
+                        reference_id=op.id,
+                        reference_code=reference_code,
+                        reason=f"DAMAGE: {reason}",
+                    )
+                    damaged_out.append(_serialize_item_serial_brief(ser))
+                movements.append(
+                    StockMovement.objects.create(
+                        shop=shop,
+                        operation=op,
+                        branch=branch,
+                        variant=v,
+                        movement_type=MovementType.ADJUSTMENT_OUT,
+                        quantity_delta=-len(v_serials),
+                        before_on_hand=before,
+                        after_on_hand=inv.on_hand,
+                        reason_code=ReasonCode.DAMAGE,
+                        reason=reason,
+                        reference_type="SERIAL_DAMAGE",
+                        reference_id=op.id,
+                        reference_code=reference_code,
+                        actor=actor,
+                    )
+                )
+        else:
+            for ser in serials:
+                catalog_services.transition_serial_record_locked(
+                    ser,
+                    target_status=SerialStatus.DAMAGED,
+                    actor=actor,
+                    reference_type="SERIAL_DAMAGE",
+                    reference_id=op.id,
+                    reference_code=reference_code,
+                    reason=f"DAMAGE: {reason}",
+                )
+                damaged_out.append(_serialize_item_serial_brief(ser))
+
+        payload_out = {
+            **serialize_operation_batch_dict(op, movements),
+            "damaged_count": len(damaged_out),
+            "serials": damaged_out,
+        }
+        InventoryOperation.objects.filter(pk=op.pk).update(
+            reference_id=op.id, response_payload=payload_out
+        )
+        return payload_out, status.HTTP_200_OK
+
+
+def restock_returned_serials(shop_id, branch_id, actor, validated_data, raw_header_key=None):
+    """Restock inspected/cleared RETURNED serials back to IN_STOCK via established `record_customer_return`."""
+    key = resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    raw_sids = validated_data.get("serial_ids") or []
+    raw_snums = validated_data.get("serial_numbers") or []
+    clean_sids = _normalize_serial_id_inputs(raw_sids) if raw_sids else None
+    clean_snums = _normalize_serial_number_inputs(raw_snums) if raw_snums else None
+    reason = (validated_data.get("reason") or "Inspected return restocked to branch inventory").strip()
+    reference_code = (validated_data.get("reference_code") or "").strip()
+
+    with transaction.atomic():
+        _, _, shop, _ = _lock_shop_context(shop_id, actor)
+        branch_map = _lock_branches_and_assignments(shop, [branch_id])
+        branch = branch_map[uuid.UUID(str(branch_id))]
+
+        if clean_sids is not None:
+            resolved = _resolve_target_serials_locked(
+                shop,
+                branch=branch,
+                raw_serial_ids=clean_sids,
+                allowed_statuses=(SerialStatus.RETURNED,),
+            )
+        else:
+            resolved = _resolve_target_serials_locked(
+                shop,
+                branch=branch,
+                raw_serial_numbers=clean_snums,
+                allowed_statuses=(SerialStatus.RETURNED,),
+            )
+        grouped = _group_serials_by_variant(resolved)
+        items = [{"variant_id": str(vid), "quantity": len(slist)} for vid, slist in grouped.items()]
+        sids_by_vid = {str(vid): [str(s.id) for s in slist] for vid, slist in grouped.items()}
+        return record_customer_return(
+            shop_id,
+            branch_id,
+            actor,
+            {
+                "items": items,
+                "reference_code": reference_code,
+                "reason": reason,
+            },
+            raw_header_key=key,
+            reference_type="RETURN_RESTOCK",
+            serial_ids_by_variant=sids_by_vid,
+        )
+
+
+def reserve_pos_draft_stock(
+    *,
+    shop_id,
+    branch_id,
+    sale_id,
+    sale_number,
+    actor,
+    serial_ids_by_variant: dict[str, list[str]],
+):
+    """Atomically reserve serials (`IN_STOCK -> RESERVED`) and `BranchInventory.reserved` for a POS Draft sale."""
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        if shop.status != ShopStatus.ACTIVE:
+            raise ValidationError({"shop": "POS reservations require an ACTIVE shop."})
+        branch_map = _lock_branches_and_assignments(shop, [branch_id])
+        branch = branch_map[uuid.UUID(str(branch_id))]
+        _assert_branch_pos_operator(caller_org_mem, caller_shop_mem, branch)
+
+        vids = sorted(uuid.UUID(str(vid)) for vid in serial_ids_by_variant)
+        variant_map = _lock_products_and_variants(shop, vids)
+        inv_map = _lock_and_ensure_branch_inventories(
+            shop, [(branch.id, vid) for vid in vids], create_missing=False
+        )
+        reserved_serials = []
+        for vid in vids:
+            v = variant_map[vid]
+            raw_sids = serial_ids_by_variant[str(vid)]
+            sids = _normalize_serial_id_inputs(raw_sids)
+            resolved = _resolve_target_serials_locked(
+                shop,
+                branch=branch,
+                variant=v,
+                raw_serial_ids=sids,
+                allowed_statuses=(SerialStatus.IN_STOCK,),
+            )
+            inv = inv_map.get((branch.id, vid))
+            avail = inv.available if inv else 0
+            if avail < len(resolved):
+                raise ValidationError(
+                    {"items": f"Insufficient available stock for SKU '{v.sku}' ({avail} < {len(resolved)})."}
+                )
+            reserved_serials.append((inv, resolved))
+
+        for inv, resolved in reserved_serials:
+            inv.reserved += len(resolved)
+            inv.save(update_fields=["reserved", "updated_at"])
+            for ser in resolved:
+                catalog_services.transition_serial_record_locked(
+                    ser,
+                    target_status=SerialStatus.RESERVED,
+                    actor=actor,
+                    reference_type="POS_SALE",
+                    reference_id=sale_id,
+                    reference_code=sale_number,
+                    reason=f"Reserved for POS draft {sale_number}",
+                )
+
+
+def release_pos_draft_stock(
+    *,
+    shop_id,
+    branch_id,
+    sale_id,
+    sale_number,
+    actor,
+    serial_ids_by_variant: dict[str, list[str]],
+    reason: str = "",
+):
+    """Atomically release POS Draft serial reservations (`RESERVED -> IN_STOCK`) and `BranchInventory.reserved`."""
+    with transaction.atomic():
+        _, caller_org_mem, shop, caller_shop_mem = _lock_shop_context(shop_id, actor)
+        branch_map = _lock_branches_and_assignments(shop, [branch_id])
+        branch = branch_map[uuid.UUID(str(branch_id))]
+        _assert_branch_pos_operator(caller_org_mem, caller_shop_mem, branch)
+
+        vids = sorted(uuid.UUID(str(vid)) for vid in serial_ids_by_variant)
+        variant_map = _lock_products_and_variants(shop, vids)
+        inv_map = _lock_and_ensure_branch_inventories(
+            shop, [(branch.id, vid) for vid in vids], create_missing=False
+        )
+        for vid in vids:
+            v = variant_map[vid]
+            sids = _normalize_serial_id_inputs(serial_ids_by_variant[str(vid)])
+            resolved = _resolve_target_serials_locked(
+                shop,
+                branch=branch,
+                variant=v,
+                raw_serial_ids=sids,
+                allowed_statuses=(SerialStatus.RESERVED,),
+                reference_type="POS_SALE",
+                reference_id=sale_id,
+            )
+            inv = inv_map.get((branch.id, vid))
+            if inv is None or inv.reserved < len(resolved):
+                raise ConflictError(
+                    f"BranchInventory.reserved for SKU '{v.sku}' cannot release {len(resolved)} units."
+                )
+            inv.reserved -= len(resolved)
+            inv.save(update_fields=["reserved", "updated_at"])
+            for ser in resolved:
+                catalog_services.transition_serial_record_locked(
+                    ser,
+                    target_status=SerialStatus.IN_STOCK,
+                    actor=actor,
+                    reference_type="",
+                    reference_id=None,
+                    reference_code="",
+                    reason=reason or f"Released from POS draft {sale_number}",
+                )
 

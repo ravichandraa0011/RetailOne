@@ -7,6 +7,7 @@ from decimal import Decimal
 from unittest.mock import patch
 from PIL import Image
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, connections
 from django.test import TransactionTestCase, override_settings
@@ -19,14 +20,19 @@ from apps.catalog.codes import build_catalog_qr_payload
 from apps.catalog.models import (
     BarcodeType,
     GenderAudience,
+    ItemSerialEvent,
+    ItemSerialNumber,
     Product,
     ProductCategory,
     ProductImage,
     ProductPhotoType,
     ProductStatus,
     ProductVariant,
+    SerialStatus,
     ShopCatalogCounter,
 )
+from apps.inventory import services as inv_services
+from apps.inventory.models import BranchInventory, ReasonCode, StockMovement
 from apps.organizations.models import (
     MembershipStatus,
     Organization,
@@ -1214,6 +1220,363 @@ class CatalogAndVariantTests(APITestCase):
         # Verify no duplicate binaries or files saved anywhere in storage
         self.assertEqual(os.listdir(self.media_dir), [])
 
+    def test_item_serial_tracking_lifecycle_history_validation_and_isolation(self):
+        client = self._client(self.owner1, self.org1, self.shop1)
+        staff_c = self._client(self.shop_staff, self.org1, self.shop1)
+        viewer_c = self._client(self.shop_viewer, self.org1, self.shop1)
+        bm_c = self._client(self.branch_mgr, self.org1, self.shop1)
+        outsider_c = self._client(self.outsider, self.org2, self.shop2)
+        anon_c = APIClient()
+
+        branch_b = shop_services.create_branch(self.shop1.id, self.owner1, {"name": "Boutique Suite", "code": "SUIT"})
+
+        # 1. Ordinary products default to track_serial_numbers=False
+        plain_prod = catalog_services.create_product(
+            self.shop1.id, self.owner1, {"name": "Everyday Cotton Tee", "base_price": "499.00"}
+        )
+        self.assertFalse(plain_prod.track_serial_numbers)
+        self.assertTrue(plain_prod.product_code.startswith("PRD-"))
+        plain_var = catalog_services.create_variant(
+            self.shop1.id, plain_prod.id, self.owner1, {"size": "M", "color": "White"}
+        )
+        catalog_services.activate_product(self.shop1.id, plain_prod.id, self.owner1)
+        self.assertTrue(plain_var.internal_barcode.startswith("INT-DTWN-"))
+
+        # Serial creation on non-serialized SKU is rejected by inventory serial workflows
+        with self.assertRaises(DRFValidationError):
+            inv_services.record_stock_receipt(
+                self.shop1.id,
+                self.branch1.id,
+                self.owner1,
+                {"receipt_type": "OPENING_STOCK", "items": [{"variant_id": plain_var.id, "quantity": 1, "serial_numbers": ["SN-1"]}]},
+                raw_header_key="cat-plain-sn",
+            )
+
+        # Catalog serial routes are strictly read-only GET (unsafe methods denied)
+        plain_serial_url = f"/api/v1/shops/{self.shop1.id}/products/{plain_prod.id}/serials/"
+        self.assertEqual(client.post(plain_serial_url, {}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+
+        # 2. Opt-in track_serial_numbers on luxury garment, keep PRD-#### & INT-<SHOP>-###### unchanged
+        lux_res = client.post(
+            f"/api/v1/shops/{self.shop1.id}/products/",
+            {"name": "Couture Silk Sherwani", "base_price": "24999.00", "track_serial_numbers": True},
+            format="json",
+        )
+        self.assertEqual(lux_res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(lux_res.data["track_serial_numbers"])
+        self.assertEqual(lux_res.data["product_code"], "PRD-0002")
+        lux_id = lux_res.data["id"]
+
+        v_lux_m = catalog_services.create_variant(
+            self.shop1.id, lux_id, self.owner1, {"size": "M", "color": "Ivory"}
+        )
+        v_lux_inactive = catalog_services.create_variant(
+            self.shop1.id, lux_id, self.owner1, {"size": "L", "color": "Ivory", "is_active": False}
+        )
+        self.assertEqual(v_lux_m.internal_barcode, "INT-DTWN-000002")
+
+        ext_branch = self.shop2.branches.first()
+        ext_prod = catalog_services.create_product(
+            self.shop2.id, self.outsider, {"name": "External Silk Shawl", "track_serial_numbers": True}
+        )
+        catalog_services.activate_product(self.shop2.id, ext_prod.id, self.outsider)
+        ext_var = catalog_services.create_variant(
+            self.shop2.id, ext_prod.id, self.outsider, {"size": "OS", "color": "Gold"}
+        )
+
+        prod_serials_url = f"/api/v1/shops/{self.shop1.id}/products/{lux_id}/serials/"
+        var_serials_url = f"/api/v1/shops/{self.shop1.id}/products/{lux_id}/variants/{v_lux_m.id}/serials/"
+        shop_serials_url = f"/api/v1/shops/{self.shop1.id}/serials/"
+        self.assertEqual(client.post(var_serials_url, {}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+
+        # DRAFT serialized product serials cannot be minted via receipts; activate briefly or mint locked?
+        # Activation unlocks branch receipts; test visibility & non-disable guard once minted:
+        with self.assertRaises(DRFValidationError):
+            inv_services.record_stock_receipt(
+                self.shop1.id,
+                self.branch1.id,
+                self.owner1,
+                {"receipt_type": "OPENING_STOCK", "items": [{"variant_id": v_lux_m.id, "quantity": 1}]},
+                raw_header_key="cat-draft-blocked",
+            )
+
+        catalog_services.activate_product(self.shop1.id, lux_id, self.owner1)
+
+        # Mint two sequential serials (ITEM-000001, ITEM-000002) + 1 manual + 1 jump ITEM-000005 via stock receipt
+        rec_payload, rec_code = inv_services.record_stock_receipt(
+            self.shop1.id,
+            self.branch1.id,
+            self.owner1,
+            {
+                "receipt_type": "OPENING_STOCK",
+                "items": [{"variant_id": v_lux_m.id, "quantity": 2}],
+            },
+            raw_header_key="cat-lux-init",
+        )
+        self.assertEqual(rec_code, status.HTTP_201_CREATED)
+        self.assertEqual(rec_payload["movements"][0]["serial_numbers"], ["ITEM-000001", "ITEM-000002"])
+        s1 = ItemSerialNumber.objects.get(shop=self.shop1, serial_number="ITEM-000001")
+        s2 = ItemSerialNumber.objects.get(shop=self.shop1, serial_number="ITEM-000002")
+
+        # Cannot disable track_serial_numbers while active/in-stock serials exist
+        self.assertEqual(
+            client.patch(f"/api/v1/shops/{self.shop1.id}/products/{lux_id}/", {"track_serial_numbers": False}, format="json").status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Validation on manual serial characters & duplicate detection
+        with self.assertRaises(DRFValidationError):
+            inv_services.record_stock_receipt(
+                self.shop1.id,
+                self.branch1.id,
+                self.owner1,
+                {"receipt_type": "PURCHASE_RECEIPT", "items": [{"variant_id": v_lux_m.id, "quantity": 1, "serial_numbers": ["BAD SERIAL!"]}]},
+                raw_header_key="cat-bad-chars",
+            )
+        with self.assertRaises(DRFValidationError):
+            inv_services.record_stock_receipt(
+                self.shop1.id,
+                self.branch1.id,
+                self.owner1,
+                {"receipt_type": "PURCHASE_RECEIPT", "items": [{"variant_id": v_lux_m.id, "quantity": 1, "serial_numbers": ["item-000001"]}]},
+                raw_header_key="cat-dup-sn",
+            )
+
+        inv_services.record_stock_receipt(
+            self.shop1.id,
+            self.branch1.id,
+            self.owner1,
+            {
+                "receipt_type": "PURCHASE_RECEIPT",
+                "items": [{"variant_id": v_lux_m.id, "quantity": 2, "serial_numbers": ["couture-tag-01", "ITEM-000005"]}],
+            },
+            raw_header_key="cat-manual-jump",
+        )
+        s_tag = ItemSerialNumber.objects.get(shop=self.shop1, serial_number="COUTURE-TAG-01")
+        s_jump = ItemSerialNumber.objects.get(shop=self.shop1, serial_number="ITEM-000005")
+        self.assertEqual(s_tag.serial_number, "COUTURE-TAG-01")
+
+        # Even if a serial record is removed/damaged or DB-deleted, ShopCatalogCounter never reuses ITEM-000005
+        s_jump.delete()
+        BranchInventory.objects.filter(branch=self.branch1, variant=v_lux_m).update(on_hand=3)
+        after_del_payload, _ = inv_services.record_stock_receipt(
+            self.shop1.id,
+            self.branch1.id,
+            self.owner1,
+            {"receipt_type": "PURCHASE_RECEIPT", "items": [{"variant_id": v_lux_m.id, "quantity": 1}]},
+            raw_header_key="cat-after-del",
+        )
+        self.assertEqual(after_del_payload["movements"][0]["serial_numbers"], ["ITEM-000006"])
+
+        # 3. Direct catalog PATCH bypass blocking + notes-only metadata edit
+        s1_url = f"/api/v1/shops/{self.shop1.id}/serials/{s1.id}/"
+        s2_url = f"/api/v1/shops/{self.shop1.id}/serials/{s2.id}/"
+
+        for blocked_payload in [
+            {"status": SerialStatus.SOLD},
+            {"status": SerialStatus.DAMAGED},
+            {"branch_id": str(branch_b.id)},
+            {"serial_number": "ITEM-999999"},
+            {"product_id": str(plain_prod.id)},
+            {"variant_id": str(v_lux_inactive.id)},
+        ]:
+            self.assertEqual(client.patch(s1_url, blocked_payload, format="json").status_code, status.HTTP_400_BAD_REQUEST)
+
+        r_note = client.patch(s1_url, {"notes": "Hand-stitched collar verified"}, format="json")
+        self.assertEqual(r_note.status_code, status.HTTP_200_OK)
+        self.assertEqual(r_note.data["notes"], "Hand-stitched collar verified")
+        self.assertEqual(r_note.data["status"], SerialStatus.IN_STOCK)
+        self.assertEqual(r_note.data["events"][-1]["reference_type"], "NOTES")
+        self.assertEqual(r_note.data["events"][-1]["to_status"], SerialStatus.IN_STOCK)
+
+        # 4. Lifecycle transitions through domain workflows + immutable audit history
+        # IN_STOCK -> RESERVED -> IN_STOCK -> SOLD (locked domain transition) -> RETURNED -> IN_STOCK
+        inv_services.reserve_branch_serials(
+            self.shop1.id,
+            self.branch1.id,
+            self.owner1,
+            {"serial_ids": [s1.id], "reference_code": "HOLD-01", "reason": "VIP try-on"},
+            raw_header_key="cat-res-1",
+        )
+        inv_services.release_branch_serials(
+            self.shop1.id,
+            self.branch1.id,
+            self.owner1,
+            {"serial_ids": [s1.id], "reason": "Hold expired"},
+            raw_header_key="cat-rel-1",
+        )
+        with self.assertRaises(DRFValidationError):
+            inv_services.restock_returned_serials(
+                self.shop1.id,
+                self.branch1.id,
+                self.owner1,
+                {"serial_ids": [s1.id]},
+                raw_header_key="cat-bad-restock",
+            )
+        inv_services.record_sale_deduction(
+            self.shop1.id,
+            self.branch1.id,
+            self.owner1,
+            {"reference_code": "POS-TEST-1", "items": [{"variant_id": v_lux_m.id, "quantity": 1}]},
+            raw_header_key="cat-sale-1",
+            serial_ids_by_variant={str(v_lux_m.id): [str(s1.id)]},
+        )
+        s1.refresh_from_db()
+        self.assertEqual(s1.status, SerialStatus.SOLD)
+
+        # Cannot reserve or sell already-SOLD serial
+        with self.assertRaises(DRFValidationError):
+            inv_services.reserve_branch_serials(
+                self.shop1.id,
+                self.branch1.id,
+                self.owner1,
+                {"serial_ids": [s1.id]},
+                raw_header_key="cat-sold-res-fail",
+            )
+
+        # Authorized domain transition SOLD -> RETURNED -> IN_STOCK (via restock_returned_serials)
+        s1_locked = ItemSerialNumber.objects.get(pk=s1.id)
+        catalog_services.transition_serial_record_locked(
+            s1_locked, target_status=SerialStatus.RETURNED, actor=self.owner1, reason="Return check-in"
+        )
+        inv_services.restock_returned_serials(
+            self.shop1.id,
+            self.branch1.id,
+            self.owner1,
+            {"serial_ids": [s1.id], "reference_code": "RET-QC-1", "reason": "Passed steam QC"},
+            raw_header_key="cat-restock-1",
+        )
+        s1.refresh_from_db()
+        self.assertEqual(s1.status, SerialStatus.IN_STOCK)
+
+        # Immutable ItemSerialEvent cannot be altered in-place
+        ev = ItemSerialEvent.objects.filter(serial_item=s1).first()
+        ev.reason = "Tampered reason"
+        with self.assertRaises(DjangoValidationError):
+            ev.save()
+
+        # Terminal DAMAGED retirement blocks all further transitions & stays non-reusable
+        inv_services.mark_serials_damaged(
+            self.shop1.id,
+            self.branch1.id,
+            self.owner1,
+            {"serial_ids": [s2.id], "reason": "Torn silk panel"},
+            raw_header_key="cat-dmg-s2",
+        )
+        s2.refresh_from_db()
+        self.assertEqual(s2.status, SerialStatus.DAMAGED)
+        for bad_target in [SerialStatus.IN_STOCK, SerialStatus.RESERVED, SerialStatus.SOLD, SerialStatus.RETURNED]:
+            with self.assertRaises(DRFValidationError):
+                catalog_services.transition_serial_record_locked(
+                    s2, target_status=bad_target, actor=self.owner1, reason="Should fail"
+                )
+
+        # 5. Serial Code-128 Barcode & Dynamic QR rendering + QR Resolution (no disk binaries, no PII)
+        s1_bc_url = f"/api/v1/shops/{self.shop1.id}/serials/{s1.id}/barcode/"
+        s1_qr_url = f"/api/v1/shops/{self.shop1.id}/serials/{s1.id}/qr/"
+        resolve_url = f"/api/v1/shops/{self.shop1.id}/catalog/qr/resolve/"
+
+        with override_settings(MEDIA_ROOT=self.media_dir):
+            bc_svg = staff_c.get(s1_bc_url)
+            self.assertEqual(bc_svg.status_code, status.HTTP_200_OK)
+            self.assertTrue(bc_svg["Content-Type"].startswith("image/svg+xml"))
+            self.assertIn("ITEM-000001", bc_svg.content.decode("utf-8"))
+
+            bc_png = staff_c.get(s1_bc_url, {"format": "png", "download": "true"})
+            self.assertEqual(bc_png.status_code, status.HTTP_200_OK)
+            self.assertEqual(bc_png["Content-Type"], "image/png")
+            self.assertIn('attachment; filename="barcode-ITEM-000001.png"', bc_png["Content-Disposition"])
+            with Image.open(io.BytesIO(bc_png.content)) as im_bc:
+                self.assertEqual(im_bc.format, "PNG")
+
+            qr_svg = viewer_c.get(s1_qr_url)
+            self.assertEqual(qr_svg.status_code, status.HTTP_200_OK)
+            self.assertTrue(qr_svg["Content-Type"].startswith("image/svg+xml"))
+            self.assertIn("<svg", qr_svg.content.decode("utf-8"))
+
+            qr_png = viewer_c.get(s1_qr_url, {"format": "png", "download": "true"})
+            self.assertEqual(qr_png.status_code, status.HTTP_200_OK)
+            self.assertEqual(qr_png["Content-Type"], "image/png")
+            self.assertIn('attachment; filename="qr-ITEM-000001.png"', qr_png["Content-Disposition"])
+            with Image.open(io.BytesIO(qr_png.content)) as im_qr:
+                self.assertEqual(im_qr.format, "PNG")
+            self.assertEqual(os.listdir(self.media_dir), [])
+
+        qr_payload_s1 = build_catalog_qr_payload(None, self.shop1.id, lux_id, v_lux_m.id, serial_id=s1.id)
+        res_qr = staff_c.get(resolve_url, {"qr": qr_payload_s1})
+        self.assertEqual(res_qr.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_qr.data["entity_type"], "SERIAL")
+        self.assertEqual(res_qr.data["serial"]["serial_number"], "ITEM-000001")
+        self.assertEqual(res_qr.data["serial"]["status"], SerialStatus.IN_STOCK)
+        self.assertEqual(res_qr.data["serial"]["branch_id"], str(self.branch1.id))
+        self.assertEqual(res_qr.data["product"]["product_code"], "PRD-0002")
+        self.assertIn(f"serial_id={s1.id}", res_qr.data["qr_url"])
+        self.assertNotIn("customer", res_qr.data)
+        self.assertNotIn("customer", res_qr.data["serial"])
+
+        # Direct serial_id resolution & mismatch rejection
+        self.assertEqual(staff_c.get(resolve_url, {"serial_id": str(s1.id)}).data["entity_type"], "SERIAL")
+        self.assertEqual(
+            staff_c.get(resolve_url, {"qr": qr_payload_s1, "product_id": str(plain_prod.id)}).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # 6. Permissions, visibility (DRAFT vs ACTIVE vs ARCHIVED), filters & cross-tenant isolation
+        self.assertEqual(anon_c.get(shop_serials_url).status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(anon_c.get(s1_bc_url).status_code, status.HTTP_401_UNAUTHORIZED)
+        for non_mgr in [staff_c, viewer_c, bm_c]:
+            self.assertEqual(non_mgr.patch(s1_url, {"notes": "hack"}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+            self.assertEqual(non_mgr.get(s1_url).status_code, status.HTTP_200_OK)
+
+        r_list_var = staff_c.get(var_serials_url, {"status": SerialStatus.IN_STOCK, "branch_id": str(self.branch1.id)})
+        self.assertEqual(r_list_var.status_code, status.HTTP_200_OK)
+        self.assertIn("ITEM-000001", [x["serial_number"] for x in r_list_var.data])
+        r_search = staff_c.get(shop_serials_url, {"search": "COUTURE-TAG-01"})
+        self.assertEqual(r_search.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(r_search.data), 1)
+        self.assertEqual(staff_c.get(shop_serials_url, {"status": "BOGUS"}).status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Move product to ARCHIVED -> preserves reading serials, hides from non-managers!
+        catalog_services.archive_product(self.shop1.id, lux_id, self.owner1)
+        self.assertEqual(client.get(s1_url).status_code, status.HTTP_200_OK)
+        self.assertEqual(staff_c.get(prod_serials_url).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(staff_c.get(s1_url).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(staff_c.get(s1_bc_url).status_code, status.HTTP_404_NOT_FOUND)
+
+        # Shop 2 maintains independent sequence counter & outsider is blocked
+        ext_rec, _ = inv_services.record_stock_receipt(
+            self.shop2.id,
+            ext_branch.id,
+            self.outsider,
+            {
+                "receipt_type": "OPENING_STOCK",
+                "items": [{"variant_id": ext_var.id, "quantity": 2, "serial_numbers": ["COUTURE-TAG-01", "EXT-ONLY-2"]}],
+            },
+            raw_header_key="ext-sn-1",
+        )
+        self.assertEqual(ext_rec["movements"][0]["serial_numbers"], ["COUTURE-TAG-01", "EXT-ONLY-2"])
+        ext_auto, _ = inv_services.record_stock_receipt(
+            self.shop2.id,
+            ext_branch.id,
+            self.outsider,
+            {"receipt_type": "PURCHASE_RECEIPT", "items": [{"variant_id": ext_var.id, "quantity": 1}]},
+            raw_header_key="ext-sn-auto",
+        )
+        self.assertEqual(ext_auto["movements"][0]["serial_numbers"], ["ITEM-000001"])
+        ext_serial = ItemSerialNumber.objects.get(shop=self.shop2, serial_number="ITEM-000001")
+
+        self.assertEqual(outsider_c.get(shop_serials_url).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(outsider_c.get(s1_url).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(outsider_c.get(s1_qr_url).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(outsider_c.patch(s1_url, {"notes": "steal"}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(
+            client.get(f"/api/v1/shops/{self.shop1.id}/serials/{ext_serial.id}/").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        ext_qr_s = build_catalog_qr_payload(None, self.shop2.id, ext_prod.id, ext_var.id, serial_id=ext_serial.id)
+        self.assertEqual(client.get(resolve_url, {"qr": ext_qr_s}).status_code, status.HTTP_403_FORBIDDEN)
+
+
 
 
 class CatalogConcurrencyTests(TransactionTestCase):
@@ -1368,3 +1731,84 @@ class CatalogConcurrencyTests(TransactionTestCase):
         counter = ShopCatalogCounter.objects.get(shop=self.shop)
         self.assertEqual(counter.next_product_seq, 8)
         self.assertEqual(counter.next_barcode_seq, 7)
+
+        # 5. High-concurrency PostgreSQL monotonic serial allocation (ITEM-000001..) & deletion safety
+        serial_prod = catalog_services.create_product(
+            self.shop.id,
+            self.owner,
+            {"name": "Bespoke Velvet Jacket", "track_serial_numbers": True, "base_price": "15000.00"},
+        )
+        catalog_services.activate_product(self.shop.id, serial_prod.id, self.owner)
+        serial_var = catalog_services.create_variant(
+            self.shop.id, serial_prod.id, self.owner, {"size": "40", "color": "Emerald"}
+        )
+        conc_branch = self.shop.branches.first()
+
+        def _register_conc_serial(idx):
+            connections.close_all()
+            try:
+                payload, _ = inv_services.record_stock_receipt(
+                    self.shop.id,
+                    conc_branch.id,
+                    self.owner,
+                    {"receipt_type": "PURCHASE_RECEIPT", "items": [{"variant_id": serial_var.id, "quantity": 1}]},
+                    raw_header_key=f"cat-conc-rec-{idx}",
+                )
+                return payload["movements"][0]["serial_numbers"][0]
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            s_futs = [pool.submit(_register_conc_serial, i) for i in range(4)]
+            serial_codes = sorted(f.result() for f in s_futs)
+
+        self.assertEqual(len(set(serial_codes)), 4)
+        self.assertEqual(
+            serial_codes,
+            ["ITEM-000001", "ITEM-000002", "ITEM-000003", "ITEM-000004"],
+        )
+
+        # Parallel duplicate manual serial registration -> strictly 1 succeeds
+        def _register_dup_serial(idx):
+            connections.close_all()
+            try:
+                inv_services.record_stock_receipt(
+                    self.shop.id,
+                    conc_branch.id,
+                    self.owner,
+                    {
+                        "receipt_type": "PURCHASE_RECEIPT",
+                        "items": [{"variant_id": serial_var.id, "quantity": 1, "serial_numbers": ["RACE-ITEM-99"]}],
+                    },
+                    raw_header_key=f"cat-conc-dup-{idx}",
+                )
+                return "ok"
+            except DRFValidationError:
+                return "rejected"
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            d1 = pool.submit(_register_dup_serial, 1)
+            d2 = pool.submit(_register_dup_serial, 2)
+            dup_outcomes = sorted([d1.result(), d2.result()])
+
+        self.assertEqual(dup_outcomes, ["ok", "rejected"])
+
+        # Deletion leaves ShopCatalogCounter.next_serial_seq strictly ahead
+        last_serial = ItemSerialNumber.objects.get(shop=self.shop, serial_number="ITEM-000004")
+        deleted_serial = last_serial.serial_number
+        last_serial.delete()
+        next_payload, _ = inv_services.record_stock_receipt(
+            self.shop.id,
+            conc_branch.id,
+            self.owner,
+            {"receipt_type": "PURCHASE_RECEIPT", "items": [{"variant_id": serial_var.id, "quantity": 1}]},
+            raw_header_key="cat-conc-after-del",
+        )
+        next_code = next_payload["movements"][0]["serial_numbers"][0]
+        self.assertEqual(next_code, "ITEM-000005")
+        self.assertNotEqual(next_code, deleted_serial)
+
+        counter.refresh_from_db()
+        self.assertEqual(counter.next_serial_seq, 6)

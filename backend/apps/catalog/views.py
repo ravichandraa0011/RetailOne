@@ -17,7 +17,16 @@ from .codes import (
     render_dynamic_qr_code,
     sanitize_filename_component,
 )
-from .models import BarcodeType, Product, ProductCategory, ProductImage, ProductStatus, ProductVariant
+from .models import (
+    BarcodeType,
+    ItemSerialNumber,
+    Product,
+    ProductCategory,
+    ProductImage,
+    ProductStatus,
+    ProductVariant,
+    SerialStatus,
+)
 from .permissions import (
     CanAccessCatalog,
     CanManageCatalog,
@@ -25,6 +34,9 @@ from .permissions import (
     is_catalog_manager,
 )
 from .serializers import (
+    ItemSerialNotesUpdateSerializer,
+    ItemSerialNumberDetailSerializer,
+    ItemSerialNumberSerializer,
     ProductCategoryCreateSerializer,
     ProductCategorySerializer,
     ProductCategoryUpdateSerializer,
@@ -54,6 +66,18 @@ class _CatalogBaseView(APIView):
         )
         if not self._is_manager(request):
             qs = qs.filter(status=ProductStatus.ACTIVE)
+        return get_object_or_404(qs)
+
+    def _get_visible_serial(self, request, shop, serial_id):
+        qs = (
+            ItemSerialNumber.objects.filter(pk=serial_id, shop=shop)
+            .select_related("product", "variant", "branch", "created_by", "updated_by")
+            .prefetch_related("events__from_branch", "events__branch", "events__actor")
+        )
+        if not self._is_manager(request):
+            qs = qs.filter(product__status=ProductStatus.ACTIVE).filter(
+                Q(variant__isnull=True) | Q(variant__is_active=True)
+            )
         return get_object_or_404(qs)
 
 
@@ -416,6 +440,154 @@ class CatalogQRResolveView(_CatalogBaseView):
             qr_raw=request.query_params.get("qr", ""),
             product_id=request.query_params.get("product_id"),
             variant_id=request.query_params.get("variant_id"),
+            serial_id=request.query_params.get("serial_id"),
             request=request,
         )
         return Response(payload, status=status.HTTP_200_OK)
+
+
+class _BaseSerialView(_CatalogBaseView):
+    def get_permissions(self):
+        if self.request.method in permissions.SAFE_METHODS:
+            return [IsAuthenticated(), CanAccessCatalog()]
+        return [IsAuthenticated(), CanManageCatalog()]
+
+    def _filtered_serials(self, request, shop, product=None, variant=None):
+        is_mgr = self._is_manager(request)
+        qs = ItemSerialNumber.objects.filter(shop=shop).select_related(
+            "product", "variant", "branch", "created_by", "updated_by"
+        )
+        if not is_mgr:
+            qs = qs.filter(product__status=ProductStatus.ACTIVE).filter(
+                Q(variant__isnull=True) | Q(variant__is_active=True)
+            )
+        if product is not None:
+            qs = qs.filter(product=product)
+        else:
+            raw_pid = request.query_params.get("product_id")
+            if raw_pid:
+                try:
+                    qs = qs.filter(product_id=uuid.UUID(str(raw_pid)))
+                except (ValueError, TypeError, AttributeError):
+                    raise ValidationError({"product_id": "Invalid product UUID."})
+
+        if variant is not None:
+            qs = qs.filter(variant=variant)
+        else:
+            raw_vid = request.query_params.get("variant_id")
+            if raw_vid:
+                try:
+                    qs = qs.filter(variant_id=uuid.UUID(str(raw_vid)))
+                except (ValueError, TypeError, AttributeError):
+                    raise ValidationError({"variant_id": "Invalid variant UUID."})
+
+        raw_bid = request.query_params.get("branch_id")
+        if raw_bid:
+            try:
+                qs = qs.filter(branch_id=uuid.UUID(str(raw_bid)))
+            except (ValueError, TypeError, AttributeError):
+                raise ValidationError({"branch_id": "Invalid branch UUID."})
+
+        status_filter = (request.query_params.get("status") or "").strip().upper()
+        if status_filter:
+            valid_statuses = {s for s, _ in SerialStatus.choices}
+            if status_filter not in valid_statuses:
+                raise ValidationError({"status": f"Invalid serial status '{status_filter}'."})
+            qs = qs.filter(status=status_filter)
+
+        search = (request.query_params.get("search") or "").strip()
+        if search:
+            qs = qs.filter(
+                Q(serial_number__icontains=search)
+                | Q(product__product_code__icontains=search)
+                | Q(product__name__icontains=search)
+                | Q(variant__sku__icontains=search)
+            )
+        return qs
+
+
+class ShopSerialListView(_BaseSerialView):
+    def get_permissions(self):
+        return [IsAuthenticated(), CanAccessCatalog()]
+
+    def get(self, request, shop_id):
+        qs = self._filtered_serials(request, request.shop)
+        return Response(ItemSerialNumberSerializer(qs, many=True).data)
+
+
+class ProductSerialListView(_BaseSerialView):
+    def get_permissions(self):
+        return [IsAuthenticated(), CanAccessCatalog()]
+
+    def get(self, request, shop_id, product_id):
+        product = self._get_visible_product(request, request.shop, product_id)
+        qs = self._filtered_serials(request, request.shop, product=product)
+        return Response(ItemSerialNumberSerializer(qs, many=True).data)
+
+
+class VariantSerialListView(_BaseSerialView):
+    def get_permissions(self):
+        return [IsAuthenticated(), CanAccessCatalog()]
+
+    def get(self, request, shop_id, product_id, variant_id):
+        is_mgr = self._is_manager(request)
+        product = self._get_visible_product(request, request.shop, product_id)
+        qs = ProductVariant.objects.filter(pk=variant_id, product=product, shop=request.shop)
+        if not is_mgr:
+            qs = qs.filter(is_active=True)
+        variant = get_object_or_404(qs)
+        qs_serials = self._filtered_serials(request, request.shop, product=product, variant=variant)
+        return Response(ItemSerialNumberSerializer(qs_serials, many=True).data)
+
+
+class SerialDetailView(_BaseSerialView):
+    def get(self, request, shop_id, serial_id):
+        serial_item = self._get_visible_serial(request, request.shop, serial_id)
+        return Response(ItemSerialNumberDetailSerializer(serial_item).data)
+
+    def patch(self, request, shop_id, serial_id):
+        serializer = ItemSerialNotesUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        serial_item = services.update_serial_notes(
+            request.shop.id,
+            serial_id,
+            request.user,
+            serializer.validated_data,
+        )
+        serial_item = self._get_visible_serial(request, request.shop, serial_item.id)
+        return Response(ItemSerialNumberDetailSerializer(serial_item).data)
+
+
+class SerialBarcodeView(_BaseCodeRenderView):
+    def get(self, request, shop_id, serial_id):
+        serial_item = self._get_visible_serial(request, request.shop, serial_id)
+        data, content_type, ext = render_code128_barcode(
+            serial_item.serial_number, fmt=self._render_format(request)
+        )
+        safe_sn = sanitize_filename_component(serial_item.serial_number, fallback="serial")
+        return build_rendered_code_response(
+            data,
+            content_type,
+            filename=f"barcode-{safe_sn}.{ext}",
+            download=self._is_download_requested(request),
+        )
+
+
+class SerialQRCodeView(_BaseCodeRenderView):
+    def get(self, request, shop_id, serial_id):
+        serial_item = self._get_visible_serial(request, request.shop, serial_id)
+        payload = build_catalog_qr_payload(
+            request,
+            request.shop.id,
+            serial_item.product_id,
+            serial_item.variant_id,
+            serial_id=serial_item.id,
+        )
+        data, content_type, ext = render_dynamic_qr_code(payload, fmt=self._render_format(request))
+        safe_sn = sanitize_filename_component(serial_item.serial_number, fallback="serial")
+        return build_rendered_code_response(
+            data,
+            content_type,
+            filename=f"qr-{safe_sn}.{ext}",
+            download=self._is_download_requested(request),
+        )

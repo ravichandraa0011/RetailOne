@@ -30,6 +30,10 @@ from .permissions import (
     get_permitted_branch_ids,
 )
 from .serializers import (
+    BranchSerialDamageSerializer,
+    BranchSerialRegisterSerializer,
+    BranchSerialRestockSerializer,
+    BranchSerialSelectionSerializer,
     BranchTransferCreateSerializer,
     BranchTransferSerializer,
     BranchTransferUpdateSerializer,
@@ -39,6 +43,7 @@ from .serializers import (
     StockReceiptCreateSerializer,
     StockSummaryItemSerializer,
     TransferActionReasonSerializer,
+    TransferDispatchSerializer,
     TransferIdempotencySerializer,
     TransferRedirectSerializer,
 )
@@ -282,7 +287,7 @@ class TransferListCreateView(APIView):
                 | Q(received_branch_id__in=permitted_ids)
             )
             .select_related("source_branch", "destination_branch", "received_branch")
-            .prefetch_related("items__variant__product")
+            .prefetch_related("items__variant__product", "items__serial_links")
             .order_by("-created_at", "-id")
         )
         status_filter = request.query_params.get("status")
@@ -321,7 +326,7 @@ class TransferDetailView(APIView):
                 | Q(received_branch_id__in=permitted_ids)
             )
             .select_related("source_branch", "destination_branch", "received_branch")
-            .prefetch_related("items__variant__product"),
+            .prefetch_related("items__variant__product", "items__serial_links"),
             pk=transfer_id,
         )
         return Response(BranchTransferSerializer(transfer).data)
@@ -343,7 +348,7 @@ class TransferDispatchView(APIView):
     permission_classes = [IsAuthenticated, CanManageTransfers]
 
     def post(self, request, shop_id, transfer_id):
-        serializer = TransferIdempotencySerializer(data=request.data)
+        serializer = TransferDispatchSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         payload_out, code = services.dispatch_transfer(
             request.shop.id,
@@ -485,6 +490,98 @@ class MovementReverseView(APIView):
         payload_out, code = services.reverse_stock_movement(
             request.shop.id,
             movement_id,
+            request.user,
+            serializer.validated_data,
+            raw_header_key=request.headers.get("Idempotency-Key"),
+        )
+        return Response(payload_out, status=code)
+
+
+class BranchSerialReconciliationView(APIView):
+    permission_classes = [IsAuthenticated, CanAccessBranchInventory]
+
+    def get(self, request, shop_id, branch_id):
+        raw_vid = request.query_params.get("variant_id")
+        variant_uuid = _parse_uuid_param(raw_vid, "variant_id") if raw_vid else None
+        rows = services.get_branch_serial_reconciliation(
+            request.shop, request.branch, variant_id=variant_uuid
+        )
+        return Response({"branch": str(request.branch.id), "results": rows}, status=status.HTTP_200_OK)
+
+
+class BranchSerialRegisterView(APIView):
+    permission_classes = [IsAuthenticated, CanManageBranchInventory]
+
+    def post(self, request, shop_id, branch_id):
+        serializer = BranchSerialRegisterSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        payload_out, code = services.register_branch_serials(
+            request.shop.id,
+            request.branch.id,
+            request.user,
+            serializer.validated_data,
+            raw_header_key=request.headers.get("Idempotency-Key"),
+        )
+        return Response(payload_out, status=code)
+
+
+class BranchSerialReserveView(APIView):
+    permission_classes = [IsAuthenticated, CanManageBranchInventory]
+
+    def post(self, request, shop_id, branch_id):
+        serializer = BranchSerialSelectionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        payload_out, code = services.reserve_branch_serials(
+            request.shop.id,
+            request.branch.id,
+            request.user,
+            serializer.validated_data,
+            raw_header_key=request.headers.get("Idempotency-Key"),
+        )
+        return Response(payload_out, status=code)
+
+
+class BranchSerialReleaseView(APIView):
+    permission_classes = [IsAuthenticated, CanManageBranchInventory]
+
+    def post(self, request, shop_id, branch_id):
+        serializer = BranchSerialSelectionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        payload_out, code = services.release_branch_serials(
+            request.shop.id,
+            request.branch.id,
+            request.user,
+            serializer.validated_data,
+            raw_header_key=request.headers.get("Idempotency-Key"),
+        )
+        return Response(payload_out, status=code)
+
+
+class BranchSerialDamageView(APIView):
+    permission_classes = [IsAuthenticated, CanManageBranchInventory]
+
+    def post(self, request, shop_id, branch_id):
+        serializer = BranchSerialDamageSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        payload_out, code = services.mark_serials_damaged(
+            request.shop.id,
+            request.branch.id,
+            request.user,
+            serializer.validated_data,
+            raw_header_key=request.headers.get("Idempotency-Key"),
+        )
+        return Response(payload_out, status=code)
+
+
+class BranchSerialRestockView(APIView):
+    permission_classes = [IsAuthenticated, CanManageBranchInventory]
+
+    def post(self, request, shop_id, branch_id):
+        serializer = BranchSerialRestockSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        payload_out, code = services.restock_returned_serials(
+            request.shop.id,
+            request.branch.id,
             request.user,
             serializer.validated_data,
             raw_header_key=request.headers.get("Idempotency-Key"),

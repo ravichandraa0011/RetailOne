@@ -16,6 +16,7 @@ class StockSummaryItemSerializer(serializers.ModelSerializer):
     product_name = serializers.CharField(source="product.name", read_only=True)
     product_code = serializers.CharField(source="product.product_code", read_only=True)
     product_status = serializers.CharField(source="product.status", read_only=True)
+    track_serial_numbers = serializers.BooleanField(source="product.track_serial_numbers", read_only=True)
     category_id = serializers.UUIDField(source="product.category_id", read_only=True, default=None)
     category_name = serializers.CharField(source="product.category.name", read_only=True, default=None)
     on_hand = serializers.IntegerField(read_only=True)
@@ -36,6 +37,7 @@ class StockSummaryItemSerializer(serializers.ModelSerializer):
             "product_name",
             "product_code",
             "product_status",
+            "track_serial_numbers",
             "category_id",
             "category_name",
             "on_hand",
@@ -49,6 +51,10 @@ class StockSummaryItemSerializer(serializers.ModelSerializer):
 class ReceiptItemInputSerializer(serializers.Serializer):
     variant_id = serializers.UUIDField()
     quantity = serializers.IntegerField(min_value=1)
+    serial_numbers = serializers.ListField(
+        child=serializers.CharField(max_length=64),
+        required=False,
+    )
 
 
 class StockReceiptCreateSerializer(serializers.Serializer):
@@ -75,6 +81,8 @@ class StockAdjustmentCreateSerializer(serializers.Serializer):
     variant_id = serializers.UUIDField()
     quantity = serializers.IntegerField(required=False, allow_null=True)
     counted_quantity = serializers.IntegerField(min_value=0, required=False, allow_null=True)
+    serial_ids = serializers.ListField(child=serializers.UUIDField(), required=False)
+    serial_numbers = serializers.ListField(child=serializers.CharField(max_length=64), required=False)
     reason = serializers.CharField()
     reference_code = serializers.CharField(max_length=64, required=False, allow_blank=True, default="")
     idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True)
@@ -83,6 +91,8 @@ class StockAdjustmentCreateSerializer(serializers.Serializer):
 class TransferItemInputSerializer(serializers.Serializer):
     variant_id = serializers.UUIDField()
     quantity = serializers.IntegerField(min_value=1)
+    serial_ids = serializers.ListField(child=serializers.UUIDField(), required=False)
+    serial_numbers = serializers.ListField(child=serializers.CharField(max_length=64), required=False)
 
 
 class BranchTransferCreateSerializer(serializers.Serializer):
@@ -108,6 +118,17 @@ class TransferIdempotencySerializer(serializers.Serializer):
     idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True)
 
 
+class TransferDispatchItemInputSerializer(serializers.Serializer):
+    variant_id = serializers.UUIDField()
+    serial_ids = serializers.ListField(child=serializers.UUIDField(), required=False)
+    serial_numbers = serializers.ListField(child=serializers.CharField(max_length=64), required=False)
+
+
+class TransferDispatchSerializer(serializers.Serializer):
+    idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True)
+    items = TransferDispatchItemInputSerializer(many=True, required=False)
+
+
 class TransferRedirectSerializer(serializers.Serializer):
     target_branch_id = serializers.UUIDField()
     reason = serializers.CharField()
@@ -122,13 +143,66 @@ class MovementReversalSerializer(serializers.Serializer):
 class BranchTransferItemSerializer(serializers.ModelSerializer):
     sku = serializers.CharField(source="variant.sku", read_only=True)
     product_name = serializers.CharField(source="variant.product.name", read_only=True)
+    track_serial_numbers = serializers.BooleanField(source="variant.product.track_serial_numbers", read_only=True)
     size = serializers.CharField(source="variant.size", read_only=True)
     color = serializers.CharField(source="variant.color", read_only=True)
+    serial_numbers = serializers.SerializerMethodField()
 
     class Meta:
         model = BranchTransferItem
-        fields = ["id", "variant", "sku", "product_name", "size", "color", "quantity"]
+        fields = [
+            "id",
+            "variant",
+            "sku",
+            "product_name",
+            "track_serial_numbers",
+            "size",
+            "color",
+            "quantity",
+            "serial_numbers",
+        ]
         read_only_fields = fields
+
+    def get_serial_numbers(self, obj):
+        return [link.serial_number_snapshot for link in obj.serial_links.all()]
+
+
+class BranchSerialRegisterSerializer(serializers.Serializer):
+    variant_id = serializers.UUIDField()
+    quantity = serializers.IntegerField(min_value=1, required=False)
+    serial_numbers = serializers.ListField(
+        child=serializers.CharField(max_length=64),
+        required=False,
+    )
+    notes = serializers.CharField(required=False, allow_blank=True, default="")
+    reason = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
+    idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True)
+
+
+class BranchSerialSelectionSerializer(serializers.Serializer):
+    variant_id = serializers.UUIDField(required=False, allow_null=True)
+    serial_ids = serializers.ListField(child=serializers.UUIDField(), required=False)
+    serial_numbers = serializers.ListField(child=serializers.CharField(max_length=64), required=False)
+    reference_type = serializers.CharField(max_length=32, required=False, allow_blank=True, default="")
+    reference_code = serializers.CharField(max_length=64, required=False, allow_blank=True, default="")
+    reason = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
+    idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True)
+
+
+class BranchSerialDamageSerializer(serializers.Serializer):
+    serial_ids = serializers.ListField(child=serializers.UUIDField(), required=False)
+    serial_numbers = serializers.ListField(child=serializers.CharField(max_length=64), required=False)
+    reason = serializers.CharField()
+    reference_code = serializers.CharField(max_length=64, required=False, allow_blank=True, default="")
+    idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True)
+
+
+class BranchSerialRestockSerializer(serializers.Serializer):
+    serial_ids = serializers.ListField(child=serializers.UUIDField(), required=False)
+    serial_numbers = serializers.ListField(child=serializers.CharField(max_length=64), required=False)
+    reason = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
+    reference_code = serializers.CharField(max_length=64, required=False, allow_blank=True, default="")
+    idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True)
 
 
 class BranchTransferSerializer(serializers.ModelSerializer):

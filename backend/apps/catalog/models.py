@@ -1,5 +1,7 @@
 import os
 import uuid
+from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import models
 from django.db.models import Q
 from django.db.models.functions import Length, Lower, Trim
@@ -46,6 +48,14 @@ class ProductPhotoType(models.TextChoices):
     SIDE = "SIDE", "Side"
     DETAIL = "DETAIL", "Detail"
     OTHER = "OTHER", "Other"
+
+
+class SerialStatus(models.TextChoices):
+    IN_STOCK = "IN_STOCK", "In Stock"
+    RESERVED = "RESERVED", "Reserved"
+    SOLD = "SOLD", "Sold"
+    RETURNED = "RETURNED", "Returned"
+    DAMAGED = "DAMAGED", "Damaged / Defective"
 
 
 class ProductCategory(models.Model):
@@ -104,6 +114,7 @@ class ShopCatalogCounter(models.Model):
     )
     next_product_seq = models.PositiveIntegerField(default=1)
     next_barcode_seq = models.PositiveIntegerField(default=1)
+    next_serial_seq = models.PositiveIntegerField(default=1)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -119,10 +130,17 @@ class ShopCatalogCounter(models.Model):
                 condition=Q(next_barcode_seq__gte=1),
                 name="catalog_counter_barcode_seq_positive",
             ),
+            models.CheckConstraint(
+                condition=Q(next_serial_seq__gte=1),
+                name="catalog_counter_serial_seq_positive",
+            ),
         ]
 
     def __str__(self):
-        return f"{self.shop.code}: prod={self.next_product_seq}, barcode={self.next_barcode_seq}"
+        return (
+            f"{self.shop.code}: prod={self.next_product_seq}, "
+            f"barcode={self.next_barcode_seq}, serial={self.next_serial_seq}"
+        )
 
 
 class Product(models.Model):
@@ -172,6 +190,10 @@ class Product(models.Model):
         default=ProductStatus.DRAFT,
         db_index=True,
         verbose_name="Catalog Status",
+    )
+    track_serial_numbers = models.BooleanField(
+        default=False,
+        verbose_name="Track Serial Numbers",
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -340,3 +362,184 @@ class ProductImage(models.Model):
 
     def __str__(self):
         return f"{self.product.product_code} image #{self.display_order}"
+
+
+class ItemSerialNumber(models.Model):
+    """
+    Optional shop-isolated individual physical-item serial record (`ITEM-000001`).
+    Associates an individually serialized piece to its Product and optional ProductVariant/Branch.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    shop = models.ForeignKey(
+        "shops.Shop",
+        on_delete=models.CASCADE,
+        related_name="serial_numbers",
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name="serial_numbers",
+    )
+    variant = models.ForeignKey(
+        ProductVariant,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="serial_numbers",
+    )
+    branch = models.ForeignKey(
+        "shops.Branch",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="serial_numbers",
+    )
+    serial_number = models.CharField(max_length=64, verbose_name="Serial Number")
+    status = models.CharField(
+        max_length=20,
+        choices=SerialStatus.choices,
+        default=SerialStatus.IN_STOCK,
+        db_index=True,
+    )
+    reference_type = models.CharField(max_length=32, blank=True, default="")
+    reference_id = models.UUIDField(null=True, blank=True, db_index=True)
+    reference_code = models.CharField(max_length=64, blank=True, default="")
+    notes = models.TextField(blank=True, default="")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="created_serial_numbers",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="updated_serial_numbers",
+    )
+    status_changed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "catalog_item_serial"
+        verbose_name = "Item Serial Number"
+        verbose_name_plural = "Item Serial Numbers"
+        ordering = ["shop", "-created_at", "-id"]
+        indexes = [
+            models.Index(fields=["shop", "status"], name="cat_serial_shop_status_idx"),
+            models.Index(fields=["product", "status"], name="cat_serial_prod_status_idx"),
+            models.Index(fields=["variant", "status"], name="cat_serial_var_status_idx"),
+            models.Index(fields=["shop", "branch", "status"], name="cat_serial_branch_st_idx"),
+            models.Index(fields=["shop", "reference_type", "reference_id"], name="cat_serial_ref_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["shop", "serial_number"],
+                name="unique_serial_number_per_shop",
+            ),
+            models.CheckConstraint(
+                condition=GreaterThan(Length(Trim("serial_number")), 0),
+                name="catalog_serial_number_non_blank",
+            ),
+            models.CheckConstraint(
+                condition=Q(status__in=[choice for choice, _ in SerialStatus.choices]),
+                name="catalog_serial_valid_status",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.product_id and self.shop_id and self.product.shop_id != self.shop_id:
+            raise DjangoValidationError("Serial item product must belong to the same shop.")
+        if self.variant_id:
+            if self.shop_id and self.variant.shop_id != self.shop_id:
+                raise DjangoValidationError("Serial item variant must belong to the same shop.")
+            if self.product_id and self.variant.product_id != self.product_id:
+                raise DjangoValidationError("Serial item variant must belong to the same product.")
+        if self.branch_id and self.shop_id and self.branch.shop_id != self.shop_id:
+            raise DjangoValidationError("Serial item branch must belong to the same shop.")
+
+    def __str__(self):
+        return f"{self.serial_number} ({self.product.product_code}) [{self.status}]"
+
+
+class ItemSerialEvent(models.Model):
+    """Append-only lifecycle history entry for an ItemSerialNumber."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    shop = models.ForeignKey(
+        "shops.Shop",
+        on_delete=models.CASCADE,
+        related_name="serial_events",
+    )
+    serial_item = models.ForeignKey(
+        ItemSerialNumber,
+        on_delete=models.CASCADE,
+        related_name="events",
+    )
+    from_status = models.CharField(
+        max_length=20,
+        choices=SerialStatus.choices,
+        blank=True,
+        default="",
+    )
+    to_status = models.CharField(
+        max_length=20,
+        choices=SerialStatus.choices,
+    )
+    from_branch = models.ForeignKey(
+        "shops.Branch",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="serial_events_out",
+    )
+    branch = models.ForeignKey(
+        "shops.Branch",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="serial_events",
+    )
+    reference_type = models.CharField(max_length=32, blank=True, default="")
+    reference_id = models.UUIDField(null=True, blank=True)
+    reference_code = models.CharField(max_length=64, blank=True, default="")
+    reason = models.CharField(max_length=255, blank=True, default="")
+    notes = models.TextField(blank=True, default="")
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="serial_events",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = "catalog_item_serial_event"
+        verbose_name = "Item Serial Event"
+        verbose_name_plural = "Item Serial Events"
+        ordering = ["created_at", "id"]
+        indexes = [
+            models.Index(fields=["serial_item", "created_at"], name="cat_serial_ev_item_dt_idx"),
+            models.Index(fields=["shop", "created_at"], name="cat_serial_ev_shop_dt_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(to_status__in=[choice for choice, _ in SerialStatus.choices]),
+                name="catalog_serial_ev_valid_to_st",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise DjangoValidationError("ItemSerialEvent records are immutable audit entries.")
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        prefix = self.from_status or "CREATED"
+        return f"{self.serial_item.serial_number}: {prefix} -> {self.to_status}"

@@ -23,6 +23,12 @@ class OperationType(models.TextChoices):
     MKT_ORDER_RESERVE = "MKT_ORDER_RESERVE", "Marketplace Order Reserve"
     MKT_ORDER_RELEASE = "MKT_ORDER_RELEASE", "Marketplace Order Release"
     MKT_ORDER_FULFILL = "MKT_ORDER_FULFILL", "Marketplace Order Fulfill"
+    SERIAL_REGISTER = "SERIAL_REGISTER", "Serial Registration"
+    SERIAL_RESERVE = "SERIAL_RESERVE", "Serial Reservation"
+    SERIAL_RELEASE = "SERIAL_RELEASE", "Serial Release"
+    SERIAL_DAMAGE = "SERIAL_DAMAGE", "Serial Damage Retirement"
+    POS_DRAFT_RESERVE = "POS_DRAFT_RESERVE", "POS Draft Reserve"
+    POS_DRAFT_RELEASE = "POS_DRAFT_RELEASE", "POS Draft Release"
 
 
 class MovementType(models.TextChoices):
@@ -453,3 +459,46 @@ class BranchTransferItem(models.Model):
 
     def __str__(self):
         return f"{self.transfer.transfer_number}: {self.variant.sku} x {self.quantity}"
+
+
+class BranchTransferItemSerial(models.Model):
+    """Exact ItemSerialNumber allocated/in-transit for a BranchTransferItem."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    shop = models.ForeignKey(
+        "shops.Shop",
+        on_delete=models.PROTECT,
+        related_name="transfer_serial_links",
+    )
+    transfer = models.ForeignKey(
+        BranchTransfer,
+        on_delete=models.CASCADE,
+        related_name="serial_links",
+    )
+    transfer_item = models.ForeignKey(
+        BranchTransferItem,
+        on_delete=models.CASCADE,
+        related_name="serial_links",
+    )
+    serial_item = models.ForeignKey(
+        "catalog.ItemSerialNumber",
+        on_delete=models.PROTECT,
+        related_name="transfer_links",
+    )
+    serial_number_snapshot = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "inventory_branch_transfer_item_serial"
+        verbose_name = "Branch Transfer Item Serial"
+        verbose_name_plural = "Branch Transfer Item Serials"
+        ordering = ["serial_number_snapshot", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["transfer", "serial_item"],
+                name="unique_serial_per_transfer",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.transfer.transfer_number}: {self.serial_number_snapshot}"

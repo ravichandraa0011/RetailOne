@@ -12,10 +12,16 @@ from .views import (
     ProductImageSetPrimaryView,
     ProductListCreateView,
     ProductQRCodeView,
+    ProductSerialListView,
+    SerialBarcodeView,
+    SerialDetailView,
+    SerialQRCodeView,
+    ShopSerialListView,
     VariantBarcodeView,
     VariantDetailView,
     VariantListCreateView,
     VariantQRCodeView,
+    VariantSerialListView,
 )
 
 urlpatterns = [
@@ -90,5 +96,35 @@ urlpatterns = [
         "<uuid:shop_id>/products/<uuid:product_id>/images/<uuid:image_id>/set-primary/",
         ProductImageSetPrimaryView.as_view(),
         name="catalog-product-image-set-primary",
+    ),
+    path(
+        "<uuid:shop_id>/serials/",
+        ShopSerialListView.as_view(),
+        name="catalog-shop-serials",
+    ),
+    path(
+        "<uuid:shop_id>/serials/<uuid:serial_id>/",
+        SerialDetailView.as_view(),
+        name="catalog-serial-detail",
+    ),
+    path(
+        "<uuid:shop_id>/serials/<uuid:serial_id>/barcode/",
+        SerialBarcodeView.as_view(),
+        name="catalog-serial-barcode",
+    ),
+    path(
+        "<uuid:shop_id>/serials/<uuid:serial_id>/qr/",
+        SerialQRCodeView.as_view(),
+        name="catalog-serial-qr",
+    ),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/serials/",
+        ProductSerialListView.as_view(),
+        name="catalog-product-serials",
+    ),
+    path(
+        "<uuid:shop_id>/products/<uuid:product_id>/variants/<uuid:variant_id>/serials/",
+        VariantSerialListView.as_view(),
+        name="catalog-variant-serials",
     ),
 ]

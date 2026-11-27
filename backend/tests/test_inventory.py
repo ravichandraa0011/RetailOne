@@ -10,10 +10,12 @@ from rest_framework.exceptions import PermissionDenied, ValidationError as DRFVa
 from rest_framework.test import APIClient, APITestCase
 
 from apps.catalog import services as catalog_services
+from apps.catalog.models import ItemSerialEvent, ItemSerialNumber, SerialStatus
 from apps.inventory import services as inv_services
 from apps.inventory.models import (
     BranchInventory,
     BranchTransfer,
+    BranchTransferItemSerial,
     InventoryOperation,
     MovementType,
     OperationType,
@@ -943,6 +945,330 @@ class InventoryFunctionalAndSecurityTests(APITestCase):
                 raw_header_key="cret-archived-prod",
             )
 
+    def test_serial_tracked_inventory_receipt_register_adjust_transfer_reserve_damage_restock_and_reversal(self):
+        owner_c = self._client(self.owner1, self.org1, self.shop1)
+        bm_a_c = self._client(self.branch_mgr_a, self.org1, self.shop1)
+        bm_b_c = self._client(self.branch_mgr_b, self.org1, self.shop1)
+        staff_c = self._client(self.shop_staff, self.org1, self.shop1)
+        viewer_c = self._client(self.shop_viewer, self.org1, self.shop1)
+        outsider_c = self._client(self.outsider, self.org2, self.shop2)
+
+        # Create serialized product, receive initial 2 units BEFORE enabling tracking to test reconciliation gap + register
+        s_prod = catalog_services.create_product(self.shop1.id, self.owner1, {"name": "Limited Linen Blazer"})
+        catalog_services.activate_product(self.shop1.id, s_prod.id, self.owner1)
+        s_var = catalog_services.create_variant(
+            self.shop1.id, s_prod.id, self.owner1, {"size": "40", "color": "Sand", "sku": "BLZ-SND-40"}
+        )
+
+        r_seed = bm_a_c.post(
+            f"/api/v1/shops/{self.shop1.id}/branches/{self.branch_a.id}/inventory/receipts/",
+            {"receipt_type": "OPENING_STOCK", "items": [{"variant_id": str(s_var.id), "quantity": 2}]},
+            HTTP_IDEMPOTENCY_KEY="inv-ser-seed-pre",
+            format="json",
+        )
+        self.assertEqual(r_seed.status_code, status.HTTP_201_CREATED)
+        catalog_services.update_product(self.shop1.id, s_prod.id, self.owner1, {"track_serial_numbers": True})
+
+        recon_url_a = f"/api/v1/shops/{self.shop1.id}/branches/{self.branch_a.id}/inventory/serial-reconciliation/"
+        r_recon1 = viewer_c.get(recon_url_a, {"variant_id": str(s_var.id)})
+        self.assertEqual(r_recon1.status_code, status.HTTP_200_OK)
+        row1 = r_recon1.data["results"][0]
+        self.assertFalse(row1["is_reconciled"])
+        self.assertEqual(row1["unserialized_on_hand_gap"], 2)
+        self.assertEqual(row1["on_hand"], 2)
+
+        # Registering more than gap (3 > 2) is rejected; registering exact 2 mints ITEM-000001..000002 and reconciles
+        reg_url_a = f"/api/v1/shops/{self.shop1.id}/branches/{self.branch_a.id}/inventory/serials/register/"
+        self.assertEqual(
+            bm_a_c.post(
+                reg_url_a,
+                {"variant_id": str(s_var.id), "quantity": 3},
+                HTTP_IDEMPOTENCY_KEY="inv-reg-over",
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        r_reg = bm_a_c.post(
+            reg_url_a,
+            {"variant_id": str(s_var.id), "quantity": 2, "notes": "Tagged existing stock"},
+            HTTP_IDEMPOTENCY_KEY="inv-reg-ok",
+            format="json",
+        )
+        self.assertEqual(r_reg.status_code, status.HTTP_201_CREATED)
+        self.assertEqual([s["serial_number"] for s in r_reg.data["serials"]], ["ITEM-000001", "ITEM-000002"])
+        self.assertTrue(r_reg.data["reconciliation"]["is_reconciled"])
+        self.assertEqual(r_reg.data["reconciliation"]["unserialized_on_hand_gap"], 0)
+
+        # Receipt with mix (wrong count rejected; auto + manual succeeds)
+        rec_url_a = f"/api/v1/shops/{self.shop1.id}/branches/{self.branch_a.id}/inventory/receipts/"
+        self.assertEqual(
+            bm_a_c.post(
+                rec_url_a,
+                {"receipt_type": "PURCHASE_RECEIPT", "items": [{"variant_id": str(s_var.id), "quantity": 2, "serial_numbers": ["ONLY-ONE"]}]},
+                HTTP_IDEMPOTENCY_KEY="inv-rec-mismatch",
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        r_rec = bm_a_c.post(
+            rec_url_a,
+            {"receipt_type": "PURCHASE_RECEIPT", "items": [{"variant_id": str(s_var.id), "quantity": 2, "serial_numbers": ["BLZ-MAN-10", "BLZ-MAN-11"]}]},
+            HTTP_IDEMPOTENCY_KEY="inv-rec-ok",
+            format="json",
+        )
+        self.assertEqual(r_rec.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(r_rec.data["movements"][0]["serial_numbers"], ["BLZ-MAN-10", "BLZ-MAN-11"])
+
+        # Positive FOUND adjustment auto-mints serials; negative LOSS requires exact serials
+        adj_url_a = f"/api/v1/shops/{self.shop1.id}/branches/{self.branch_a.id}/inventory/adjustments/"
+        r_found = bm_a_c.post(
+            adj_url_a,
+            {"adjustment_type": ReasonCode.FOUND, "variant_id": str(s_var.id), "quantity": 1, "reason": "Found in backroom"},
+            HTTP_IDEMPOTENCY_KEY="inv-adj-found",
+            format="json",
+        )
+        self.assertEqual(r_found.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(r_found.data["movements"][0]["serial_numbers"], ["ITEM-000003"])
+
+        self.assertEqual(
+            bm_a_c.post(
+                adj_url_a,
+                {"adjustment_type": ReasonCode.LOSS, "variant_id": str(s_var.id), "quantity": 1, "reason": "Missing item"},
+                HTTP_IDEMPOTENCY_KEY="inv-adj-loss-nosn",
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        r_loss = bm_a_c.post(
+            adj_url_a,
+            {"adjustment_type": ReasonCode.LOSS, "variant_id": str(s_var.id), "quantity": 1, "serial_numbers": ["BLZ-MAN-11"], "reason": "Lost on floor"},
+            HTTP_IDEMPOTENCY_KEY="inv-adj-loss-ok",
+            format="json",
+        )
+        self.assertEqual(r_loss.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(
+            ItemSerialNumber.objects.get(shop=self.shop1, serial_number="BLZ-MAN-11").status,
+            SerialStatus.DAMAGED,
+        )
+
+        # Reserve & Release serials via branch endpoints maintain exact available/reserved counts
+        res_url_a = f"/api/v1/shops/{self.shop1.id}/branches/{self.branch_a.id}/inventory/serials/reserve/"
+        rel_url_a = f"/api/v1/shops/{self.shop1.id}/branches/{self.branch_a.id}/inventory/serials/release/"
+        r_res = bm_a_c.post(
+            res_url_a,
+            {"serial_numbers": ["ITEM-000001"], "reference_code": "HOLD-A1", "reason": "Showroom fitting"},
+            HTTP_IDEMPOTENCY_KEY="inv-res-1",
+            format="json",
+        )
+        self.assertEqual(r_res.status_code, status.HTTP_200_OK)
+        inv_a = BranchInventory.objects.get(branch=self.branch_a, variant=s_var)
+        self.assertEqual((inv_a.on_hand, inv_a.reserved, inv_a.available), (4, 1, 3))
+
+        # Cannot damage RESERVED serial directly; release first then test damage & return restock
+        dmg_url_a = f"/api/v1/shops/{self.shop1.id}/branches/{self.branch_a.id}/inventory/serials/mark-damaged/"
+        self.assertEqual(
+            bm_a_c.post(
+                dmg_url_a,
+                {"serial_numbers": ["ITEM-000001"], "reason": "Locked by hold"},
+                HTTP_IDEMPOTENCY_KEY="inv-dmg-reserved",
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            bm_a_c.post(
+                rel_url_a,
+                {"serial_numbers": ["ITEM-000001"], "reason": "Fitting complete"},
+                HTTP_IDEMPOTENCY_KEY="inv-rel-1",
+                format="json",
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+
+        # Transfer serials: create -> edit -> dispatch -> receive at Branch B
+        t_url = f"/api/v1/shops/{self.shop1.id}/inventory/transfers/"
+        r_t1 = owner_c.post(
+            t_url,
+            {
+                "source_branch_id": str(self.branch_a.id),
+                "destination_branch_id": str(self.branch_b.id),
+                "items": [{"variant_id": str(s_var.id), "quantity": 1, "serial_numbers": ["ITEM-000001"]}],
+            },
+            HTTP_IDEMPOTENCY_KEY="inv-tr-c1",
+            format="json",
+        )
+        self.assertEqual(r_t1.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(r_t1.data["items"][0]["serial_numbers"], ["ITEM-000001"])
+        t1_id = r_t1.data["id"]
+
+        r_edit = owner_c.patch(
+            f"{t_url}{t1_id}/",
+            {"items": [{"variant_id": str(s_var.id), "quantity": 2, "serial_numbers": ["ITEM-000001", "ITEM-000002"]}]},
+            HTTP_IDEMPOTENCY_KEY="inv-tr-e1",
+            format="json",
+        )
+        self.assertEqual(r_edit.status_code, status.HTTP_200_OK)
+        self.assertEqual(BranchTransferItemSerial.objects.filter(transfer_id=t1_id).count(), 2)
+
+        r_disp = bm_a_c.post(f"{t_url}{t1_id}/dispatch/", {}, HTTP_IDEMPOTENCY_KEY="inv-tr-d1", format="json")
+        self.assertEqual(r_disp.status_code, status.HTTP_200_OK)
+        for sn in ("ITEM-000001", "ITEM-000002"):
+            s_obj = ItemSerialNumber.objects.get(shop=self.shop1, serial_number=sn)
+            self.assertEqual(s_obj.status, SerialStatus.RESERVED)
+            self.assertIsNone(s_obj.branch_id)
+            self.assertEqual(s_obj.reference_type, "TRANSFER")
+
+        # Branch A remains completely reconciled after dispatch (on_hand=2 == in_stock=2: BLZ-MAN-10 & ITEM-000003)
+        self.assertTrue(viewer_c.get(recon_url_a, {"variant_id": str(s_var.id)}).data["results"][0]["is_reconciled"])
+
+        r_recv = bm_b_c.post(f"{t_url}{t1_id}/receive/", {}, HTTP_IDEMPOTENCY_KEY="inv-tr-r1", format="json")
+        self.assertEqual(r_recv.status_code, status.HTTP_200_OK)
+        for sn in ("ITEM-000001", "ITEM-000002"):
+            s_obj = ItemSerialNumber.objects.get(shop=self.shop1, serial_number=sn)
+            self.assertEqual(s_obj.status, SerialStatus.IN_STOCK)
+            self.assertEqual(s_obj.branch_id, self.branch_b.id)
+
+        # Transfer return & redirect flows move serials back / to target branch cleanly
+        r_t2 = owner_c.post(
+            t_url,
+            {
+                "source_branch_id": str(self.branch_b.id),
+                "destination_branch_id": str(self.branch_a.id),
+                "items": [{"variant_id": str(s_var.id), "quantity": 1, "serial_numbers": ["ITEM-000002"]}],
+            },
+            HTTP_IDEMPOTENCY_KEY="inv-tr-c2",
+            format="json",
+        )
+        t2_id = r_t2.data["id"]
+        owner_c.post(f"{t_url}{t2_id}/dispatch/", {}, HTTP_IDEMPOTENCY_KEY="inv-tr-d2", format="json")
+        owner_c.post(f"{t_url}{t2_id}/return/", {"reason": "Transit damaged box"}, HTTP_IDEMPOTENCY_KEY="inv-tr-ret2", format="json")
+        s2_after_ret = ItemSerialNumber.objects.get(shop=self.shop1, serial_number="ITEM-000002")
+        self.assertEqual((s2_after_ret.status, s2_after_ret.branch_id), (SerialStatus.IN_STOCK, self.branch_b.id))
+
+        r_t3 = owner_c.post(
+            t_url,
+            {
+                "source_branch_id": str(self.branch_b.id),
+                "destination_branch_id": str(self.branch_a.id),
+                "items": [{"variant_id": str(s_var.id), "quantity": 1, "serial_numbers": ["ITEM-000002"]}],
+            },
+            HTTP_IDEMPOTENCY_KEY="inv-tr-c3",
+            format="json",
+        )
+        t3_id = r_t3.data["id"]
+        owner_c.post(f"{t_url}{t3_id}/dispatch/", {}, HTTP_IDEMPOTENCY_KEY="inv-tr-d3", format="json")
+        owner_c.post(
+            f"{t_url}{t3_id}/redirect/",
+            {"target_branch_id": str(self.branch_c.id), "reason": "Redirected to Gamma"},
+            HTTP_IDEMPOTENCY_KEY="inv-tr-red3",
+            format="json",
+        )
+        s2_after_red = ItemSerialNumber.objects.get(shop=self.shop1, serial_number="ITEM-000002")
+        self.assertEqual((s2_after_red.status, s2_after_red.branch_id), (SerialStatus.IN_STOCK, self.branch_c.id))
+
+        # Return restock vs Return damage without adding extra on_hand
+        s1_obj = ItemSerialNumber.objects.get(shop=self.shop1, serial_number="ITEM-000001")
+        inv_services.record_sale_deduction(
+            self.shop1.id,
+            self.branch_b.id,
+            self.owner1,
+            {"reference_code": "POS-INV-1", "items": [{"variant_id": s_var.id, "quantity": 1}]},
+            raw_header_key="inv-ser-sale-1",
+            serial_ids_by_variant={str(s_var.id): [str(s1_obj.id)]},
+        )
+        s1_obj.refresh_from_db()
+        catalog_services.transition_serial_record_locked(
+            s1_obj, target_status=SerialStatus.RETURNED, actor=self.owner1, reason="Returned to B"
+        )
+        restock_url_b = f"/api/v1/shops/{self.shop1.id}/branches/{self.branch_b.id}/inventory/serials/restock-returned/"
+        r_rest = bm_b_c.post(
+            restock_url_b,
+            {"serial_numbers": ["ITEM-000001"], "reference_code": "RET-B1", "reason": "Sellable pass"},
+            HTTP_IDEMPOTENCY_KEY="inv-ser-restock-1",
+            format="json",
+        )
+        self.assertEqual(r_rest.status_code, status.HTTP_201_CREATED)
+        s1_obj.refresh_from_db()
+        self.assertEqual(s1_obj.status, SerialStatus.IN_STOCK)
+        inv_b_now = BranchInventory.objects.get(branch=self.branch_b, variant=s_var)
+        self.assertEqual(inv_b_now.on_hand, 1)
+
+        # Now sell & return s1_obj again, then mark damaged directly from RETURNED -> on_hand stays 0 (no inflation!)
+        inv_services.record_sale_deduction(
+            self.shop1.id,
+            self.branch_b.id,
+            self.owner1,
+            {"reference_code": "POS-INV-2", "items": [{"variant_id": s_var.id, "quantity": 1}]},
+            raw_header_key="inv-ser-sale-2",
+            serial_ids_by_variant={str(s_var.id): [str(s1_obj.id)]},
+        )
+        s1_obj.refresh_from_db()
+        catalog_services.transition_serial_record_locked(
+            s1_obj, target_status=SerialStatus.RETURNED, actor=self.owner1, reason="Damaged return"
+        )
+        r_dmg_ret = bm_b_c.post(
+            f"/api/v1/shops/{self.shop1.id}/branches/{self.branch_b.id}/inventory/serials/mark-damaged/",
+            {"serial_numbers": ["ITEM-000001"], "reason": "Stained cuff"},
+            HTTP_IDEMPOTENCY_KEY="inv-dmg-ret-b",
+            format="json",
+        )
+        self.assertEqual(r_dmg_ret.status_code, status.HTTP_200_OK)
+        inv_b_now.refresh_from_db()
+        self.assertEqual(inv_b_now.on_hand, 0)
+        s1_obj.refresh_from_db()
+        self.assertEqual(s1_obj.status, SerialStatus.DAMAGED)
+
+        # Reversal of a serialized receipt: blocked if one serial left/changed, allowed when all untouched IN_STOCK
+        r_rev_seed = bm_a_c.post(
+            rec_url_a,
+            {"receipt_type": "PURCHASE_RECEIPT", "items": [{"variant_id": str(s_var.id), "quantity": 2, "serial_numbers": ["REV-SN-1", "REV-SN-2"]}]},
+            HTTP_IDEMPOTENCY_KEY="inv-rev-seed",
+            format="json",
+        )
+        mv_rev_id = r_rev_seed.data["movements"][0]["id"]
+        bm_a_c.post(
+            res_url_a,
+            {"serial_numbers": ["REV-SN-1"], "reason": "Temp hold blocking reversal"},
+            HTTP_IDEMPOTENCY_KEY="inv-rev-hold",
+            format="json",
+        )
+        self.assertEqual(
+            owner_c.post(
+                f"/api/v1/shops/{self.shop1.id}/inventory/movements/{mv_rev_id}/reverse/",
+                {"reason": "Wrong invoice"},
+                HTTP_IDEMPOTENCY_KEY="inv-rev-fail",
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        bm_a_c.post(
+            rel_url_a,
+            {"serial_numbers": ["REV-SN-1"], "reason": "Release for reversal"},
+            HTTP_IDEMPOTENCY_KEY="inv-rev-unhold",
+            format="json",
+        )
+        r_rev_ok = owner_c.post(
+            f"/api/v1/shops/{self.shop1.id}/inventory/movements/{mv_rev_id}/reverse/",
+            {"reason": "Wrong invoice"},
+            HTTP_IDEMPOTENCY_KEY="inv-rev-ok",
+            format="json",
+        )
+        self.assertEqual(r_rev_ok.status_code, status.HTTP_201_CREATED)
+        for sn in ("REV-SN-1", "REV-SN-2"):
+            self.assertEqual(ItemSerialNumber.objects.get(shop=self.shop1, serial_number=sn).status, SerialStatus.DAMAGED)
+
+        # Reconciliation holds across all 3 branches
+        for br in (self.branch_a, self.branch_b, self.branch_c):
+            res_br = viewer_c.get(f"/api/v1/shops/{self.shop1.id}/branches/{br.id}/inventory/serial-reconciliation/", {"variant_id": str(s_var.id)})
+            self.assertTrue(res_br.data["results"][0]["is_reconciled"], msg=f"Branch {br.code} out of reconciliation: {res_br.data}")
+
+        # RBAC & tenant isolation checks on inventory serial routes
+        self.assertEqual(staff_c.post(reg_url_a, {"variant_id": str(s_var.id), "quantity": 1}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(bm_b_c.post(res_url_a, {"serial_numbers": ["ITEM-000003"]}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(bm_b_c.get(recon_url_a).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(outsider_c.get(recon_url_a).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(outsider_c.post(dmg_url_a, {"serial_numbers": ["ITEM-000003"], "reason": "x"}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+
 
 class InventoryConcurrencyTests(TransactionTestCase):
     """Real PostgreSQL concurrent row-locking, deadlock-freedom, idempotency, and race tests."""
@@ -1225,3 +1551,112 @@ class InventoryConcurrencyTests(TransactionTestCase):
 
         after = BranchInventory.objects.get(branch=self.b1, variant=self.var).on_hand
         self.assertEqual(after, before + 5)
+
+    def test_concurrent_serial_receipt_registration_and_dispatch_damage_races(self):
+        s_prod = catalog_services.create_product(
+            self.shop.id, self.owner, {"name": "Concurrent Luxury Watch", "track_serial_numbers": False}
+        )
+        catalog_services.activate_product(self.shop.id, s_prod.id, self.owner)
+        s_var = catalog_services.create_variant(
+            self.shop.id, s_prod.id, self.owner, {"size": "OS", "color": "Gold", "sku": "WTC-GLD-01"}
+        )
+        # Seed on_hand=3 before enabling serial tracking to test concurrent register_branch_serials capacity lock
+        inv_services.record_stock_receipt(
+            self.shop.id,
+            self.b1.id,
+            self.owner,
+            {"receipt_type": "OPENING_STOCK", "items": [{"variant_id": s_var.id, "quantity": 3}]},
+            raw_header_key="inv-conc-sn-seed",
+        )
+        catalog_services.update_product(self.shop.id, s_prod.id, self.owner, {"track_serial_numbers": True})
+
+        def _reg(idx):
+            connections.close_all()
+            try:
+                inv_services.register_branch_serials(
+                    self.shop.id,
+                    self.b1.id,
+                    self.owner,
+                    {"variant_id": s_var.id, "quantity": 2},
+                    raw_header_key=f"conc-reg-{idx}",
+                )
+                return "ok"
+            except DRFValidationError:
+                return "rejected"
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            rg1 = pool.submit(_reg, 1)
+            rg2 = pool.submit(_reg, 2)
+            self.assertEqual(sorted([rg1.result(), rg2.result()]), ["ok", "rejected"])
+        self.assertEqual(
+            ItemSerialNumber.objects.filter(shop=self.shop, branch=self.b1, variant=s_var, status=SerialStatus.IN_STOCK).count(),
+            2,
+        )
+
+        # Register the remaining 1 unit and add 2 more via concurrent stock receipts -> total on_hand=5, reconciled=True
+        def _rec(idx):
+            connections.close_all()
+            try:
+                return inv_services.record_stock_receipt(
+                    self.shop.id,
+                    self.b1.id,
+                    self.owner,
+                    {"receipt_type": "PURCHASE_RECEIPT", "items": [{"variant_id": s_var.id, "quantity": 1}]},
+                    raw_header_key=f"conc-sn-rec-{idx}",
+                )[0]["movements"][0]["serial_numbers"][0]
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_rec, 1)
+            f2 = pool.submit(_rec, 2)
+            new_codes = sorted([f1.result(), f2.result()])
+        self.assertEqual(len(set(new_codes)), 2)
+
+        # Competing dispatch vs damage on the exact same serial -> strictly 1 wins
+        victim = ItemSerialNumber.objects.filter(shop=self.shop, branch=self.b1, variant=s_var, status=SerialStatus.IN_STOCK).first()
+        t_race, _ = inv_services.create_transfer(
+            self.shop.id,
+            self.owner,
+            {
+                "source_branch_id": self.b1.id,
+                "destination_branch_id": self.b2.id,
+                "items": [{"variant_id": s_var.id, "quantity": 1, "serial_ids": [victim.id]}],
+            },
+            raw_header_key="conc-sn-tr",
+        )
+
+        def _disp():
+            connections.close_all()
+            try:
+                inv_services.dispatch_transfer(self.shop.id, t_race["id"], self.owner, raw_header_key="conc-sn-disp")
+                return "dispatched"
+            except DRFValidationError:
+                return "rejected"
+            finally:
+                connections.close_all()
+
+        def _dmg():
+            connections.close_all()
+            try:
+                inv_services.mark_serials_damaged(
+                    self.shop.id,
+                    self.b1.id,
+                    self.owner,
+                    {"serial_ids": [victim.id], "reason": "Dropped"},
+                    raw_header_key="conc-sn-dmg",
+                )
+                return "damaged"
+            except DRFValidationError:
+                return "rejected"
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fd = pool.submit(_disp)
+            fm = pool.submit(_dmg)
+            outcomes = sorted([fd.result(), fm.result()])
+        self.assertIn("rejected", outcomes)
+        self.assertEqual(len([x for x in outcomes if x != "rejected"]), 1)

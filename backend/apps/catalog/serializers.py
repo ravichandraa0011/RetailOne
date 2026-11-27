@@ -4,12 +4,15 @@ from rest_framework import serializers
 from .models import (
     BarcodeType,
     GenderAudience,
+    ItemSerialEvent,
+    ItemSerialNumber,
     Product,
     ProductCategory,
     ProductImage,
     ProductPhotoType,
     ProductStatus,
     ProductVariant,
+    SerialStatus,
 )
 
 
@@ -193,6 +196,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "care_instructions",
             "base_price",
             "status",
+            "track_serial_numbers",
             "variants",
             "images",
             "created_at",
@@ -229,6 +233,7 @@ class ProductCreateSerializer(serializers.Serializer):
         allow_null=True,
         min_value=Decimal("0.00"),
     )
+    track_serial_numbers = serializers.BooleanField(required=False, default=False)
 
     def validate(self, attrs):
         if "status" in self.initial_data:
@@ -257,6 +262,7 @@ class ProductUpdateSerializer(serializers.Serializer):
         allow_null=True,
         min_value=Decimal("0.00"),
     )
+    track_serial_numbers = serializers.BooleanField(required=False)
 
     def validate(self, attrs):
         errors = {}
@@ -268,4 +274,111 @@ class ProductUpdateSerializer(serializers.Serializer):
             errors["status"] = "Use explicit /activate/ or /archive/ actions to change product status."
         if errors:
             raise serializers.ValidationError(errors)
+        return attrs
+
+
+class ItemSerialEventSerializer(serializers.ModelSerializer):
+    from_branch_code = serializers.CharField(source="from_branch.code", read_only=True, default=None)
+    branch_code = serializers.CharField(source="branch.code", read_only=True, default=None)
+    actor_email = serializers.CharField(source="actor.email", read_only=True, default=None)
+
+    class Meta:
+        model = ItemSerialEvent
+        fields = [
+            "id",
+            "shop",
+            "serial_item",
+            "from_status",
+            "to_status",
+            "from_branch",
+            "from_branch_code",
+            "branch",
+            "branch_code",
+            "reference_type",
+            "reference_id",
+            "reference_code",
+            "reason",
+            "notes",
+            "actor",
+            "actor_email",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
+class ItemSerialNumberSerializer(serializers.ModelSerializer):
+    product_code = serializers.CharField(source="product.product_code", read_only=True)
+    product_name = serializers.CharField(source="product.name", read_only=True)
+    variant_sku = serializers.CharField(source="variant.sku", read_only=True, default=None)
+    branch_code = serializers.CharField(source="branch.code", read_only=True, default=None)
+    branch_name = serializers.CharField(source="branch.name", read_only=True, default=None)
+
+    class Meta:
+        model = ItemSerialNumber
+        fields = [
+            "id",
+            "shop",
+            "product",
+            "product_code",
+            "product_name",
+            "variant",
+            "variant_sku",
+            "branch",
+            "branch_code",
+            "branch_name",
+            "serial_number",
+            "status",
+            "reference_type",
+            "reference_id",
+            "reference_code",
+            "notes",
+            "created_by",
+            "updated_by",
+            "status_changed_at",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+
+class ItemSerialNumberDetailSerializer(ItemSerialNumberSerializer):
+    events = ItemSerialEventSerializer(many=True, read_only=True)
+
+    class Meta(ItemSerialNumberSerializer.Meta):
+        fields = ItemSerialNumberSerializer.Meta.fields + ["events"]
+        read_only_fields = fields
+
+
+class ItemSerialNotesUpdateSerializer(serializers.Serializer):
+    notes = serializers.CharField(required=True, allow_blank=True)
+
+    def validate(self, attrs):
+        disallowed_workflow_fields = [
+            f
+            for f in (
+                "status",
+                "branch_id",
+                "branch",
+                "serial_number",
+                "product",
+                "product_id",
+                "variant",
+                "variant_id",
+                "shop",
+                "reference_type",
+                "reference_id",
+                "reference_code",
+            )
+            if f in self.initial_data
+        ]
+        if disallowed_workflow_fields:
+            raise serializers.ValidationError(
+                {
+                    field: (
+                        f"{field} cannot be mutated directly via catalog endpoint; "
+                        "use inventory, POS, or order workflows."
+                    )
+                    for field in disallowed_workflow_fields
+                }
+            )
         return attrs
