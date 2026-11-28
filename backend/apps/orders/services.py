@@ -9,7 +9,8 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 
-from apps.catalog.models import Product, ProductStatus, ProductVariant
+from apps.catalog import services as catalog_services
+from apps.catalog.models import ItemSerialNumber, Product, ProductStatus, ProductVariant, SerialStatus
 from apps.inventory import services as inv_services
 from apps.inventory.models import BranchInventory
 from apps.marketplace import services as mkt_services
@@ -46,12 +47,18 @@ from .models import (
     OrderActorRole,
     OrderPaymentMethod,
     OrderPaymentStatus,
+    OrderReturnDisposition,
     OrderStatusHistory,
     ShopOrder,
     ShopOrderCounter,
     ShopOrderItem,
+    ShopOrderItemSerial,
     ShopOrderOperation,
     ShopOrderOperationType,
+    ShopOrderReturn,
+    ShopOrderReturnItem,
+    ShopOrderReturnItemSerial,
+    ShopOrderReturnStatus,
     ShopOrderStatus,
 )
 
@@ -165,8 +172,21 @@ def _format_branch_address(branch: Branch) -> str:
 
 
 def serialize_shop_order_dict(shop_order: ShopOrder, items=None, history=None) -> dict:
-    item_list = list(items if items is not None else shop_order.items.all().order_by("sku_snapshot", "id"))
-    history_list = list(history if history is not None else shop_order.status_history.select_related("actor").order_by("created_at", "id"))
+    item_list = list(
+        items
+        if items is not None
+        else shop_order.items.select_related("variant", "variant__product")
+        .prefetch_related("serial_links")
+        .order_by("sku_snapshot", "id")
+    )
+    history_list = list(
+        history if history is not None else shop_order.status_history.select_related("actor").order_by("created_at", "id")
+    )
+    order_returns = list(
+        shop_order.returns.select_related("return_branch", "inspected_by", "completed_by")
+        .prefetch_related("items__serial_links")
+        .order_by("-created_at", "-id")
+    )
     parent = shop_order.marketplace_order
 
     return {
@@ -208,12 +228,14 @@ def serialize_shop_order_dict(shop_order: ShopOrder, items=None, history=None) -
         "seller_notes": shop_order.seller_notes,
         "cancellation_reason": shop_order.cancellation_reason,
         "can_buyer_cancel": shop_order.status in BUYER_CANCELLABLE_STATUSES,
+        "can_buyer_return": shop_order.status in (ShopOrderStatus.DELIVERED, ShopOrderStatus.COMPLETED),
         "items": [
             {
                 "id": str(it.id),
                 "listing_variant_id": str(it.listing_variant_id),
                 "variant_id": str(it.variant_id),
                 "allocated_branch_id": str(it.allocated_branch_id),
+                "track_serial_numbers": it.variant.product.track_serial_numbers,
                 "product_name": it.product_name_snapshot,
                 "sku": it.sku_snapshot,
                 "size": it.size_snapshot,
@@ -222,9 +244,15 @@ def serialize_shop_order_dict(shop_order: ShopOrder, items=None, history=None) -
                 "quantity": it.quantity,
                 "reserved_quantity": it.reserved_quantity,
                 "line_total": str(it.line_total),
+                "serial_numbers": [s.serial_number_snapshot for s in it.serial_links.all()],
+                "serials": [
+                    {"id": str(s.serial_item_id), "serial_number": s.serial_number_snapshot}
+                    for s in it.serial_links.all()
+                ],
             }
             for it in item_list
         ],
+        "returns": [serialize_order_return_dict(r) for r in order_returns],
         "status_history": [
             {
                 "id": str(ev.id),
@@ -349,7 +377,7 @@ def _allocate_shop_order_number(shop: Shop) -> str:
     if counter is None:
         try:
             with transaction.atomic():
-                ShopOrderCounter.objects.create(shop=shop, next_order_seq=1)
+                ShopOrderCounter.objects.create(shop=shop, next_order_seq=1, next_return_seq=1)
         except IntegrityError:
             pass
         counter = ShopOrderCounter.objects.select_for_update().get(shop=shop)
@@ -357,6 +385,90 @@ def _allocate_shop_order_number(shop: Shop) -> str:
     counter.next_order_seq = seq + 1
     counter.save(update_fields=["next_order_seq", "updated_at"])
     return f"ORD-{seq:06d}"
+
+
+def _allocate_order_return_number(shop: Shop) -> str:
+    counter = ShopOrderCounter.objects.select_for_update().filter(shop=shop).first()
+    if counter is None:
+        try:
+            with transaction.atomic():
+                ShopOrderCounter.objects.create(shop=shop, next_order_seq=1, next_return_seq=1)
+        except IntegrityError:
+            pass
+        counter = ShopOrderCounter.objects.select_for_update().get(shop=shop)
+    seq = counter.next_return_seq
+    counter.next_return_seq = seq + 1
+    counter.save(update_fields=["next_return_seq", "updated_at"])
+    return f"MRET-{seq:05d}"
+
+
+def _collect_order_serial_ids_by_pair_locked(shop_order: ShopOrder) -> dict[str, list[str]]:
+    by_pair = {}
+    for lnk in (
+        ShopOrderItemSerial.objects.select_for_update(of=("self",))
+        .filter(shop_order=shop_order)
+        .select_related("shop_order_item")
+        .order_by("id")
+    ):
+        pair_key = f"{lnk.shop_order_item.allocated_branch_id}:{lnk.shop_order_item.variant_id}"
+        by_pair.setdefault(pair_key, []).append(str(lnk.serial_item_id))
+    return by_pair
+
+
+def serialize_order_return_dict(order_return: ShopOrderReturn) -> dict:
+    item_list = list(
+        order_return.items.select_related("variant", "variant__product")
+        .prefetch_related("serial_links")
+        .order_by("sku_snapshot", "id")
+    )
+    return {
+        "id": str(order_return.id),
+        "shop_id": str(order_return.shop_id),
+        "shop_order_id": str(order_return.shop_order_id),
+        "shop_order_number": order_return.shop_order.order_number,
+        "marketplace_order_id": str(order_return.marketplace_order_id),
+        "return_branch_id": str(order_return.return_branch_id),
+        "return_branch_code": order_return.return_branch.code,
+        "inventory_operation_id": str(order_return.inventory_operation_id) if order_return.inventory_operation_id else None,
+        "return_number": order_return.return_number,
+        "status": order_return.status,
+        "reason": order_return.reason,
+        "notes": order_return.notes,
+        "inspection_notes": order_return.inspection_notes,
+        "inspected_by_email": order_return.inspected_by.email if order_return.inspected_by_id else None,
+        "completed_by_email": order_return.completed_by.email if order_return.completed_by_id else None,
+        "inspected_at": order_return.inspected_at.isoformat() if order_return.inspected_at else None,
+        "completed_at": order_return.completed_at.isoformat() if order_return.completed_at else None,
+        "created_at": order_return.created_at.isoformat(),
+        "items": [
+            {
+                "id": str(ri.id),
+                "shop_order_item_id": str(ri.shop_order_item_id),
+                "variant_id": str(ri.variant_id),
+                "track_serial_numbers": ri.variant.product.track_serial_numbers,
+                "product_name": ri.product_name_snapshot,
+                "sku": ri.sku_snapshot,
+                "quantity": ri.quantity,
+                "qty_restock": ri.qty_restock,
+                "qty_damaged": ri.qty_damaged,
+                "qty_quarantine": ri.qty_quarantine,
+                "notes": ri.notes,
+                "serial_numbers": [s.serial_number_snapshot for s in ri.serial_links.all()],
+                "serials": [
+                    {
+                        "id": str(s.id),
+                        "serial_id": str(s.serial_item_id),
+                        "shop_order_item_serial_id": str(s.shop_order_item_serial_id),
+                        "serial_number": s.serial_number_snapshot,
+                        "disposition": s.disposition,
+                        "notes": s.notes,
+                    }
+                    for s in ri.serial_links.all()
+                ],
+            }
+            for ri in item_list
+        ],
+    }
 
 
 # =============================================================================
@@ -1043,9 +1155,10 @@ def checkout_marketplace_order(buyer, validated_data: dict, raw_header_key=None)
             )
 
             inv_items = []
+            created_items = []
             for ls in sp["lines"]:
                 var = ls["variant"]
-                ShopOrderItem.objects.create(
+                ord_item = ShopOrderItem.objects.create(
                     shop_order=shop_order,
                     listing_variant=ls["offer"],
                     variant=var,
@@ -1059,6 +1172,7 @@ def checkout_marketplace_order(buyer, validated_data: dict, raw_header_key=None)
                     reserved_quantity=ls["quantity"],
                     line_total=ls["line_total"],
                 )
+                created_items.append(ord_item)
                 inv_items.append(
                     {
                         "branch_id": branch.id,
@@ -1077,7 +1191,7 @@ def checkout_marketplace_order(buyer, validated_data: dict, raw_header_key=None)
             )
 
             # Atomic reservation via apps.inventory.services (raises ConflictError on short stock -> rolls back all)
-            inv_services.reserve_marketplace_order_stock(
+            reserve_payload, _ = inv_services.reserve_marketplace_order_stock(
                 shop_id=shop.id,
                 shop_order_id=shop_order.id,
                 items=inv_items,
@@ -1085,6 +1199,18 @@ def checkout_marketplace_order(buyer, validated_data: dict, raw_header_key=None)
                 reference_code=shop_order.order_number,
                 reason=f"Reserved at checkout for {shop_order.order_number}",
             )
+            serials_by_pair = reserve_payload.get("serials_by_pair") or {}
+            for ord_item in created_items:
+                for ser_meta in serials_by_pair.get(
+                    f"{ord_item.allocated_branch_id}:{ord_item.variant_id}", []
+                ):
+                    ShopOrderItemSerial.objects.create(
+                        shop=shop,
+                        shop_order=shop_order,
+                        shop_order_item=ord_item,
+                        serial_item_id=uuid.UUID(ser_meta["id"]),
+                        serial_number_snapshot=ser_meta["serial_number"],
+                    )
             notify_orders_meta.append(
                 {
                     "shop": shop,
@@ -1217,6 +1343,7 @@ def cancel_buyer_marketplace_order(
                     expected_reserved[(it.allocated_branch_id, it.variant_id)] = it.reserved_quantity
 
             if release_items:
+                serials_by_pair = _collect_order_serial_ids_by_pair_locked(so)
                 inv_services.release_marketplace_order_stock(
                     shop_id=so.shop_id,
                     shop_order_id=so.id,
@@ -1225,7 +1352,10 @@ def cancel_buyer_marketplace_order(
                     reference_code=so.order_number,
                     reason=norm_reason or f"Buyer cancelled {so.order_number}",
                     expected_reserved_map=expected_reserved,
+                    serial_ids_by_pair=serials_by_pair or None,
                 )
+                if serials_by_pair:
+                    ShopOrderItemSerial.objects.filter(shop_order=so).delete()
                 for it in items:
                     if it.reserved_quantity > 0:
                         it.reserved_quantity = 0
@@ -1368,6 +1498,11 @@ def transition_seller_shop_order(
     key = inv_services.resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
     reason = (validated_data.get("reason") or "").strip()
     seller_notes = (validated_data.get("seller_notes") or "").strip()
+    raw_serial_assignments = validated_data.get("serial_assignments")
+    if raw_serial_assignments and action not in ("pack", "dispatch"):
+        raise ValidationError(
+            {"serial_assignments": f"serial_assignments is not permitted on action '{action}'."}
+        )
     if action == "cancel" and not reason:
         raise ValidationError({"reason": "A cancellation reason is required when cancelling as seller."})
 
@@ -1376,6 +1511,8 @@ def transition_seller_shop_order(
         canon_payload["reason"] = reason
     if seller_notes:
         canon_payload["seller_notes"] = seller_notes
+    if raw_serial_assignments:
+        canon_payload["serial_assignments"] = _normalize_order_serial_assignments(raw_serial_assignments)
 
     req_hash = _compute_order_request_hash(
         "shop",
@@ -1452,7 +1589,15 @@ def transition_seller_shop_order(
         )
         should_release = stock_action == "release"
 
-        items = list(ShopOrderItem.objects.select_for_update().filter(shop_order=target).order_by("id"))
+        items = list(
+            ShopOrderItem.objects.select_for_update()
+            .filter(shop_order=target)
+            .select_related("variant", "variant__product")
+            .order_by("id")
+        )
+        if raw_serial_assignments:
+            _apply_seller_serial_assignments_locked(target, items, actor, raw_serial_assignments)
+
         if should_fulfill or should_release:
             inv_items = []
             expected_reserved = {}
@@ -1470,6 +1615,7 @@ def transition_seller_shop_order(
                 )
                 expected_reserved[(it.allocated_branch_id, it.variant_id)] = it.reserved_quantity
 
+            serials_by_pair = _collect_order_serial_ids_by_pair_locked(target)
             if should_fulfill:
                 inv_services.fulfill_marketplace_order_stock(
                     shop_id=shop.id,
@@ -1479,6 +1625,7 @@ def transition_seller_shop_order(
                     reference_code=target.order_number,
                     reason=f"Fulfilled {target.order_number} via {action}",
                     expected_reserved_map=expected_reserved,
+                    serial_ids_by_pair=serials_by_pair or None,
                 )
             else:
                 inv_services.release_marketplace_order_stock(
@@ -1489,7 +1636,10 @@ def transition_seller_shop_order(
                     reference_code=target.order_number,
                     reason=reason,
                     expected_reserved_map=expected_reserved,
+                    serial_ids_by_pair=serials_by_pair or None,
                 )
+                if serials_by_pair:
+                    ShopOrderItemSerial.objects.filter(shop_order=target).delete()
 
             for it in items:
                 it.reserved_quantity = 0
@@ -1547,6 +1697,943 @@ def transition_seller_shop_order(
         from_status=old_status,
         to_status=to_status,
     )
+    return payload_out, status.HTTP_200_OK
+
+
+# =============================================================================
+# PHASE 16D: ORDER SERIAL ASSIGNMENT & MARKETPLACE CUSTOMER RETURNS
+# =============================================================================
+
+
+def _normalize_order_serial_assignments(raw_assignments) -> list[dict]:
+    if not raw_assignments or not isinstance(raw_assignments, list):
+        raise ValidationError({"items": "Provide serial assignments for at least one order line item."})
+    seen_items = set()
+    seen_sids = set()
+    seen_snums = set()
+    normalized = []
+    for row in raw_assignments:
+        item_id = str(uuid.UUID(str(row["shop_order_item_id"])))
+        if item_id in seen_items:
+            raise ValidationError({"items": "Duplicate shop_order_item_id in serial assignments."})
+        seen_items.add(item_id)
+        raw_sids = row.get("serial_ids") or []
+        raw_snums = row.get("serial_numbers") or []
+        if raw_sids and raw_snums:
+            raise ValidationError({"items": "Specify either serial_ids or serial_numbers per line item, not both."})
+        if not raw_sids and not raw_snums:
+            raise ValidationError({"items": "Provide serial_ids or serial_numbers for each assigned item."})
+        clean_sids = (
+            inv_services._normalize_serial_id_inputs(raw_sids, seen_global=seen_sids, field_name="serial_ids")
+            if raw_sids
+            else None
+        )
+        clean_snums = (
+            inv_services._normalize_serial_number_inputs(raw_snums, seen_global=seen_snums, field_name="serial_numbers")
+            if raw_snums
+            else None
+        )
+        entry = {"shop_order_item_id": item_id}
+        if clean_sids is not None:
+            entry["serial_ids"] = sorted(clean_sids)
+        if clean_snums is not None:
+            entry["serial_numbers"] = sorted(clean_snums)
+        normalized.append(entry)
+    normalized.sort(key=lambda x: x["shop_order_item_id"])
+    return normalized
+
+
+def _apply_seller_serial_assignments_locked(
+    shop_order: ShopOrder,
+    order_items: list[ShopOrderItem],
+    actor,
+    raw_assignments,
+):
+    norm = _normalize_order_serial_assignments(raw_assignments)
+    item_map = {str(it.id): it for it in order_items}
+
+    existing_links = list(
+        ShopOrderItemSerial.objects.select_for_update(of=("self",))
+        .filter(shop_order=shop_order)
+        .order_by("id")
+    )
+    existing_by_item = {}
+    for lnk in existing_links:
+        existing_by_item.setdefault(str(lnk.shop_order_item_id), []).append(lnk)
+
+    # Lock BranchInventories across affected pairs in deterministic order
+    inv_pairs = sorted({(it.allocated_branch_id, it.variant_id) for it in order_items}, key=lambda p: (str(p[0]), str(p[1])))
+    inv_map = inv_services._lock_and_ensure_branch_inventories(shop_order.shop, inv_pairs, create_missing=False)
+
+    # First pass: validate targets and lock all candidate serials
+    claimed_global = set()
+    plan = []
+    for entry in norm:
+        it = item_map.get(entry["shop_order_item_id"])
+        if it is None:
+            raise ValidationError({"items": f"Order item '{entry['shop_order_item_id']}' does not belong to this shop order."})
+        if not it.variant.product.track_serial_numbers:
+            raise ValidationError({"items": f"SKU '{it.sku_snapshot}' does not track serial numbers."})
+        if it.reserved_quantity <= 0:
+            raise inv_services.ConflictError(f"Order item '{it.sku_snapshot}' has no reserved quantity left to assign.")
+
+        req_vals = entry.get("serial_ids") if entry.get("serial_ids") is not None else entry.get("serial_numbers")
+        if len(req_vals) != it.reserved_quantity:
+            raise ValidationError(
+                {
+                    "items": (
+                        f"Order item '{it.sku_snapshot}' requires exact {it.reserved_quantity} serial(s), "
+                        f"got {len(req_vals)}."
+                    )
+                }
+            )
+
+        if entry.get("serial_ids") is not None:
+            req_uuids = [uuid.UUID(x) for x in entry["serial_ids"]]
+            locked = list(
+                ItemSerialNumber.objects.select_for_update()
+                .filter(shop=shop_order.shop, pk__in=req_uuids)
+                .order_by("id")
+            )
+            found_map = {str(s.id): s for s in locked}
+            target_serials = []
+            for s_id in entry["serial_ids"]:
+                ser = found_map.get(s_id)
+                if ser is None:
+                    raise ValidationError({"items": f"Serial ID '{s_id}' was not found in this shop."})
+                target_serials.append(ser)
+        else:
+            locked = list(
+                ItemSerialNumber.objects.select_for_update()
+                .filter(shop=shop_order.shop, serial_number__in=entry["serial_numbers"])
+                .order_by("id")
+            )
+            found_map = {s.serial_number: s for s in locked}
+            target_serials = []
+            for sn in entry["serial_numbers"]:
+                ser = found_map.get(sn)
+                if ser is None:
+                    raise ValidationError({"items": f"Serial '{sn}' was not found in this shop."})
+                target_serials.append(ser)
+
+        for ser in target_serials:
+            if ser.id in claimed_global:
+                raise ValidationError({"items": f"Serial '{ser.serial_number}' cannot be assigned twice."})
+            claimed_global.add(ser.id)
+            if ser.variant_id != it.variant_id or ser.branch_id != it.allocated_branch_id:
+                raise ValidationError(
+                    {
+                        "items": (
+                            f"Serial '{ser.serial_number}' does not match SKU '{it.sku_snapshot}' at fulfillment branch "
+                            f"'{shop_order.branch_code_snapshot}'."
+                        )
+                    }
+                )
+            is_already_mine = (
+                ser.status == SerialStatus.RESERVED
+                and ser.reference_type == "SHOP_ORDER"
+                and ser.reference_id == shop_order.id
+            )
+            if ser.status != SerialStatus.IN_STOCK and not is_already_mine:
+                raise ValidationError(
+                    {"items": f"Serial '{ser.serial_number}' has status '{ser.status}' and cannot be assigned."}
+                )
+
+        old_links = existing_by_item.get(str(it.id), [])
+        old_ser_map = {
+            s.id: s
+            for s in ItemSerialNumber.objects.select_for_update()
+            .filter(pk__in=[lnk.serial_item_id for lnk in old_links])
+            .order_by("id")
+        }
+        new_id_set = {s.id for s in target_serials}
+        old_id_set = set(old_ser_map.keys())
+        to_release = [old_ser_map[sid] for sid in sorted(old_id_set - new_id_set, key=str)]
+        to_reserve = [ser for ser in target_serials if ser.id not in old_id_set]
+
+        already_reserved_count = max(len(old_id_set), it.reserved_quantity)
+        needed_extra = max(0, len(target_serials) - already_reserved_count)
+        if needed_extra > 0:
+            inv = inv_map.get((it.allocated_branch_id, it.variant_id))
+            avail = inv.available if inv else 0
+            if avail < needed_extra:
+                raise inv_services.ConflictError(
+                    f"Insufficient available stock to assign serials for '{it.sku_snapshot}'."
+                )
+
+        plan.append(
+            (
+                it,
+                inv_map[(it.allocated_branch_id, it.variant_id)],
+                to_release,
+                to_reserve,
+                target_serials,
+                already_reserved_count,
+            )
+        )
+
+    # Execute swaps
+    for it, inv, to_release, to_reserve, target_serials, already_reserved_count in plan:
+        net_delta = len(target_serials) - already_reserved_count
+        if net_delta != 0:
+            inv.reserved += net_delta
+            inv.save(update_fields=["reserved", "updated_at"])
+        for ser in to_release:
+            catalog_services.transition_serial_record_locked(
+                ser,
+                target_status=SerialStatus.IN_STOCK,
+                actor=actor,
+                reference_type="",
+                reference_id=None,
+                reference_code="",
+                reason=f"Reassigned away from order {shop_order.order_number}",
+            )
+        for ser in to_reserve:
+            catalog_services.transition_serial_record_locked(
+                ser,
+                target_status=SerialStatus.RESERVED,
+                actor=actor,
+                reference_type="SHOP_ORDER",
+                reference_id=shop_order.id,
+                reference_code=shop_order.order_number,
+                reason=f"Assigned to order {shop_order.order_number}",
+            )
+        ShopOrderItemSerial.objects.filter(shop_order=shop_order, shop_order_item=it).delete()
+        for ser in target_serials:
+            ShopOrderItemSerial.objects.create(
+                shop=shop_order.shop,
+                shop_order=shop_order,
+                shop_order_item=it,
+                serial_item=ser,
+                serial_number_snapshot=ser.serial_number,
+            )
+
+
+def assign_seller_order_serials(
+    shop_id,
+    shop_order_id,
+    actor,
+    validated_data: dict,
+    *,
+    raw_header_key=None,
+    request=None,
+):
+    shop, _branch_id, mkt_order_id = _authorize_seller_order_action(
+        request,
+        shop_id,
+        shop_order_id,
+        actor,
+        manager_only=False,
+    )
+    key = inv_services.resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    norm_assignments = _normalize_order_serial_assignments(validated_data.get("items"))
+    req_hash = _compute_order_request_hash(
+        "shop",
+        shop.id,
+        ShopOrderOperationType.SHOP_ORDER_ASSIGN_SERIALS,
+        "assign_serials",
+        mkt_order_id,
+        shop_order_id,
+        {"items": norm_assignments},
+    )
+
+    with transaction.atomic():
+        claim, replay_payload, replay_status = _claim_or_replay_shop_operation(
+            shop=shop,
+            op_type=ShopOrderOperationType.SHOP_ORDER_ASSIGN_SERIALS,
+            key=key,
+            req_hash=req_hash,
+            actor=actor,
+        )
+        if claim is None:
+            return replay_payload, replay_status
+
+        mkt_order = MarketplaceOrder.objects.select_for_update().get(pk=mkt_order_id)
+        target = (
+            ShopOrder.objects.select_for_update()
+            .filter(pk=shop_order_id, shop=shop, marketplace_order=mkt_order)
+            .select_related("shop", "fulfillment_branch", "marketplace_order")
+            .first()
+        )
+        if target is None:
+            raise Http404("Shop order not found.")
+        if target.status not in (
+            ShopOrderStatus.CONFIRMED,
+            ShopOrderStatus.PACKED,
+            ShopOrderStatus.READY_FOR_PICKUP,
+        ):
+            raise inv_services.ConflictError(
+                f"Serial numbers can only be assigned while order is CONFIRMED, PACKED, or READY_FOR_PICKUP (current: '{target.status}')."
+            )
+        if target.payment_method == OrderPaymentMethod.ONLINE_PREPAID and target.payment_status != OrderPaymentStatus.PAID:
+            raise inv_services.ConflictError(
+                "Online prepaid orders cannot assign fulfillment serials until payment is PAID."
+            )
+
+        items = list(
+            ShopOrderItem.objects.select_for_update()
+            .filter(shop_order=target)
+            .select_related("variant", "variant__product")
+            .order_by("id")
+        )
+        _apply_seller_serial_assignments_locked(target, items, actor, validated_data.get("items"))
+        payload_out = serialize_shop_order_dict(target)
+        ShopOrderOperation.objects.filter(pk=claim.pk, is_finalized=False).update(
+            is_finalized=True,
+            response_status=status.HTTP_200_OK,
+            response_payload=payload_out,
+            shop_order=target,
+        )
+    return payload_out, status.HTTP_200_OK
+
+
+def create_buyer_order_return(
+    buyer,
+    marketplace_order_id,
+    shop_order_id,
+    validated_data: dict,
+    *,
+    raw_header_key=None,
+):
+    if not buyer or not buyer.is_authenticated or not buyer.is_active:
+        raise PermissionDenied("Active authenticated user required.")
+    mkt_meta = MarketplaceOrder.objects.filter(pk=marketplace_order_id).values("id", "buyer_id").first()
+    if mkt_meta is None:
+        raise Http404("Marketplace order not found.")
+    if mkt_meta["buyer_id"] != buyer.id:
+        raise PermissionDenied("You do not have permission to request a return on this order.")
+
+    so_exists = ShopOrder.objects.filter(pk=shop_order_id, marketplace_order_id=marketplace_order_id).exists()
+    if not so_exists:
+        raise Http404("Shop order not found in this marketplace order.")
+
+    key = inv_services.resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    reason = (validated_data.get("reason") or "").strip()
+    if not reason:
+        raise ValidationError({"reason": "A reason is required to request a return."})
+    notes = (validated_data.get("notes") or "").strip()
+
+    raw_items = validated_data.get("items") or []
+    seen_item_ids = set()
+    seen_sids_global = set()
+    seen_snums_global = set()
+    norm_items = []
+    for row in raw_items:
+        oi_id = str(uuid.UUID(str(row["shop_order_item_id"])))
+        if oi_id in seen_item_ids:
+            raise ValidationError({"items": "Duplicate shop_order_item_id values are not allowed."})
+        seen_item_ids.add(oi_id)
+        qty = int(row["quantity"])
+        raw_sids = row.get("serial_ids") or []
+        raw_snums = row.get("serial_numbers") or []
+        if raw_sids and raw_snums:
+            raise ValidationError({"items": "Provide either serial_ids or serial_numbers per item, not both."})
+        clean_sids = (
+            inv_services._normalize_serial_id_inputs(raw_sids, seen_global=seen_sids_global, field_name="serial_ids")
+            if raw_sids
+            else None
+        )
+        clean_snums = (
+            inv_services._normalize_serial_number_inputs(
+                raw_snums, seen_global=seen_snums_global, field_name="serial_numbers"
+            )
+            if raw_snums
+            else None
+        )
+        entry = {"shop_order_item_id": oi_id, "quantity": qty}
+        if clean_sids is not None:
+            entry["serial_ids"] = sorted(clean_sids)
+        if clean_snums is not None:
+            entry["serial_numbers"] = sorted(clean_snums)
+        norm_items.append(entry)
+    norm_items.sort(key=lambda x: x["shop_order_item_id"])
+
+    req_hash = _compute_order_request_hash(
+        "buyer",
+        buyer.id,
+        BuyerOrderOperationType.MKT_ORDER_RETURN_CREATE,
+        "create_order_return",
+        marketplace_order_id,
+        shop_order_id,
+        {"reason": reason, "notes": notes, "items": norm_items},
+    )
+
+    with transaction.atomic():
+        claim, replay_payload, replay_status = _claim_or_replay_buyer_operation(
+            buyer=buyer,
+            op_type=BuyerOrderOperationType.MKT_ORDER_RETURN_CREATE,
+            key=key,
+            req_hash=req_hash,
+        )
+        if claim is None:
+            return replay_payload, replay_status
+
+        mkt_order = MarketplaceOrder.objects.select_for_update().get(pk=marketplace_order_id)
+        if mkt_order.buyer_id != buyer.id:
+            raise PermissionDenied("You do not have permission to request a return on this order.")
+
+        so = (
+            ShopOrder.objects.select_for_update()
+            .filter(pk=shop_order_id, marketplace_order=mkt_order)
+            .select_related("shop", "fulfillment_branch", "marketplace_order")
+            .first()
+        )
+        if so is None:
+            raise Http404("Shop order not found.")
+        if so.status not in (ShopOrderStatus.DELIVERED, ShopOrderStatus.COMPLETED):
+            raise inv_services.ConflictError(
+                f"Returns can only be requested once a shop order is DELIVERED or COMPLETED (current: '{so.status}')."
+            )
+
+        list(
+            ShopOrderReturn.objects.select_for_update()
+            .filter(shop_order=so)
+            .exclude(status=ShopOrderReturnStatus.CANCELLED)
+            .order_by("id")
+        )
+        order_items_map = {
+            str(it.id): it
+            for it in ShopOrderItem.objects.select_for_update()
+            .filter(shop_order=so)
+            .select_related("variant", "variant__product")
+            .order_by("id")
+        }
+        already_qty = {}
+        for row_q in (
+            ShopOrderReturnItem.objects.filter(order_return__shop_order=so)
+            .exclude(order_return__status=ShopOrderReturnStatus.CANCELLED)
+            .values("shop_order_item_id", "quantity")
+        ):
+            already_qty[row_q["shop_order_item_id"]] = already_qty.get(row_q["shop_order_item_id"], 0) + row_q["quantity"]
+
+        active_ret_sids = set(
+            ShopOrderReturnItemSerial.objects.filter(order_return__shop_order=so)
+            .exclude(order_return__status=ShopOrderReturnStatus.CANCELLED)
+            .values_list("shop_order_item_serial_id", flat=True)
+        )
+
+        resolved_lines = []
+        for entry in norm_items:
+            oi = order_items_map.get(entry["shop_order_item_id"])
+            if oi is None:
+                raise ValidationError({"items": f"Order item '{entry['shop_order_item_id']}' does not belong to this shop order."})
+            rem = oi.quantity - already_qty.get(oi.id, 0)
+            if entry["quantity"] > rem:
+                raise ValidationError(
+                    {"items": f"SKU '{oi.sku_snapshot}' only has {rem} returnable quantity remaining."}
+                )
+
+            matched_serials = []
+            if oi.variant.product.track_serial_numbers:
+                req_vals = entry.get("serial_ids") if entry.get("serial_ids") is not None else entry.get("serial_numbers")
+                if not req_vals or len(req_vals) != entry["quantity"]:
+                    raise ValidationError(
+                        {"items": f"Serial-tracked SKU '{oi.sku_snapshot}' requires {entry['quantity']} exact delivered serial(s) to return."}
+                    )
+                links = list(
+                    ShopOrderItemSerial.objects.select_for_update(of=("self",))
+                    .filter(shop_order=so, shop_order_item=oi)
+                    .order_by("serial_number_snapshot", "id")
+                )
+                ser_objs = {
+                    s.id: s
+                    for s in ItemSerialNumber.objects.select_for_update()
+                    .filter(pk__in=[lnk.serial_item_id for lnk in links])
+                    .order_by("id")
+                }
+                by_sid = {str(lnk.serial_item_id): lnk for lnk in links}
+                by_snum = {lnk.serial_number_snapshot.upper(): lnk for lnk in links}
+                if entry.get("serial_ids") is not None:
+                    for sid_str in entry["serial_ids"]:
+                        lnk = by_sid.get(sid_str)
+                        if lnk is None:
+                            raise ValidationError({"items": f"Serial '{sid_str}' was not delivered on item '{oi.sku_snapshot}'."})
+                        matched_serials.append(lnk)
+                else:
+                    for snum in entry["serial_numbers"]:
+                        lnk = by_snum.get(snum.upper())
+                        if lnk is None:
+                            raise ValidationError({"items": f"Serial '{snum}' was not delivered on item '{oi.sku_snapshot}'."})
+                        matched_serials.append(lnk)
+                for lnk in matched_serials:
+                    if lnk.id in active_ret_sids:
+                        raise ValidationError({"items": f"Serial '{lnk.serial_number_snapshot}' already has an active return."})
+                    ser = ser_objs.get(lnk.serial_item_id)
+                    if ser is None or ser.status != SerialStatus.SOLD:
+                        raise ValidationError(
+                            {"items": f"Serial '{lnk.serial_number_snapshot}' has status '{ser.status if ser else 'UNKNOWN'}' and cannot be returned."}
+                        )
+            elif entry.get("serial_ids") or entry.get("serial_numbers"):
+                raise ValidationError({"items": f"SKU '{oi.sku_snapshot}' does not track serial numbers."})
+
+            resolved_lines.append((oi, entry["quantity"], matched_serials))
+
+        ret_number = _allocate_order_return_number(so.shop)
+        order_ret = ShopOrderReturn.objects.create(
+            shop=so.shop,
+            shop_order=so,
+            marketplace_order=mkt_order,
+            return_branch=so.fulfillment_branch,
+            buyer=buyer,
+            return_number=ret_number,
+            status=ShopOrderReturnStatus.REQUESTED,
+            reason=reason,
+            notes=notes,
+        )
+        for oi, qty, matched_serials in resolved_lines:
+            ri = ShopOrderReturnItem.objects.create(
+                order_return=order_ret,
+                shop_order_item=oi,
+                variant=oi.variant,
+                product_name_snapshot=oi.product_name_snapshot,
+                sku_snapshot=oi.sku_snapshot,
+                quantity=qty,
+            )
+            for lnk in matched_serials:
+                ShopOrderReturnItemSerial.objects.create(
+                    shop=so.shop,
+                    order_return=order_ret,
+                    return_item=ri,
+                    shop_order_item_serial=lnk,
+                    serial_item_id=lnk.serial_item_id,
+                    serial_number_snapshot=lnk.serial_number_snapshot,
+                )
+
+        payload_out = serialize_order_return_dict(order_ret)
+        BuyerOrderOperation.objects.filter(pk=claim.pk, is_finalized=False).update(
+            is_finalized=True,
+            response_status=status.HTTP_201_CREATED,
+            response_payload=payload_out,
+            marketplace_order=mkt_order,
+        )
+    return payload_out, status.HTTP_201_CREATED
+
+
+def _authorize_seller_order_return_action(request_or_none, shop_id, order_return_id, actor, *, manager_only: bool):
+    if not actor or not actor.is_authenticated or not actor.is_active:
+        raise PermissionDenied("Active authenticated user required.")
+    shop = Shop.objects.select_related("organization").filter(pk=shop_id).first()
+    if shop is None:
+        raise Http404("Shop not found.")
+    if request_or_none is not None and not _check_tampered_headers(request_or_none, shop):
+        raise PermissionDenied("Context header mismatch.")
+    org_mem = (
+        OrganizationMembership.objects.filter(
+            organization_id=shop.organization_id,
+            user=actor,
+            status=MembershipStatus.ACTIVE,
+            organization__is_active=True,
+        )
+        .select_related("organization")
+        .first()
+    )
+    if not org_mem:
+        raise PermissionDenied("Active organization membership required.")
+    shop_mem = ShopMembership.objects.filter(
+        shop=shop,
+        organization_membership=org_mem,
+        status=AssignmentStatus.ACTIVE,
+    ).first()
+    is_org_privileged = org_mem.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+    if not is_org_privileged and not shop_mem:
+        raise PermissionDenied("Active shop membership required.")
+
+    ret_meta = (
+        ShopOrderReturn.objects.filter(pk=order_return_id, shop_id=shop.id)
+        .values("id", "return_branch_id", "shop_order_id", "marketplace_order_id")
+        .first()
+    )
+    if ret_meta is None:
+        raise Http404("Order return not found in this shop.")
+    if shop.status != ShopStatus.ACTIVE:
+        raise PermissionDenied("Order return actions require an ACTIVE shop.")
+
+    branch = Branch.objects.get(pk=ret_meta["return_branch_id"])
+    effective_role, is_all_branches_mgr = get_effective_branch_role(org_mem, shop_mem, branch)
+    if manager_only:
+        allowed = bool(
+            is_org_privileged
+            or is_all_branches_mgr
+            or (shop_mem and shop_mem.role == ShopRole.SHOP_OWNER)
+            or effective_role == BranchRole.BRANCH_MANAGER
+        )
+        if not allowed:
+            raise PermissionDenied("Manager or Owner permission required for this return action.")
+    else:
+        allowed = bool(effective_role in (BranchRole.BRANCH_MANAGER, BranchRole.BRANCH_STAFF))
+        if not allowed:
+            raise PermissionDenied("Branch staff or manager permission required for this return branch.")
+    return shop, ret_meta["return_branch_id"], ret_meta["shop_order_id"], ret_meta["marketplace_order_id"]
+
+
+def inspect_seller_order_return(
+    shop_id,
+    order_return_id,
+    actor,
+    validated_data: dict,
+    *,
+    raw_header_key=None,
+    request=None,
+):
+    raw_items = validated_data.get("items") or []
+    inspection_notes = (validated_data.get("inspection_notes") or "").strip()
+
+    requires_manager = False
+    norm_items = []
+    seen_item_ids = set()
+    for row in raw_items:
+        ri_id = str(uuid.UUID(str(row["order_return_item_id"])))
+        if ri_id in seen_item_ids:
+            raise ValidationError({"items": "Duplicate order_return_item_id values are not allowed."})
+        seen_item_ids.add(ri_id)
+        raw_sdisps = row.get("serial_dispositions") or []
+        uniform_disp = row.get("disposition")
+        notes = (row.get("notes") or "").strip()
+
+        if raw_sdisps:
+            clean_sdisps = []
+            seen_ser = set()
+            for sd in raw_sdisps:
+                sd_sid = str(uuid.UUID(str(sd["serial_id"]))) if sd.get("serial_id") else None
+                sd_snum = (
+                    catalog_services.normalize_and_validate_serial_code(sd["serial_number"])
+                    if sd.get("serial_number")
+                    else None
+                )
+                if bool(sd_sid) == bool(sd_snum):
+                    raise ValidationError({"items": "Each serial_dispositions entry must specify either serial_id or serial_number."})
+                skey = f"id:{sd_sid}" if sd_sid else f"sn:{sd_snum}"
+                if skey in seen_ser:
+                    raise ValidationError({"items": "Duplicate serial reference in serial_dispositions."})
+                seen_ser.add(skey)
+                disp = sd["disposition"]
+                if disp == OrderReturnDisposition.DAMAGED_UNSELLABLE:
+                    requires_manager = True
+                entry_sd = {"disposition": disp, "notes": (sd.get("notes") or "").strip()}
+                if sd_sid:
+                    entry_sd["serial_id"] = sd_sid
+                if sd_snum:
+                    entry_sd["serial_number"] = sd_snum
+                clean_sdisps.append(entry_sd)
+            clean_sdisps.sort(key=lambda x: x.get("serial_id") or x.get("serial_number") or "")
+            norm_items.append({"order_return_item_id": ri_id, "serial_dispositions": clean_sdisps, "notes": notes})
+        elif uniform_disp:
+            if uniform_disp == OrderReturnDisposition.DAMAGED_UNSELLABLE:
+                requires_manager = True
+            norm_items.append({"order_return_item_id": ri_id, "disposition": uniform_disp, "notes": notes})
+        else:
+            q_r = int(row.get("qty_restock") or 0)
+            q_d = int(row.get("qty_damaged") or 0)
+            q_q = int(row.get("qty_quarantine") or 0)
+            if q_r + q_d + q_q <= 0:
+                raise ValidationError({"items": "Provide disposition, split quantities, or serial_dispositions."})
+            if q_d > 0:
+                requires_manager = True
+            norm_items.append(
+                {
+                    "order_return_item_id": ri_id,
+                    "qty_restock": q_r,
+                    "qty_damaged": q_d,
+                    "qty_quarantine": q_q,
+                    "notes": notes,
+                }
+            )
+    norm_items.sort(key=lambda x: x["order_return_item_id"])
+
+    shop, _branch_id, shop_order_id, mkt_order_id = _authorize_seller_order_return_action(
+        request, shop_id, order_return_id, actor, manager_only=requires_manager
+    )
+    key = inv_services.resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    req_hash = _compute_order_request_hash(
+        "shop",
+        shop.id,
+        ShopOrderOperationType.SHOP_ORDER_RETURN_INSPECT,
+        "inspect_order_return",
+        mkt_order_id,
+        shop_order_id,
+        {"order_return_id": str(order_return_id), "inspection_notes": inspection_notes, "items": norm_items},
+    )
+
+    with transaction.atomic():
+        claim, replay_payload, replay_status = _claim_or_replay_shop_operation(
+            shop=shop,
+            op_type=ShopOrderOperationType.SHOP_ORDER_RETURN_INSPECT,
+            key=key,
+            req_hash=req_hash,
+            actor=actor,
+        )
+        if claim is None:
+            return replay_payload, replay_status
+
+        order_ret = (
+            ShopOrderReturn.objects.select_for_update()
+            .filter(pk=order_return_id, shop=shop)
+            .select_related("shop_order", "return_branch")
+            .first()
+        )
+        if order_ret is None:
+            raise Http404("Order return not found.")
+        if order_ret.status not in (ShopOrderReturnStatus.REQUESTED, ShopOrderReturnStatus.INSPECTED):
+            raise inv_services.ConflictError(
+                f"Only REQUESTED or INSPECTED order returns can be inspected (current: '{order_ret.status}')."
+            )
+
+        ret_items = list(
+            ShopOrderReturnItem.objects.select_for_update()
+            .filter(order_return=order_ret)
+            .select_related("variant", "variant__product")
+            .order_by("id")
+        )
+        item_map = {str(ri.id): ri for ri in ret_items}
+        if set(item_map.keys()) != {x["order_return_item_id"] for x in norm_items}:
+            raise ValidationError({"items": "Inspection payload must cover every order return item exactly once."})
+
+        ret_serials = list(
+            ShopOrderReturnItemSerial.objects.select_for_update(of=("self",))
+            .filter(order_return=order_ret)
+            .order_by("id")
+        )
+        ser_objs_map = (
+            {
+                s.id: s
+                for s in ItemSerialNumber.objects.select_for_update()
+                .filter(pk__in=[rs.serial_item_id for rs in ret_serials])
+                .order_by("id")
+            }
+            if ret_serials
+            else {}
+        )
+        serials_by_ri = {}
+        for rs in ret_serials:
+            serials_by_ri.setdefault(str(rs.return_item_id), []).append(rs)
+
+        for entry in norm_items:
+            ri = item_map[entry["order_return_item_id"]]
+            ri_serials = serials_by_ri.get(str(ri.id), [])
+            if ri.variant.product.track_serial_numbers:
+                if len(ri_serials) != ri.quantity:
+                    raise ValidationError({"items": f"Missing returned serial links for SKU '{ri.sku_snapshot}'."})
+                if entry.get("serial_dispositions") is not None:
+                    if len(entry["serial_dispositions"]) != len(ri_serials):
+                        raise ValidationError({"items": f"serial_dispositions must cover all {len(ri_serials)} serial(s) for '{ri.sku_snapshot}'."})
+                    by_sid = {str(rs.serial_item_id): rs for rs in ri_serials}
+                    by_snum = {rs.serial_number_snapshot.upper(): rs for rs in ri_serials}
+                    pairs = []
+                    seen_r = set()
+                    for sd in entry["serial_dispositions"]:
+                        rs = by_sid.get(sd["serial_id"]) if sd.get("serial_id") else by_snum.get(sd["serial_number"].upper())
+                        if rs is None or rs.id in seen_r:
+                            raise ValidationError({"items": f"Invalid serial reference for '{ri.sku_snapshot}'."})
+                        seen_r.add(rs.id)
+                        pairs.append((rs, sd["disposition"], sd["notes"]))
+                elif entry.get("disposition"):
+                    pairs = [(rs, entry["disposition"], entry["notes"]) for rs in ri_serials]
+                else:
+                    raise ValidationError(
+                        {"items": f"Serial-tracked SKU '{ri.sku_snapshot}' requires disposition or serial_dispositions."}
+                    )
+
+                q_r = q_d = q_q = 0
+                for rs, disp, sd_notes in pairs:
+                    if disp == OrderReturnDisposition.RESTOCK_SELLABLE:
+                        q_r += 1
+                    elif disp == OrderReturnDisposition.DAMAGED_UNSELLABLE:
+                        q_d += 1
+                    else:
+                        q_q += 1
+                    rs.disposition = disp
+                    rs.notes = sd_notes
+                    rs.save(update_fields=["disposition", "notes"])
+                    ser = ser_objs_map[rs.serial_item_id]
+                    if ser.status == SerialStatus.SOLD:
+                        catalog_services.transition_serial_record_locked(
+                            ser,
+                            target_status=SerialStatus.RETURNED,
+                            actor=actor,
+                            branch=order_ret.return_branch,
+                            update_branch=True,
+                            reference_type="ORDER_RETURN",
+                            reference_id=order_ret.id,
+                            reference_code=order_ret.return_number,
+                            reason=f"Order return {order_ret.return_number} inspection ({disp})",
+                        )
+                    elif ser.status == SerialStatus.RETURNED and ser.reference_type == "ORDER_RETURN" and ser.reference_id == order_ret.id:
+                        pass
+                    else:
+                        raise ValidationError(
+                            {"items": f"Serial '{ser.serial_number}' has status '{ser.status}' and cannot be inspected."}
+                        )
+            else:
+                if entry.get("serial_dispositions"):
+                    raise ValidationError({"items": f"SKU '{ri.sku_snapshot}' does not track serial numbers."})
+                if entry.get("disposition"):
+                    d_choice = entry["disposition"]
+                    q_r = ri.quantity if d_choice == OrderReturnDisposition.RESTOCK_SELLABLE else 0
+                    q_d = ri.quantity if d_choice == OrderReturnDisposition.DAMAGED_UNSELLABLE else 0
+                    q_q = ri.quantity if d_choice == OrderReturnDisposition.QUARANTINE_REVIEW else 0
+                else:
+                    q_r = entry["qty_restock"]
+                    q_d = entry["qty_damaged"]
+                    q_q = entry["qty_quarantine"]
+                    if q_r + q_d + q_q != ri.quantity:
+                        raise ValidationError(
+                            {"items": f"Inspection quantities ({q_r}+{q_d}+{q_q}) must equal {ri.quantity} for '{ri.sku_snapshot}'."}
+                        )
+
+            if q_r > 0 and (not ri.variant.is_active or ri.variant.product.status != ProductStatus.ACTIVE):
+                raise ValidationError(
+                    {"items": f"SKU '{ri.sku_snapshot}' is inactive/archived and cannot be restocked as sellable."}
+                )
+            ri.qty_restock = q_r
+            ri.qty_damaged = q_d
+            ri.qty_quarantine = q_q
+            ri.notes = entry["notes"]
+            ri.save(update_fields=["qty_restock", "qty_damaged", "qty_quarantine", "notes"])
+
+        order_ret.status = ShopOrderReturnStatus.INSPECTED
+        if inspection_notes:
+            order_ret.inspection_notes = inspection_notes
+        order_ret.inspected_by = actor
+        order_ret.inspected_at = timezone.now()
+        order_ret.save(update_fields=["status", "inspection_notes", "inspected_by", "inspected_at", "updated_at"])
+
+        payload_out = serialize_order_return_dict(order_ret)
+        ShopOrderOperation.objects.filter(pk=claim.pk, is_finalized=False).update(
+            is_finalized=True,
+            response_status=status.HTTP_200_OK,
+            response_payload=payload_out,
+            shop_order=order_ret.shop_order,
+        )
+    return payload_out, status.HTTP_200_OK
+
+
+def complete_seller_order_return(
+    shop_id,
+    order_return_id,
+    actor,
+    validated_data: dict,
+    *,
+    raw_header_key=None,
+    request=None,
+):
+    shop, _branch_id, shop_order_id, mkt_order_id = _authorize_seller_order_return_action(
+        request, shop_id, order_return_id, actor, manager_only=True
+    )
+    key = inv_services.resolve_idempotency_key(raw_header_key, validated_data.get("idempotency_key"))
+    req_hash = _compute_order_request_hash(
+        "shop",
+        shop.id,
+        ShopOrderOperationType.SHOP_ORDER_RETURN_COMPLETE,
+        "complete_order_return",
+        mkt_order_id,
+        shop_order_id,
+        {"order_return_id": str(order_return_id)},
+    )
+
+    with transaction.atomic():
+        claim, replay_payload, replay_status = _claim_or_replay_shop_operation(
+            shop=shop,
+            op_type=ShopOrderOperationType.SHOP_ORDER_RETURN_COMPLETE,
+            key=key,
+            req_hash=req_hash,
+            actor=actor,
+        )
+        if claim is None:
+            return replay_payload, replay_status
+
+        order_ret = (
+            ShopOrderReturn.objects.select_for_update()
+            .filter(pk=order_return_id, shop=shop)
+            .select_related("shop_order", "return_branch")
+            .first()
+        )
+        if order_ret is None:
+            raise Http404("Order return not found.")
+        if order_ret.status != ShopOrderReturnStatus.INSPECTED:
+            raise inv_services.ConflictError(
+                f"Only INSPECTED order returns can be completed (current: '{order_ret.status}')."
+            )
+
+        ret_items = list(
+            ShopOrderReturnItem.objects.select_for_update()
+            .filter(order_return=order_ret)
+            .select_related("variant", "variant__product")
+            .order_by("id")
+        )
+        ret_serials = list(
+            ShopOrderReturnItemSerial.objects.select_for_update(of=("self",))
+            .filter(order_return=order_ret)
+            .select_related("return_item")
+            .order_by("id")
+        )
+        ser_objs_map = (
+            {
+                s.id: s
+                for s in ItemSerialNumber.objects.select_for_update()
+                .filter(pk__in=[rs.serial_item_id for rs in ret_serials])
+                .order_by("id")
+            }
+            if ret_serials
+            else {}
+        )
+
+        restock_serials_by_variant = {}
+        damaged_serial_links = []
+        for rs in ret_serials:
+            if rs.disposition == OrderReturnDisposition.RESTOCK_SELLABLE:
+                restock_serials_by_variant.setdefault(str(rs.return_item.variant_id), []).append(str(rs.serial_item_id))
+            elif rs.disposition == OrderReturnDisposition.DAMAGED_UNSELLABLE:
+                damaged_serial_links.append(rs)
+
+        restock_items = [
+            {"variant_id": ri.variant_id, "quantity": ri.qty_restock}
+            for ri in ret_items
+            if ri.qty_restock > 0
+        ]
+        inv_op_id = None
+        if restock_items:
+            inv_payload, _ = inv_services.record_customer_return(
+                shop_id=shop.id,
+                branch_id=order_ret.return_branch_id,
+                actor=actor,
+                validated_data={
+                    "reference_code": order_ret.return_number,
+                    "reason": f"Marketplace order return {order_ret.return_number}",
+                    "items": restock_items,
+                },
+                raw_header_key=f"order-return-complete:{order_ret.id}",
+                reference_type="ORDER_RETURN",
+                reference_id=order_ret.id,
+                serial_ids_by_variant=restock_serials_by_variant or None,
+            )
+            inv_op_id = uuid.UUID(inv_payload["operation_id"])
+
+        for rs in damaged_serial_links:
+            ser = ser_objs_map[rs.serial_item_id]
+            if ser.status == SerialStatus.RETURNED:
+                catalog_services.transition_serial_record_locked(
+                    ser,
+                    target_status=SerialStatus.DAMAGED,
+                    actor=actor,
+                    reference_type="ORDER_RETURN",
+                    reference_id=order_ret.id,
+                    reference_code=order_ret.return_number,
+                    reason=f"DAMAGED_UNSELLABLE: Order return {order_ret.return_number}",
+                )
+
+        order_ret.status = ShopOrderReturnStatus.COMPLETED
+        order_ret.inventory_operation_id = inv_op_id
+        order_ret.completed_by = actor
+        order_ret.completed_at = timezone.now()
+        order_ret.save(update_fields=["status", "inventory_operation", "completed_by", "completed_at", "updated_at"])
+
+        payload_out = serialize_order_return_dict(order_ret)
+        ShopOrderOperation.objects.filter(pk=claim.pk, is_finalized=False).update(
+            is_finalized=True,
+            response_status=status.HTTP_200_OK,
+            response_payload=payload_out,
+            shop_order=order_ret.shop_order,
+        )
     return payload_out, status.HTTP_200_OK
 
 
@@ -1627,6 +2714,7 @@ def cancel_online_order_for_payment_failure_locked(
                 expected_reserved[(it.allocated_branch_id, it.variant_id)] = it.reserved_quantity
 
         if release_items:
+            serials_by_pair = _collect_order_serial_ids_by_pair_locked(so)
             inv_services.release_marketplace_order_stock(
                 shop_id=so.shop_id,
                 shop_order_id=so.id,
@@ -1635,7 +2723,10 @@ def cancel_online_order_for_payment_failure_locked(
                 reference_code=so.order_number,
                 reason=reason,
                 expected_reserved_map=expected_reserved,
+                serial_ids_by_pair=serials_by_pair or None,
             )
+            if serials_by_pair:
+                ShopOrderItemSerial.objects.filter(shop_order=so).delete()
             for it in items:
                 if it.reserved_quantity > 0:
                     it.reserved_quantity = 0

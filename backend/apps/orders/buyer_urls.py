@@ -4,6 +4,7 @@ from .views import (
     BuyerOrderCancelView,
     BuyerOrderDetailView,
     BuyerOrderListView,
+    BuyerOrderReturnCreateView,
     BuyerShopOrderCancelView,
     MarketplaceCartItemCreateView,
     MarketplaceCartItemDetailView,
@@ -23,5 +24,10 @@ urlpatterns = [
         "orders/<uuid:order_id>/shop-orders/<uuid:shop_order_id>/cancel/",
         BuyerShopOrderCancelView.as_view(),
         name="marketplace-buyer-shop-order-cancel",
+    ),
+    path(
+        "orders/<uuid:order_id>/shop-orders/<uuid:shop_order_id>/returns/",
+        BuyerOrderReturnCreateView.as_view(),
+        name="marketplace-buyer-order-return-create",
     ),
 ]

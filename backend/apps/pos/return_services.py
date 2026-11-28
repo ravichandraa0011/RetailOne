@@ -8,7 +8,8 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
 
-from apps.catalog.models import ProductStatus
+from apps.catalog import services as catalog_services
+from apps.catalog.models import ItemSerialNumber, ProductStatus, SerialStatus
 from apps.customers import services as customer_services
 from apps.inventory import services as inv_services
 from apps.shops.models import BranchStatus, ShopStatus
@@ -28,10 +29,12 @@ from .models import (
     POSReturnInspectionLog,
     POSReturnItem,
     POSReturnItemInspectionDetail,
+    POSReturnItemSerial,
     POSReturnRefundStatus,
     POSReturnStatus,
     POSSale,
     POSSaleItem,
+    POSSaleItemSerial,
     POSSaleStatus,
     SalePaymentStatus,
 )
@@ -132,6 +135,15 @@ def _get_sale_reserved_qty_map(sale_id, exclude_return_id=None) -> dict:
     return reserved
 
 
+def _get_sale_reserved_serial_ids(sale_id, exclude_return_id=None) -> set:
+    qs = POSReturnItemSerial.objects.filter(
+        pos_return__original_sale_id=sale_id,
+    ).exclude(pos_return__status=POSReturnStatus.CANCELLED)
+    if exclude_return_id is not None:
+        qs = qs.exclude(pos_return_id=exclude_return_id)
+    return set(qs.values_list("sale_item_serial_id", flat=True))
+
+
 def _get_payment_refund_exposure_map(sale_id, exclude_refund_id=None) -> dict:
     qs = POSRefund.objects.filter(
         original_payment__sale_id=sale_id,
@@ -230,11 +242,13 @@ def serialize_inspection_log_dict(log: POSReturnInspectionLog) -> dict:
 
 def serialize_return_item_dict(item: POSReturnItem) -> dict:
     details = list(item.inspection_details.order_by("condition", "disposition", "id"))
+    serial_links = list(item.serial_links.all())
     return {
         "id": str(item.id),
         "sale_item_id": str(item.sale_item_id),
         "variant_id": str(item.variant_id),
         "product_id": str(item.variant.product_id),
+        "track_serial_numbers": item.variant.product.track_serial_numbers,
         "product_code_snapshot": item.product_code_snapshot,
         "product_name_snapshot": item.product_name_snapshot,
         "sku_snapshot": item.sku_snapshot,
@@ -252,6 +266,18 @@ def serialize_return_item_dict(item: POSReturnItem) -> dict:
         "qty_dispose": item.qty_dispose,
         "refund_line_amount": f"{item.refund_line_amount:.2f}",
         "inspection_details": [serialize_inspection_detail_dict(d) for d in details],
+        "serial_numbers": [link.serial_number_snapshot for link in serial_links],
+        "serials": [
+            {
+                "id": str(link.id),
+                "serial_id": str(link.serial_item_id),
+                "sale_item_serial_id": str(link.sale_item_serial_id),
+                "serial_number": link.serial_number_snapshot,
+                "condition": link.condition,
+                "disposition": link.disposition,
+            }
+            for link in serial_links
+        ],
     }
 
 
@@ -288,7 +314,7 @@ def serialize_refund_dict(refund: POSRefund) -> dict:
 def serialize_return_dict(pos_return: POSReturn, include_logs=True) -> dict:
     items = list(
         pos_return.items.select_related("variant", "variant__product")
-        .prefetch_related("inspection_details")
+        .prefetch_related("inspection_details", "serial_links")
         .order_by("sku_snapshot", "id")
     )
     refunds = list(
@@ -373,7 +399,7 @@ def serialize_return_dict(pos_return: POSReturn, include_logs=True) -> dict:
 def serialize_return_receipt_dict(pos_return: POSReturn) -> dict:
     item_list = list(
         pos_return.items.select_related("variant", "variant__product")
-        .prefetch_related("inspection_details")
+        .prefetch_related("inspection_details", "serial_links")
         .order_by("sku_snapshot", "id")
     )
     refund_list = list(
@@ -447,6 +473,8 @@ def _validate_and_normalize_return_items(raw_items):
     if not raw_items or not isinstance(raw_items, list):
         raise ValidationError({"items": "At least one return item is required."})
     seen = set()
+    seen_sids_global = set()
+    seen_snums_global = set()
     normalized = []
     for row in raw_items:
         sid = str(row["sale_item_id"])
@@ -455,8 +483,31 @@ def _validate_and_normalize_return_items(raw_items):
             raise ValidationError({"items": "Duplicate sale_item_id values are not allowed in a single return."})
         if not isinstance(qty, int) or isinstance(qty, bool) or qty <= 0:
             raise ValidationError({"items": "Each returned quantity must be a positive integer."})
+        raw_sids = row.get("serial_ids")
+        raw_snums = row.get("serial_numbers")
+        if raw_sids and raw_snums:
+            raise ValidationError({"items": "Provide either serial_ids or serial_numbers per item, not both."})
+        clean_sids = (
+            inv_services._normalize_serial_id_inputs(
+                raw_sids, seen_global=seen_sids_global, field_name="serial_ids"
+            )
+            if raw_sids
+            else None
+        )
+        clean_snums = (
+            inv_services._normalize_serial_number_inputs(
+                raw_snums, seen_global=seen_snums_global, field_name="serial_numbers"
+            )
+            if raw_snums
+            else None
+        )
         seen.add(sid)
-        normalized.append({"sale_item_id": sid, "quantity": qty})
+        entry = {"sale_item_id": sid, "quantity": qty}
+        if clean_sids is not None:
+            entry["serial_ids"] = sorted(clean_sids)
+        if clean_snums is not None:
+            entry["serial_numbers"] = sorted(clean_snums)
+        normalized.append(entry)
     normalized.sort(key=lambda r: r["sale_item_id"])
     return normalized
 
@@ -474,59 +525,229 @@ def _validate_and_normalize_inspection_items(raw_items):
         seen_items.add(rid)
 
         raw_details = row.get("details")
-        if not raw_details or not isinstance(raw_details, list):
-            raise ValidationError({"items": "Each inspected item must include at least one condition/disposition detail."})
+        raw_serial_disps = row.get("serial_dispositions")
+        if not raw_details and not raw_serial_disps:
+            raise ValidationError(
+                {"items": "Each inspected item must include inspection details or per-serial dispositions."}
+            )
 
-        seen_pairs = set()
-        norm_details = []
-        for d in raw_details:
-            condition = d["condition"]
-            disposition = d["disposition"]
-            qty = d["quantity"]
-            reason_code = (d.get("reason_code") or "").strip()
-            notes = (d.get("notes") or "").strip()
+        norm_serial_disps = None
+        synthesized_counts = {}
+        synthesized_meta = {}
+        if raw_serial_disps:
+            norm_serial_disps = []
+            seen_ser_keys = set()
+            for sd in raw_serial_disps:
+                sd_sid = str(uuid.UUID(str(sd["serial_id"]))) if sd.get("serial_id") else None
+                sd_snum = (
+                    catalog_services.normalize_and_validate_serial_code(sd["serial_number"])
+                    if sd.get("serial_number")
+                    else None
+                )
+                if not sd_sid and not sd_snum:
+                    raise ValidationError(
+                        {"items": "Each serial_dispositions entry must specify serial_id or serial_number."}
+                    )
+                if sd_sid and sd_snum:
+                    raise ValidationError(
+                        {"items": "Specify either serial_id or serial_number per serial_dispositions entry."}
+                    )
+                ser_key = f"id:{sd_sid}" if sd_sid else f"sn:{sd_snum}"
+                if ser_key in seen_ser_keys:
+                    raise ValidationError({"items": "Duplicate serial reference in serial_dispositions."})
+                seen_ser_keys.add(ser_key)
 
-            if condition not in VALID_CONDITION_DISPOSITIONS:
-                raise ValidationError({"items": f"Unsupported inspection condition '{condition}'."})
-            if disposition not in VALID_CONDITION_DISPOSITIONS[condition]:
-                raise ValidationError(
-                    {
-                        "items": (
-                            f"Disposition '{disposition}' is not permitted for item condition '{condition}'."
-                        )
-                    }
-                )
-            if (condition, disposition) in seen_pairs:
-                raise ValidationError(
-                    {"items": "Duplicate (condition, disposition) pairs on the same return item are not allowed."}
-                )
-            if not isinstance(qty, int) or isinstance(qty, bool) or qty <= 0:
-                raise ValidationError({"items": "Detail quantity must be a positive integer."})
-            if disposition in DISPOSITION_REASON_REQUIRED and not reason_code:
-                raise ValidationError(
-                    {
-                        "items": (
-                            f"A reason_code is required for disposition '{disposition}' on condition '{condition}'."
-                        )
-                    }
-                )
-            if condition in MANAGER_ONLY_CONDITIONS or disposition in MANAGER_ONLY_DISPOSITIONS:
-                requires_manager = True
+                condition = sd["condition"]
+                disposition = sd["disposition"]
+                reason_code = (sd.get("reason_code") or "").strip()
+                notes = (sd.get("notes") or "").strip()
+                if condition not in VALID_CONDITION_DISPOSITIONS:
+                    raise ValidationError({"items": f"Unsupported inspection condition '{condition}'."})
+                if disposition not in VALID_CONDITION_DISPOSITIONS[condition]:
+                    raise ValidationError(
+                        {"items": f"Disposition '{disposition}' is not permitted for item condition '{condition}'."}
+                    )
+                if disposition in DISPOSITION_REASON_REQUIRED and not reason_code:
+                    raise ValidationError(
+                        {
+                            "items": (
+                                f"A reason_code is required for disposition '{disposition}' on condition '{condition}'."
+                            )
+                        }
+                    )
+                if condition in MANAGER_ONLY_CONDITIONS or disposition in MANAGER_ONLY_DISPOSITIONS:
+                    requires_manager = True
 
-            seen_pairs.add((condition, disposition))
-            norm_details.append(
-                {
+                pair = (condition, disposition)
+                synthesized_counts[pair] = synthesized_counts.get(pair, 0) + 1
+                if pair not in synthesized_meta:
+                    synthesized_meta[pair] = (reason_code, notes)
+                entry_sd = {
                     "condition": condition,
                     "disposition": disposition,
-                    "quantity": qty,
                     "reason_code": reason_code,
                     "notes": notes,
                 }
-            )
+                if sd_sid:
+                    entry_sd["serial_id"] = sd_sid
+                if sd_snum:
+                    entry_sd["serial_number"] = sd_snum
+                norm_serial_disps.append(entry_sd)
+            norm_serial_disps.sort(key=lambda x: x.get("serial_id") or x.get("serial_number") or "")
+
+        norm_details = []
+        if raw_details:
+            seen_pairs = set()
+            for d in raw_details:
+                condition = d["condition"]
+                disposition = d["disposition"]
+                qty = d["quantity"]
+                reason_code = (d.get("reason_code") or "").strip()
+                notes = (d.get("notes") or "").strip()
+
+                if condition not in VALID_CONDITION_DISPOSITIONS:
+                    raise ValidationError({"items": f"Unsupported inspection condition '{condition}'."})
+                if disposition not in VALID_CONDITION_DISPOSITIONS[condition]:
+                    raise ValidationError(
+                        {
+                            "items": (
+                                f"Disposition '{disposition}' is not permitted for item condition '{condition}'."
+                            )
+                        }
+                    )
+                if (condition, disposition) in seen_pairs:
+                    raise ValidationError(
+                        {"items": "Duplicate (condition, disposition) pairs on the same return item are not allowed."}
+                    )
+                if not isinstance(qty, int) or isinstance(qty, bool) or qty <= 0:
+                    raise ValidationError({"items": "Detail quantity must be a positive integer."})
+                if disposition in DISPOSITION_REASON_REQUIRED and not reason_code:
+                    raise ValidationError(
+                        {
+                            "items": (
+                                f"A reason_code is required for disposition '{disposition}' on condition '{condition}'."
+                            )
+                        }
+                    )
+                if condition in MANAGER_ONLY_CONDITIONS or disposition in MANAGER_ONLY_DISPOSITIONS:
+                    requires_manager = True
+
+                seen_pairs.add((condition, disposition))
+                norm_details.append(
+                    {
+                        "condition": condition,
+                        "disposition": disposition,
+                        "quantity": qty,
+                        "reason_code": reason_code,
+                        "notes": notes,
+                    }
+                )
+            if norm_serial_disps is not None:
+                detail_counts = {(d["condition"], d["disposition"]): d["quantity"] for d in norm_details}
+                if detail_counts != synthesized_counts:
+                    raise ValidationError(
+                        {"items": "serial_dispositions counts by (condition, disposition) must match details."}
+                    )
+        else:
+            for (cond, disp), qty in synthesized_counts.items():
+                rc, nt = synthesized_meta[(cond, disp)]
+                norm_details.append(
+                    {
+                        "condition": cond,
+                        "disposition": disp,
+                        "quantity": qty,
+                        "reason_code": rc,
+                        "notes": nt,
+                    }
+                )
+
         norm_details.sort(key=lambda d: (d["condition"], d["disposition"]))
-        normalized.append({"return_item_id": rid, "details": norm_details})
+        item_norm = {"return_item_id": rid, "details": norm_details}
+        if norm_serial_disps is not None:
+            item_norm["serial_dispositions"] = norm_serial_disps
+        normalized.append(item_norm)
     normalized.sort(key=lambda r: r["return_item_id"])
     return normalized, requires_manager
+
+
+def _resolve_pos_return_line_serials_locked(
+    *,
+    sale: POSSale,
+    sale_item: POSSaleItem,
+    quantity: int,
+    raw_serial_ids,
+    raw_serial_numbers,
+    reserved_sale_item_serial_ids: set,
+    seen_global_sale_item_serial_ids: set,
+) -> list[POSSaleItemSerial]:
+    is_serial_tracked = sale_item.variant.product.track_serial_numbers
+    if not is_serial_tracked:
+        if raw_serial_ids or raw_serial_numbers:
+            raise ValidationError(
+                {"items": f"Product '{sale_item.product_name_snapshot}' does not track serial numbers."}
+            )
+        return []
+
+    provided = raw_serial_ids if raw_serial_ids is not None else raw_serial_numbers
+    if not provided or len(provided) != quantity:
+        raise ValidationError(
+            {
+                "items": (
+                    f"Serial-tracked SKU '{sale_item.sku_snapshot}' requires {quantity} exact sold serial(s) for return."
+                )
+            }
+        )
+
+    sale_serial_links = list(
+        POSSaleItemSerial.objects.select_for_update(of=("self",))
+        .filter(sale=sale, sale_item=sale_item)
+        .order_by("serial_number_snapshot", "id")
+    )
+    serial_objs = {
+        s.id: s
+        for s in ItemSerialNumber.objects.select_for_update()
+        .filter(pk__in=[lnk.serial_item_id for lnk in sale_serial_links])
+        .order_by("id")
+    }
+    by_sid = {str(lnk.serial_item_id): lnk for lnk in sale_serial_links}
+    by_snum = {lnk.serial_number_snapshot.upper(): lnk for lnk in sale_serial_links}
+
+    matched = []
+    if raw_serial_ids is not None:
+        for req_id in raw_serial_ids:
+            lnk = by_sid.get(str(req_id))
+            if lnk is None:
+                raise ValidationError(
+                    {"items": f"Serial ID '{req_id}' was not sold on line '{sale_item.sku_snapshot}'."}
+                )
+            matched.append(lnk)
+    else:
+        for req_sn in raw_serial_numbers:
+            norm_sn = catalog_services.normalize_and_validate_serial_code(req_sn)
+            lnk = by_snum.get(norm_sn.upper())
+            if lnk is None:
+                raise ValidationError(
+                    {"items": f"Serial '{norm_sn}' was not sold on line '{sale_item.sku_snapshot}'."}
+                )
+            matched.append(lnk)
+
+    for lnk in matched:
+        if lnk.id in reserved_sale_item_serial_ids or lnk.id in seen_global_sale_item_serial_ids:
+            raise ValidationError(
+                {"items": f"Serial '{lnk.serial_number_snapshot}' is already included in an active return."}
+            )
+        ser = serial_objs.get(lnk.serial_item_id)
+        if ser is None or ser.status != SerialStatus.SOLD:
+            raise ValidationError(
+                {
+                    "items": (
+                        f"Serial '{lnk.serial_number_snapshot}' has status '{ser.status if ser else 'UNKNOWN'}' "
+                        "and cannot be returned."
+                    )
+                }
+            )
+        seen_global_sale_item_serial_ids.add(lnk.id)
+    return matched
 
 
 def get_sale_return_eligibility(shop, branch, sale: POSSale) -> dict:
@@ -541,19 +762,37 @@ def get_sale_return_eligibility(shop, branch, sale: POSSale) -> dict:
     same_branch_eligible = sale.branch_id == branch.id
 
     reserved_qty_map = _get_sale_reserved_qty_map(sale.id)
+    reserved_serial_ids = _get_sale_reserved_serial_ids(sale.id)
     payment_exposure_map = _get_payment_refund_exposure_map(sale.id)
 
     item_rows = []
     total_remaining_qty = 0
-    for si in sale.items.select_related("variant", "variant__product").order_by("sku_snapshot", "id"):
+    for si in (
+        sale.items.select_related("variant", "variant__product")
+        .prefetch_related("serial_links__serial_item")
+        .order_by("sku_snapshot", "id")
+    ):
         reserved = reserved_qty_map.get(si.id, 0)
         remaining = max(0, si.quantity - reserved)
         total_remaining_qty += remaining
         sku_restock_eligible = bool(si.variant.is_active and si.variant.product.status == ProductStatus.ACTIVE)
+        sold_serials = [
+            {
+                "sale_item_serial_id": str(lnk.id),
+                "serial_id": str(lnk.serial_item_id),
+                "serial_number": lnk.serial_number_snapshot,
+                "status": lnk.serial_item.status,
+                "is_returned_or_in_return": bool(
+                    lnk.id in reserved_serial_ids or lnk.serial_item.status != SerialStatus.SOLD
+                ),
+            }
+            for lnk in si.serial_links.all()
+        ]
         item_rows.append(
             {
                 "sale_item_id": str(si.id),
                 "variant_id": str(si.variant_id),
+                "track_serial_numbers": si.variant.product.track_serial_numbers,
                 "product_code_snapshot": si.product_code_snapshot,
                 "product_name_snapshot": si.product_name_snapshot,
                 "sku_snapshot": si.sku_snapshot,
@@ -565,6 +804,7 @@ def get_sale_return_eligibility(shop, branch, sale: POSSale) -> dict:
                 "reserved_or_returned_quantity": reserved,
                 "remaining_returnable_quantity": remaining,
                 "sku_restock_eligible": sku_restock_eligible,
+                "sold_serials": sold_serials,
             }
         )
 
@@ -700,10 +940,12 @@ def create_draft_return(shop_id, branch_id, actor, validated_data, raw_header_ke
             str(si.id): si
             for si in POSSaleItem.objects.select_for_update(of=("self",))
             .filter(sale=sale)
-            .select_related("variant")
+            .select_related("variant", "variant__product")
             .order_by("id")
         }
         reserved_map = _get_sale_reserved_qty_map(sale.id)
+        reserved_serial_ids = _get_sale_reserved_serial_ids(sale.id)
+        seen_global_serials = set()
 
         subtotal = ZERO_MONEY
         resolved_lines = []
@@ -722,9 +964,18 @@ def create_draft_return(shop_id, branch_id, actor, validated_data, raw_header_ke
                         )
                     }
                 )
+            matched_serials = _resolve_pos_return_line_serials_locked(
+                sale=sale,
+                sale_item=si,
+                quantity=row["quantity"],
+                raw_serial_ids=row.get("serial_ids"),
+                raw_serial_numbers=row.get("serial_numbers"),
+                reserved_sale_item_serial_ids=reserved_serial_ids,
+                seen_global_sale_item_serial_ids=seen_global_serials,
+            )
             line_refund = (Decimal(row["quantity"]) * si.unit_price).quantize(MONEY_QUANTUM)
             subtotal += line_refund
-            resolved_lines.append((si, row["quantity"], line_refund))
+            resolved_lines.append((si, row["quantity"], line_refund, matched_serials))
 
         linked_customer = None
         if explicit_customer_uuid is not None:
@@ -761,8 +1012,8 @@ def create_draft_return(shop_id, branch_id, actor, validated_data, raw_header_ke
             created_by=actor,
         )
 
-        for si, qty, line_refund in resolved_lines:
-            POSReturnItem.objects.create(
+        for si, qty, line_refund, matched_serials in resolved_lines:
+            ri = POSReturnItem.objects.create(
                 pos_return=pos_return,
                 sale_item=si,
                 variant=si.variant,
@@ -778,6 +1029,15 @@ def create_draft_return(shop_id, branch_id, actor, validated_data, raw_header_ke
                 inspection_condition=POSReturnCondition.UNINSPECTED,
                 refund_line_amount=line_refund,
             )
+            for s_lnk in matched_serials:
+                POSReturnItemSerial.objects.create(
+                    shop=shop,
+                    pos_return=pos_return,
+                    return_item=ri,
+                    sale_item_serial=s_lnk,
+                    serial_item_id=s_lnk.serial_item_id,
+                    serial_number_snapshot=s_lnk.serial_number_snapshot,
+                )
 
         payload_out = serialize_return_dict(pos_return)
         _record_pos_op(
@@ -865,10 +1125,12 @@ def update_draft_return(shop_id, branch_id, return_id, actor, validated_data, ra
                 str(si.id): si
                 for si in POSSaleItem.objects.select_for_update(of=("self",))
                 .filter(sale=sale)
-                .select_related("variant")
+                .select_related("variant", "variant__product")
                 .order_by("id")
             }
             reserved_map = _get_sale_reserved_qty_map(sale.id, exclude_return_id=pos_return.id)
+            reserved_serial_ids = _get_sale_reserved_serial_ids(sale.id, exclude_return_id=pos_return.id)
+            seen_global_serials = set()
 
             subtotal = ZERO_MONEY
             resolved_lines = []
@@ -887,13 +1149,22 @@ def update_draft_return(shop_id, branch_id, return_id, actor, validated_data, ra
                             )
                         }
                     )
+                matched_serials = _resolve_pos_return_line_serials_locked(
+                    sale=sale,
+                    sale_item=si,
+                    quantity=row["quantity"],
+                    raw_serial_ids=row.get("serial_ids"),
+                    raw_serial_numbers=row.get("serial_numbers"),
+                    reserved_sale_item_serial_ids=reserved_serial_ids,
+                    seen_global_sale_item_serial_ids=seen_global_serials,
+                )
                 line_refund = (Decimal(row["quantity"]) * si.unit_price).quantize(MONEY_QUANTUM)
                 subtotal += line_refund
-                resolved_lines.append((si, row["quantity"], line_refund))
+                resolved_lines.append((si, row["quantity"], line_refund, matched_serials))
 
             pos_return.items.all().delete()
-            for si, qty, line_refund in resolved_lines:
-                POSReturnItem.objects.create(
+            for si, qty, line_refund, matched_serials in resolved_lines:
+                ri = POSReturnItem.objects.create(
                     pos_return=pos_return,
                     sale_item=si,
                     variant=si.variant,
@@ -909,6 +1180,15 @@ def update_draft_return(shop_id, branch_id, return_id, actor, validated_data, ra
                     inspection_condition=POSReturnCondition.UNINSPECTED,
                     refund_line_amount=line_refund,
                 )
+                for s_lnk in matched_serials:
+                    POSReturnItemSerial.objects.create(
+                        shop=shop,
+                        pos_return=pos_return,
+                        return_item=ri,
+                        sale_item_serial=s_lnk,
+                        serial_item_id=s_lnk.serial_item_id,
+                        serial_number_snapshot=s_lnk.serial_number_snapshot,
+                    )
 
             pos_return.return_subtotal_amount = subtotal
         if has_customer_id:
@@ -1020,6 +1300,18 @@ def cancel_return(shop_id, branch_id, return_id, actor, validated_data=None, raw
             raise ValidationError(
                 {"refunds": "Cancel active refund requests on this return before cancelling the return."}
             )
+        ret_serial_links = list(POSReturnItemSerial.objects.select_for_update().filter(pos_return=pos_return))
+        if ret_serial_links:
+            ser_statuses = set(
+                ItemSerialNumber.objects.select_for_update()
+                .filter(pk__in=[s.serial_item_id for s in ret_serial_links])
+                .values_list("status", flat=True)
+            )
+            if any(st != SerialStatus.SOLD for st in ser_statuses):
+                raise inv_services.ConflictError(
+                    "Cannot cancel an inspected return whose serialized items have already entered RETURNED status; "
+                    "complete the return or handle via inventory reconciliation."
+                )
 
         pos_return.status = POSReturnStatus.CANCELLED
         pos_return.cancellation_reason = reason
@@ -1114,6 +1406,24 @@ def inspect_return(shop_id, branch_id, return_id, actor, validated_data, raw_hea
             raise ValidationError({"items": "Inspection payload must cover every item on this return exactly once."})
 
         variant_map = inv_services._lock_products_and_variants(shop, [item.variant_id for item in return_items])
+        all_ret_serials = list(
+            POSReturnItemSerial.objects.select_for_update(of=("self",))
+            .filter(pos_return=pos_return)
+            .order_by("id")
+        )
+        serial_objs_map = (
+            {
+                s.id: s
+                for s in ItemSerialNumber.objects.select_for_update()
+                .filter(pk__in=[rs.serial_item_id for rs in all_ret_serials])
+                .order_by("id")
+            }
+            if all_ret_serials
+            else {}
+        )
+        ret_serials_by_item = {}
+        for rs in all_ret_serials:
+            ret_serials_by_item.setdefault(str(rs.return_item_id), []).append(rs)
 
         now = timezone.now()
         restock_total = 0
@@ -1156,6 +1466,82 @@ def inspect_return(shop_id, branch_id, return_id, actor, validated_data, raw_hea
                             "route it to QUARANTINE_REVIEW or DAMAGED_UNSELLABLE."
                         )
                     }
+                )
+
+            item_serials = ret_serials_by_item.get(str(item.id), [])
+            req_serial_disps = row.get("serial_dispositions")
+            if variant.product.track_serial_numbers:
+                if len(item_serials) != item.returned_quantity:
+                    raise ValidationError(
+                        {"items": f"Missing serial return links for SKU '{item.sku_snapshot}'."}
+                    )
+                if req_serial_disps is not None:
+                    if len(req_serial_disps) != len(item_serials):
+                        raise ValidationError(
+                            {
+                                "items": (
+                                    f"serial_dispositions must cover all {len(item_serials)} serials "
+                                    f"on SKU '{item.sku_snapshot}'."
+                                )
+                            }
+                        )
+                    by_sid = {str(rs.serial_item_id): rs for rs in item_serials}
+                    by_snum = {rs.serial_number_snapshot.upper(): rs for rs in item_serials}
+                    matched_pairs = []
+                    seen_rs = set()
+                    for sd in req_serial_disps:
+                        rs = by_sid.get(sd["serial_id"]) if sd.get("serial_id") else by_snum.get(sd["serial_number"].upper())
+                        if rs is None or rs.id in seen_rs:
+                            raise ValidationError(
+                                {"items": f"Invalid or duplicate serial reference in serial_dispositions for '{item.sku_snapshot}'."}
+                            )
+                        seen_rs.add(rs.id)
+                        matched_pairs.append((rs, sd["condition"], sd["disposition"]))
+                else:
+                    if len(details) > 1:
+                        raise ValidationError(
+                            {
+                                "items": (
+                                    f"SKU '{item.sku_snapshot}' uses mixed dispositions; provide serial_dispositions "
+                                    "assigning each returned serial."
+                                )
+                            }
+                        )
+                    single_cond = details[0]["condition"]
+                    single_disp = details[0]["disposition"]
+                    matched_pairs = [(rs, single_cond, single_disp) for rs in item_serials]
+
+                for rs, s_cond, s_disp in matched_pairs:
+                    rs.condition = s_cond
+                    rs.disposition = s_disp
+                    rs.save(update_fields=["condition", "disposition"])
+                    ser = serial_objs_map[rs.serial_item_id]
+                    if ser.status == SerialStatus.SOLD:
+                        catalog_services.transition_serial_record_locked(
+                            ser,
+                            target_status=SerialStatus.RETURNED,
+                            actor=actor,
+                            branch=branch,
+                            update_branch=True,
+                            reference_type="POS_RETURN",
+                            reference_id=pos_return.id,
+                            reference_code=pos_return.return_number,
+                            reason=f"POS return {pos_return.return_number} inspection ({s_disp})",
+                        )
+                    elif ser.status == SerialStatus.RETURNED and ser.reference_type == "POS_RETURN" and ser.reference_id == pos_return.id:
+                        pass
+                    else:
+                        raise ValidationError(
+                            {
+                                "items": (
+                                    f"Serial '{ser.serial_number}' has status '{ser.status}' and cannot be inspected "
+                                    f"for return '{pos_return.return_number}'."
+                                )
+                            }
+                        )
+            elif req_serial_disps is not None:
+                raise ValidationError(
+                    {"items": f"Product '{item.product_name_snapshot}' does not track serial numbers."}
                 )
 
             distinct_conditions = {d["condition"] for d in details}
@@ -1950,8 +2336,39 @@ def complete_return(shop_id, branch_id, return_id, actor, validated_data=None, r
         items = list(
             POSReturnItem.objects.select_for_update(of=("self",))
             .filter(pos_return=pos_return)
+            .select_related("variant", "variant__product")
             .order_by("id")
         )
+        ret_serial_links = list(
+            POSReturnItemSerial.objects.select_for_update(of=("self",))
+            .filter(pos_return=pos_return)
+            .select_related("return_item")
+            .order_by("id")
+        )
+        serial_objs_map = (
+            {
+                s.id: s
+                for s in ItemSerialNumber.objects.select_for_update()
+                .filter(pk__in=[rs.serial_item_id for rs in ret_serial_links])
+                .order_by("id")
+            }
+            if ret_serial_links
+            else {}
+        )
+        restock_serials_by_variant = {}
+        damaged_serial_links = []
+        for rs in ret_serial_links:
+            if rs.disposition == POSReturnDisposition.RESTOCK_SELLABLE:
+                restock_serials_by_variant.setdefault(str(rs.return_item.variant_id), []).append(
+                    str(rs.serial_item_id)
+                )
+            elif rs.disposition in (
+                POSReturnDisposition.DAMAGED_UNSELLABLE,
+                POSReturnDisposition.RETURN_TO_SUPPLIER,
+                POSReturnDisposition.DISPOSE_WRITEOFF,
+            ):
+                damaged_serial_links.append(rs)
+
         restock_items = [
             {"variant_id": item.variant_id, "quantity": item.qty_restock_sellable}
             for item in items
@@ -1976,6 +2393,7 @@ def complete_return(shop_id, branch_id, return_id, actor, validated_data=None, r
                         raw_header_key=inv_idem_key,
                         reference_type="POS_RETURN",
                         reference_id=pos_return.id,
+                        serial_ids_by_variant=restock_serials_by_variant or None,
                     )
                     inv_op_id = uuid.UUID(inv_payload["operation_id"])
             except ValidationError as exc:
@@ -1985,6 +2403,19 @@ def complete_return(shop_id, branch_id, return_id, actor, validated_data=None, r
                     update_fields=["reconciliation_required", "reconciliation_reason", "updated_at"]
                 )
                 return serialize_return_dict(pos_return), status.HTTP_409_CONFLICT
+
+        for rs in damaged_serial_links:
+            ser = serial_objs_map[rs.serial_item_id]
+            if ser.status == SerialStatus.RETURNED:
+                catalog_services.transition_serial_record_locked(
+                    ser,
+                    target_status=SerialStatus.DAMAGED,
+                    actor=actor,
+                    reference_type="POS_RETURN",
+                    reference_id=pos_return.id,
+                    reference_code=pos_return.return_number,
+                    reason=f"{rs.disposition}: POS return {pos_return.return_number}",
+                )
 
         receipt_number = pos_return.return_receipt_number or _allocate_return_receipt_number(shop)
         pos_return.status = POSReturnStatus.COMPLETED

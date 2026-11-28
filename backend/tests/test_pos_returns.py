@@ -1491,3 +1491,339 @@ class POSReturnsConcurrencyTests(TransactionTestCase):
             q1 = pool.submit(_req2, "conc-ref2-a", "100.00")
             q2 = pool.submit(_req2, "conc-ref2-b", "50.00")
             self.assertEqual(sorted([q1.result(), q2.result()]), ["ok", "rejected"])
+
+
+class POSSerialReturnTests(TransactionTestCase):
+    """Phase 16D POS serial return eligibility, validation, mixed per-serial dispositions, completion & race tests."""
+
+    def setUp(self):
+        self.owner = User.objects.create_user(email="ret_ser_owner@r1.test", password="Password123!")
+        self.bm_a = User.objects.create_user(email="ret_ser_bm@r1.test", password="Password123!")
+        self.staff_a = User.objects.create_user(email="ret_ser_staff@r1.test", password="Password123!")
+
+        self.org = Organization.objects.create(name="Serial Returns Retail")
+        self.mem_o = OrganizationMembership.objects.create(
+            organization=self.org, user=self.owner, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+        self.mem_bm = OrganizationMembership.objects.create(
+            organization=self.org, user=self.bm_a, role=OrganizationRole.MANAGER, status=MembershipStatus.ACTIVE
+        )
+        self.mem_st = OrganizationMembership.objects.create(
+            organization=self.org, user=self.staff_a, role=OrganizationRole.STAFF, status=MembershipStatus.ACTIVE
+        )
+
+        self.shop = shop_services.create_shop(
+            self.org.id, self.owner, {"name": "Serial Returns House", "code": "SRH"}, owner_membership_id=self.mem_o.id
+        )
+        self.branch_a = shop_services.create_branch(self.shop.id, self.owner, {"name": "Main", "code": "MN"})
+        shop_services.activate_shop(self.shop.id, self.owner)
+
+        sm_bm = shop_services.assign_shop_member(
+            self.shop.id, self.owner, self.mem_bm.id, ShopRole.SHOP_MANAGER, BranchAccessScope.ASSIGNED_BRANCHES
+        )
+        shop_services.assign_branch_staff(self.shop.id, self.branch_a.id, self.owner, sm_bm.id, BranchRole.BRANCH_MANAGER)
+        sm_st = shop_services.assign_shop_member(
+            self.shop.id, self.owner, self.mem_st.id, ShopRole.SHOP_STAFF, BranchAccessScope.ASSIGNED_BRANCHES
+        )
+        shop_services.assign_branch_staff(self.shop.id, self.branch_a.id, self.owner, sm_st.id, BranchRole.BRANCH_STAFF)
+
+        self.prod = catalog_services.create_product(
+            self.shop.id,
+            self.owner,
+            {"name": "Zardozi Lehenga", "base_price": Decimal("1000.00"), "track_serial_numbers": True},
+        )
+        self.var = catalog_services.create_variant(
+            self.shop.id, self.prod.id, self.owner, {"size": "M", "color": "Maroon", "sku": "ZRD-MAR-M"}
+        )
+        catalog_services.activate_product(self.shop.id, self.prod.id, self.owner)
+
+        inv_services.record_stock_receipt(
+            self.shop.id,
+            self.branch_a.id,
+            self.owner,
+            {
+                "items": [
+                    {
+                        "variant_id": self.var.id,
+                        "quantity": 4,
+                        "serial_numbers": ["LEH-001", "LEH-002", "LEH-003", "LEH-004"],
+                    }
+                ]
+            },
+            raw_header_key="ret-ser-seed",
+        )
+
+        from apps.catalog.models import ItemSerialNumber
+
+        self.s1 = ItemSerialNumber.objects.get(shop=self.shop, serial_number="LEH-001")
+        self.s2 = ItemSerialNumber.objects.get(shop=self.shop, serial_number="LEH-002")
+        self.s3 = ItemSerialNumber.objects.get(shop=self.shop, serial_number="LEH-003")
+        self.s4 = ItemSerialNumber.objects.get(shop=self.shop, serial_number="LEH-004")
+
+        chk_payload, _ = pos_services.atomic_checkout(
+            self.shop.id,
+            self.branch_a.id,
+            self.staff_a,
+            {
+                "items": [
+                    {
+                        "variant_id": str(self.var.id),
+                        "quantity": 3,
+                        "serial_ids": [str(self.s1.id), str(self.s2.id), str(self.s3.id)],
+                    }
+                ],
+                "payment": {
+                    "payment_method": POSPaymentMethod.CASH,
+                    "amount": Decimal("3000.00"),
+                    "tendered_amount": Decimal("3000.00"),
+                    "confirmed_received": True,
+                },
+            },
+            raw_header_key="ret-ser-sale-1",
+        )
+        self.sale = POSSale.objects.get(pk=chk_payload["sale"]["id"])
+        self.sale_item = self.sale.items.first()
+        self.cash_pay = self.sale.payments.first()
+
+    def _client(self, user):
+        c = APIClient()
+        c.force_authenticate(user=user)
+        return c
+
+    def test_serialized_pos_return_eligibility_mixed_dispositions_and_restock_resale(self):
+        from apps.catalog.models import SerialStatus
+        from apps.pos.models import POSReturnItemSerial
+
+        c_staff = self._client(self.staff_a)
+        c_bm = self._client(self.bm_a)
+        base = f"/api/v1/shops/{self.shop.id}/pos"
+
+        # 1. Eligibility exposes exact sold_serials and excludes unsold LEH-004
+        elig = c_staff.get(f"{base}/sales/{self.sale.id}/return-eligibility/", {"branch_id": str(self.branch_a.id)})
+        self.assertEqual(elig.status_code, status.HTTP_200_OK)
+        sold_sns = [x["serial_number"] for x in elig.data["items"][0]["sold_serials"]]
+        self.assertEqual(sold_sns, ["LEH-001", "LEH-002", "LEH-003"])
+
+        # Reject return without serial_ids or referencing unsold LEH-004
+        self.assertEqual(
+            c_staff.post(
+                f"{base}/returns/",
+                {
+                    "branch_id": str(self.branch_a.id),
+                    "original_sale_id": str(self.sale.id),
+                    "items": [{"sale_item_id": str(self.sale_item.id), "quantity": 1}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="ret-ser-missing",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            c_staff.post(
+                f"{base}/returns/",
+                {
+                    "branch_id": str(self.branch_a.id),
+                    "original_sale_id": str(self.sale.id),
+                    "items": [{"sale_item_id": str(self.sale_item.id), "quantity": 1, "serial_ids": [str(self.s4.id)]}],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="ret-ser-unsold",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # 2. Create draft return for all 3 sold serials
+        draft_res = c_staff.post(
+            f"{base}/returns/",
+            {
+                "branch_id": str(self.branch_a.id),
+                "original_sale_id": str(self.sale.id),
+                "return_reason": "Size & defect mix",
+                "items": [
+                    {
+                        "sale_item_id": str(self.sale_item.id),
+                        "quantity": 3,
+                        "serial_ids": [str(self.s1.id), str(self.s2.id), str(self.s3.id)],
+                    }
+                ],
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ret-ser-draft-1",
+        )
+        self.assertEqual(draft_res.status_code, status.HTTP_201_CREATED)
+        ret_id = draft_res.data["id"]
+        ri_id = draft_res.data["items"][0]["id"]
+
+        # 3. Inspect with distinct per-serial dispositions (staff denied for DAMAGED_UNSELLABLE; Branch Manager allowed)
+        inspect_payload = {
+            "items": [
+                {
+                    "return_item_id": ri_id,
+                    "serial_dispositions": [
+                        {
+                            "serial_id": str(self.s1.id),
+                            "condition": POSReturnDetailCondition.NEW_UNWORN_TAGGED,
+                            "disposition": POSReturnDisposition.RESTOCK_SELLABLE,
+                        },
+                        {
+                            "serial_id": str(self.s2.id),
+                            "condition": POSReturnDetailCondition.OPENED_SELLABLE,
+                            "disposition": POSReturnDisposition.QUARANTINE_REVIEW,
+                            "reason_code": "PRESSING",
+                        },
+                        {
+                            "serial_id": str(self.s3.id),
+                            "condition": POSReturnDetailCondition.DEFECTIVE,
+                            "disposition": POSReturnDisposition.DAMAGED_UNSELLABLE,
+                            "reason_code": "TORN",
+                        },
+                    ],
+                }
+            ]
+        }
+        self.assertEqual(
+            c_staff.post(
+                f"{base}/returns/{ret_id}/inspect/",
+                inspect_payload,
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="ret-ser-insp-staff-403",
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        inspect_res = c_bm.post(
+            f"{base}/returns/{ret_id}/inspect/",
+            inspect_payload,
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ret-ser-insp-1",
+        )
+        self.assertEqual(inspect_res.status_code, status.HTTP_200_OK)
+        for s in (self.s1, self.s2, self.s3):
+            s.refresh_from_db()
+            self.assertEqual(s.status, SerialStatus.RETURNED)
+
+        # Cannot cancel return after serials transitioned SOLD -> RETURNED
+        self.assertIn(
+            c_staff.post(
+                f"{base}/returns/{ret_id}/cancel/",
+                {},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="ret-ser-cancel-blocked",
+            ).status_code,
+            [status.HTTP_400_BAD_REQUEST, status.HTTP_409_CONFLICT],
+        )
+
+        # 4. Approve -> Refund -> Complete
+        self.assertEqual(
+            c_bm.post(f"{base}/returns/{ret_id}/approve/", {}, format="json", HTTP_IDEMPOTENCY_KEY="ret-ser-app").status_code,
+            status.HTTP_200_OK,
+        )
+        ref_req = c_staff.post(
+            f"{base}/returns/{ret_id}/refunds/",
+            {"original_payment_id": str(self.cash_pay.id), "amount": "3000.00", "refund_method": "CASH"},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ret-ser-ref-req",
+        )
+        self.assertEqual(ref_req.status_code, status.HTTP_201_CREATED)
+        refund_id = ref_req.data["refunds"][0]["id"]
+        self.assertEqual(
+            c_bm.post(
+                f"{base}/returns/{ret_id}/refunds/{refund_id}/approve/",
+                {},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="ret-ser-ref-app",
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(
+            c_staff.post(
+                f"{base}/returns/{ret_id}/refunds/{refund_id}/record-manual/",
+                {"payout_notes": "Paid from till"},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="ret-ser-ref-rec-403",
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            c_bm.post(
+                f"{base}/returns/{ret_id}/refunds/{refund_id}/record-manual/",
+                {"payout_notes": "Paid from till"},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="ret-ser-ref-rec",
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+
+        comp = c_bm.post(f"{base}/returns/{ret_id}/complete/", {}, format="json", HTTP_IDEMPOTENCY_KEY="ret-ser-comp")
+        self.assertEqual(comp.status_code, status.HTTP_200_OK)
+
+        # Verify exact final serial states & BranchInventory restock (+1 from LEH-001; LEH-004 was untouched => on_hand = 2)
+        self.s1.refresh_from_db()
+        self.s2.refresh_from_db()
+        self.s3.refresh_from_db()
+        self.assertEqual(self.s1.status, SerialStatus.IN_STOCK)
+        self.assertEqual(self.s2.status, SerialStatus.RETURNED)
+        self.assertEqual(self.s3.status, SerialStatus.DAMAGED)
+
+        inv = BranchInventory.objects.get(branch=self.branch_a, variant=self.var)
+        self.assertEqual((inv.on_hand, inv.reserved), (2, 0))
+
+        rcp = c_staff.get(f"{base}/returns/{ret_id}/receipt/")
+        self.assertEqual(rcp.status_code, status.HTTP_200_OK)
+        self.assertEqual(rcp.data["items"][0]["serial_numbers"], ["LEH-001", "LEH-002", "LEH-003"])
+        self.assertEqual(POSReturnItemSerial.objects.filter(pos_return_id=ret_id).count(), 3)
+
+        # Restocked LEH-001 can now be resold at POS!
+        resell_payload, resell_code = pos_services.atomic_checkout(
+            self.shop.id,
+            self.branch_a.id,
+            self.staff_a,
+            {
+                "items": [{"variant_id": str(self.var.id), "quantity": 1, "serial_ids": [str(self.s1.id)]}],
+                "payment": {
+                    "payment_method": POSPaymentMethod.CASH,
+                    "amount": Decimal("1000.00"),
+                    "tendered_amount": Decimal("1000.00"),
+                    "confirmed_received": True,
+                },
+            },
+            raw_header_key="ret-ser-resell",
+        )
+        self.assertEqual(resell_code, 201)
+        self.s1.refresh_from_db()
+        self.assertEqual(self.s1.status, SerialStatus.SOLD)
+
+    def test_concurrent_serialized_pos_return_race(self):
+        import threading
+        from apps.inventory.services import ConflictError
+        from apps.pos.models import POSReturnItemSerial
+
+        barrier = threading.Barrier(2)
+
+        def _create_ret(key, actor):
+            connections.close_all()
+            try:
+                barrier.wait(timeout=5)
+                _, code = return_services.create_draft_return(
+                    self.shop.id,
+                    self.branch_a.id,
+                    actor,
+                    {
+                        "original_sale_id": str(self.sale.id),
+                        "return_reason": "Concurrent claim",
+                        "items": [{"sale_item_id": str(self.sale_item.id), "quantity": 1, "serial_ids": [str(self.s1.id)]}],
+                    },
+                    raw_header_key=key,
+                )
+                return f"ok-{code}"
+            except (DRFValidationError, ConflictError, IntegrityError):
+                return "rejected"
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            r1 = pool.submit(_create_ret, "race-ret-1", self.staff_a)
+            r2 = pool.submit(_create_ret, "race-ret-2", self.bm_a)
+            self.assertEqual(sorted([r1.result(), r2.result()]), ["ok-201", "rejected"])
+
+        self.assertEqual(POSReturnItemSerial.objects.filter(serial_item=self.s1).count(), 1)
+

@@ -7,6 +7,8 @@ from . import return_services, services
 class POSCartItemInputSerializer(serializers.Serializer):
     variant_id = serializers.UUIDField()
     quantity = serializers.IntegerField(min_value=1, max_value=100000)
+    serial_ids = serializers.ListField(child=serializers.UUIDField(), required=False)
+    serial_numbers = serializers.ListField(child=serializers.CharField(max_length=64), required=False)
 
 
 class POSIdempotencySerializer(serializers.Serializer):
@@ -87,6 +89,8 @@ class POSSaleSerializer(serializers.Serializer):
 class POSReturnItemInputSerializer(serializers.Serializer):
     sale_item_id = serializers.UUIDField()
     quantity = serializers.IntegerField(min_value=1, max_value=100000)
+    serial_ids = serializers.ListField(child=serializers.UUIDField(), required=False)
+    serial_numbers = serializers.ListField(child=serializers.CharField(max_length=64), required=False)
 
 
 class POSReturnDraftCreateSerializer(serializers.Serializer):
@@ -127,9 +131,19 @@ class POSReturnInspectionDetailInputSerializer(serializers.Serializer):
     notes = serializers.CharField(max_length=1000, required=False, allow_blank=True, default="")
 
 
+class POSReturnSerialInspectionInputSerializer(serializers.Serializer):
+    serial_id = serializers.UUIDField(required=False)
+    serial_number = serializers.CharField(max_length=64, required=False)
+    condition = serializers.ChoiceField(choices=POSReturnDetailCondition.choices)
+    disposition = serializers.ChoiceField(choices=POSReturnDisposition.choices)
+    reason_code = serializers.CharField(max_length=40, required=False, allow_blank=True, default="")
+    notes = serializers.CharField(max_length=1000, required=False, allow_blank=True, default="")
+
+
 class POSReturnItemInspectionInputSerializer(serializers.Serializer):
     return_item_id = serializers.UUIDField()
-    details = POSReturnInspectionDetailInputSerializer(many=True, min_length=1, max_length=20)
+    details = POSReturnInspectionDetailInputSerializer(many=True, min_length=1, max_length=20, required=False)
+    serial_dispositions = POSReturnSerialInspectionInputSerializer(many=True, min_length=1, max_length=1000, required=False)
 
 
 class POSReturnInspectSerializer(serializers.Serializer):

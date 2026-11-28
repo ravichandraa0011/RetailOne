@@ -35,10 +35,34 @@ def _get_scoped_sale_queryset(request):
     permitted = get_permitted_branch_ids(request.shop, request.org_membership, request.shop_membership)
     qs = POSSale.objects.filter(shop=request.shop).select_related(
         "shop", "branch", "customer", "cashier", "completed_by", "cancelled_by"
-    ).prefetch_related("items__variant", "payments__recorded_by", "payments__confirmed_by")
+    ).prefetch_related(
+        "items__variant__product",
+        "items__serial_links",
+        "payments__recorded_by",
+        "payments__confirmed_by",
+    )
     if permitted is not None:
         qs = qs.filter(branch_id__in=permitted)
     return qs
+
+
+class POSBranchSerialLookupView(APIView):
+    permission_classes = [IsAuthenticated, CanLookupBranchPOS]
+
+    def get(self, request, shop_id, branch_id):
+        variant_id = _parse_uuid_param(request.query_params.get("variant_id"), "variant_id")
+        rows = services.lookup_branch_serials(
+            request.shop,
+            request.branch,
+            variant_id=variant_id,
+            status_filter=request.query_params.get("status", ""),
+            search=request.query_params.get("search", ""),
+            barcode=request.query_params.get("barcode", ""),
+            qr=request.query_params.get("qr", ""),
+        )
+        paginator = InventoryPagination()
+        page = paginator.paginate_queryset(rows, request, view=self)
+        return paginator.get_paginated_response(page)
 
 
 class POSBranchCatalogLookupView(APIView):

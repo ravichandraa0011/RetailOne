@@ -333,6 +333,49 @@ class POSSaleItem(models.Model):
         return f"{self.sale.sale_number}: {self.sku_snapshot} x {self.quantity}"
 
 
+class POSSaleItemSerial(models.Model):
+    """Links an individual ItemSerialNumber to a POS draft/completed sale item."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    shop = models.ForeignKey(
+        "shops.Shop",
+        on_delete=models.PROTECT,
+        related_name="pos_sale_serial_links",
+    )
+    sale = models.ForeignKey(
+        POSSale,
+        on_delete=models.CASCADE,
+        related_name="serial_links",
+    )
+    sale_item = models.ForeignKey(
+        POSSaleItem,
+        on_delete=models.CASCADE,
+        related_name="serial_links",
+    )
+    serial_item = models.ForeignKey(
+        "catalog.ItemSerialNumber",
+        on_delete=models.PROTECT,
+        related_name="pos_sale_links",
+    )
+    serial_number_snapshot = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "pos_sale_item_serial"
+        verbose_name = "POS Sale Item Serial"
+        verbose_name_plural = "POS Sale Item Serials"
+        ordering = ["serial_number_snapshot", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["sale", "serial_item"],
+                name="unique_serial_per_pos_sale",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.sale.sale_number}: {self.serial_number_snapshot}"
+
+
 class POSPayment(models.Model):
     """
     Auditable counter payment record for CASH, EXTERNAL_UPI, or EXTERNAL_CARD.
@@ -753,6 +796,66 @@ class POSReturnItem(models.Model):
 
     def __str__(self):
         return f"{self.pos_return.return_number}: {self.sku_snapshot} x {self.returned_quantity}"
+
+
+class POSReturnItemSerial(models.Model):
+    """Links a sold ItemSerialNumber returned through a POSReturn, recording per-serial inspection."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    shop = models.ForeignKey(
+        "shops.Shop",
+        on_delete=models.PROTECT,
+        related_name="pos_return_serial_links",
+    )
+    pos_return = models.ForeignKey(
+        POSReturn,
+        on_delete=models.CASCADE,
+        related_name="serial_links",
+    )
+    return_item = models.ForeignKey(
+        POSReturnItem,
+        on_delete=models.CASCADE,
+        related_name="serial_links",
+    )
+    sale_item_serial = models.ForeignKey(
+        POSSaleItemSerial,
+        on_delete=models.PROTECT,
+        related_name="return_links",
+    )
+    serial_item = models.ForeignKey(
+        "catalog.ItemSerialNumber",
+        on_delete=models.PROTECT,
+        related_name="pos_return_links",
+    )
+    serial_number_snapshot = models.CharField(max_length=64)
+    condition = models.CharField(
+        max_length=32,
+        choices=POSReturnDetailCondition.choices,
+        blank=True,
+        default="",
+    )
+    disposition = models.CharField(
+        max_length=32,
+        choices=POSReturnDisposition.choices,
+        blank=True,
+        default="",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "pos_return_item_serial"
+        verbose_name = "POS Return Item Serial"
+        verbose_name_plural = "POS Return Item Serials"
+        ordering = ["serial_number_snapshot", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["pos_return", "serial_item"],
+                name="unique_serial_per_pos_return",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.pos_return.return_number}: {self.serial_number_snapshot}"
 
 
 class POSReturnItemInspectionDetail(models.Model):

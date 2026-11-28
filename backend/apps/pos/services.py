@@ -6,8 +6,9 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
-from apps.catalog.codes import parse_catalog_qr_payload
-from apps.catalog.models import ProductStatus, ProductVariant
+from apps.catalog import services as catalog_services
+from apps.catalog.codes import parse_catalog_qr_target
+from apps.catalog.models import ItemSerialNumber, ProductStatus, ProductVariant, SerialStatus
 from apps.customers import services as customer_services
 from apps.inventory import services as inv_services
 from apps.inventory.models import BranchInventory, InventoryOperation
@@ -24,6 +25,7 @@ from .models import (
     POSReturnStatus,
     POSSale,
     POSSaleItem,
+    POSSaleItemSerial,
     POSSaleStatus,
     SalePaymentStatus,
     ShopPOSCounter,
@@ -172,10 +174,12 @@ def _resolve_variant_unit_price(variant: ProductVariant) -> Decimal:
 
 
 def serialize_sale_item_dict(item: POSSaleItem) -> dict:
+    serial_links = list(item.serial_links.all())
     return {
         "id": str(item.id),
         "variant_id": str(item.variant_id),
         "product_id": str(item.variant.product_id),
+        "track_serial_numbers": item.variant.product.track_serial_numbers,
         "product_code_snapshot": item.product_code_snapshot,
         "product_name_snapshot": item.product_name_snapshot,
         "sku_snapshot": item.sku_snapshot,
@@ -185,6 +189,11 @@ def serialize_sale_item_dict(item: POSSaleItem) -> dict:
         "quantity": item.quantity,
         "unit_price": f"{item.unit_price:.2f}",
         "line_total": f"{item.line_total:.2f}",
+        "serial_numbers": [link.serial_number_snapshot for link in serial_links],
+        "serials": [
+            {"id": str(link.serial_item_id), "serial_number": link.serial_number_snapshot}
+            for link in serial_links
+        ],
     }
 
 
@@ -215,7 +224,11 @@ def serialize_sale_dict(sale: POSSale, items=None, payments=None) -> dict:
     item_list = (
         list(items)
         if items is not None
-        else list(sale.items.select_related("variant").order_by("sku_snapshot", "id"))
+        else list(
+            sale.items.select_related("variant", "variant__product")
+            .prefetch_related("serial_links")
+            .order_by("sku_snapshot", "id")
+        )
     )
     payment_list = (
         list(payments)
@@ -270,7 +283,11 @@ def serialize_sale_dict(sale: POSSale, items=None, payments=None) -> dict:
 
 
 def serialize_receipt_dict(sale: POSSale) -> dict:
-    item_list = list(sale.items.select_related("variant").order_by("sku_snapshot", "id"))
+    item_list = list(
+        sale.items.select_related("variant", "variant__product")
+        .prefetch_related("serial_links")
+        .order_by("sku_snapshot", "id")
+    )
     payment_list = list(
         sale.payments.select_related("recorded_by", "confirmed_by")
         .filter(status=POSPaymentStatus.CONFIRMED)
@@ -339,32 +356,125 @@ def lookup_branch_catalog(shop, branch, search="", barcode="", qr="", in_stock_o
     clean_barcode = (barcode or "").strip()
     clean_search = (search or "").strip()
     clean_qr = (qr or "").strip()
+    matched_serial = None
 
     qr_target = None
     if clean_qr:
-        qr_target = parse_catalog_qr_payload(clean_qr)
+        qr_target = parse_catalog_qr_target(clean_qr)
         if qr_target is None:
             raise ValidationError({"qr": "Unrecognized RetailOne QR payload."})
     else:
         for candidate in (clean_barcode, clean_search):
-            parsed = parse_catalog_qr_payload(candidate)
+            parsed = parse_catalog_qr_target(candidate)
             if parsed is not None:
                 qr_target = parsed
                 break
 
     if qr_target is not None:
-        qr_shop_id, qr_prod_id, qr_var_id = qr_target
+        qr_shop_id, qr_prod_id, qr_var_id, qr_serial_id = qr_target
         if qr_shop_id != shop.id:
             raise PermissionDenied("Scanned QR code belongs to a different shop.")
-        if qr_var_id is not None:
+        if qr_serial_id is not None:
+            ser_obj = (
+                ItemSerialNumber.objects.filter(pk=qr_serial_id, shop=shop)
+                .select_related("product", "variant", "branch")
+                .first()
+            )
+            if ser_obj is None:
+                raise ValidationError({"qr": "Scanned serial QR tag was not found in this shop."})
+            if qr_prod_id is not None and ser_obj.product_id != qr_prod_id:
+                raise ValidationError({"qr": "QR payload conflicts with serial product."})
+            if qr_var_id is not None and ser_obj.variant_id != qr_var_id:
+                raise ValidationError({"qr": "QR payload conflicts with serial variant."})
+            if (
+                ser_obj.product.status != ProductStatus.ACTIVE
+                or ser_obj.variant_id is None
+                or not ser_obj.variant.is_active
+            ):
+                raise ValidationError(
+                    {"qr": f"Serial '{ser_obj.serial_number}' belongs to an inactive catalog item."}
+                )
+            if ser_obj.branch_id != branch.id:
+                cur_b = ser_obj.branch.code if ser_obj.branch_id else "IN_TRANSIT"
+                raise ValidationError(
+                    {
+                        "qr": (
+                            f"Serial '{ser_obj.serial_number}' belongs to branch '{cur_b}', "
+                            f"not '{branch.code}'."
+                        )
+                    }
+                )
+            if ser_obj.status != SerialStatus.IN_STOCK:
+                raise ValidationError(
+                    {
+                        "qr": (
+                            f"Serial '{ser_obj.serial_number}' has status '{ser_obj.status}' "
+                            "and cannot be sold at POS."
+                        )
+                    }
+                )
+            matched_serial = ser_obj
+            qs = qs.filter(pk=ser_obj.variant_id)
+        elif qr_var_id is not None:
             qs = qs.filter(pk=qr_var_id)
             if qr_prod_id is not None:
                 qs = qs.filter(product_id=qr_prod_id)
         elif qr_prod_id is not None:
             qs = qs.filter(product_id=qr_prod_id)
     elif clean_barcode:
-        qs = qs.filter(Q(internal_barcode__iexact=clean_barcode) | Q(sku__iexact=clean_barcode))
+        ser_obj = (
+            ItemSerialNumber.objects.filter(shop=shop, serial_number__iexact=clean_barcode)
+            .select_related("product", "variant", "branch")
+            .first()
+        )
+        if ser_obj is not None:
+            if (
+                ser_obj.product.status != ProductStatus.ACTIVE
+                or ser_obj.variant_id is None
+                or not ser_obj.variant.is_active
+            ):
+                raise ValidationError(
+                    {"barcode": f"Serial '{ser_obj.serial_number}' belongs to an inactive catalog item."}
+                )
+            if ser_obj.branch_id != branch.id:
+                cur_b = ser_obj.branch.code if ser_obj.branch_id else "IN_TRANSIT"
+                raise ValidationError(
+                    {
+                        "barcode": (
+                            f"Serial '{ser_obj.serial_number}' is currently at branch '{cur_b}', "
+                            f"not '{branch.code}'."
+                        )
+                    }
+                )
+            if ser_obj.status != SerialStatus.IN_STOCK:
+                raise ValidationError(
+                    {
+                        "barcode": (
+                            f"Serial '{ser_obj.serial_number}' has status '{ser_obj.status}' "
+                            "and cannot be sold at POS."
+                        )
+                    }
+                )
+            matched_serial = ser_obj
+            qs = qs.filter(pk=ser_obj.variant_id)
+        else:
+            qs = qs.filter(Q(internal_barcode__iexact=clean_barcode) | Q(sku__iexact=clean_barcode))
     elif clean_search:
+        exact_ser = (
+            ItemSerialNumber.objects.filter(
+                shop=shop,
+                branch=branch,
+                status=SerialStatus.IN_STOCK,
+                serial_number__iexact=clean_search,
+                product__status=ProductStatus.ACTIVE,
+                variant__isnull=False,
+                variant__is_active=True,
+            )
+            .select_related("variant")
+            .first()
+        )
+        if exact_ser is not None:
+            matched_serial = exact_ser
         qs = qs.filter(
             Q(internal_barcode__icontains=clean_search)
             | Q(sku__icontains=clean_search)
@@ -372,7 +482,13 @@ def lookup_branch_catalog(shop, branch, search="", barcode="", qr="", in_stock_o
             | Q(product__name__icontains=clean_search)
             | Q(color__icontains=clean_search)
             | Q(size__icontains=clean_search)
-        )
+            | Q(
+                serial_numbers__shop=shop,
+                serial_numbers__branch=branch,
+                serial_numbers__status=SerialStatus.IN_STOCK,
+                serial_numbers__serial_number__icontains=clean_search,
+            )
+        ).distinct()
 
     variants = list(qs)
     inv_map = {
@@ -383,6 +499,19 @@ def lookup_branch_catalog(shop, branch, search="", barcode="", qr="", in_stock_o
             variant_id__in=[v.id for v in variants],
         )
     }
+    serial_vids = [v.id for v in variants if v.product.track_serial_numbers]
+    in_stock_serials_map = {}
+    if serial_vids:
+        for ser in (
+            ItemSerialNumber.objects.filter(
+                shop=shop,
+                branch=branch,
+                variant_id__in=serial_vids,
+                status=SerialStatus.IN_STOCK,
+            )
+            .order_by("serial_number", "id")
+        ):
+            in_stock_serials_map.setdefault(ser.variant_id, []).append(ser)
 
     exact_key = (clean_barcode or clean_search).lower()
     rows = []
@@ -395,6 +524,7 @@ def lookup_branch_catalog(shop, branch, search="", barcode="", qr="", in_stock_o
         available = max(0, on_hand - reserved)
         exact_match = bool(
             qr_target is not None
+            or (matched_serial is not None and matched_serial.variant_id == v.id)
             or (
                 exact_key
                 and (
@@ -415,6 +545,33 @@ def lookup_branch_catalog(shop, branch, search="", barcode="", qr="", in_stock_o
             continue
         if in_stock_only and available <= 0:
             continue
+
+        var_serials = in_stock_serials_map.get(v.id, [])
+        row_matched_serial = (
+            {
+                "id": str(matched_serial.id),
+                "serial_number": matched_serial.serial_number,
+                "status": matched_serial.status,
+                "branch_id": str(matched_serial.branch_id) if matched_serial.branch_id else None,
+            }
+            if matched_serial is not None and matched_serial.variant_id == v.id
+            else None
+        )
+        preview_serials = [
+            {"id": str(s.id), "serial_number": s.serial_number, "notes": s.notes}
+            for s in var_serials[:50]
+        ]
+        if matched_serial is not None and matched_serial.variant_id == v.id:
+            if all(p["id"] != str(matched_serial.id) for p in preview_serials):
+                preview_serials.insert(
+                    0,
+                    {
+                        "id": str(matched_serial.id),
+                        "serial_number": matched_serial.serial_number,
+                        "notes": matched_serial.notes,
+                    },
+                )
+
         rows.append(
             {
                 "variant_id": str(v.id),
@@ -427,10 +584,14 @@ def lookup_branch_catalog(shop, branch, search="", barcode="", qr="", in_stock_o
                 "barcode_type": v.barcode_type,
                 "size": v.size,
                 "color": v.color,
+                "track_serial_numbers": v.product.track_serial_numbers,
                 "unit_price": f"{unit_price:.2f}",
                 "on_hand": on_hand,
                 "reserved": reserved,
                 "available": available,
+                "available_serials_count": len(var_serials),
+                "available_serials": preview_serials,
+                "matched_serial": row_matched_serial,
                 "_exact_match": exact_match,
             }
         )
@@ -455,16 +616,137 @@ def lookup_branch_catalog(shop, branch, search="", barcode="", qr="", in_stock_o
     return rows
 
 
-def _validate_and_resolve_items(shop, raw_items):
-    distinct_items = inv_services._validate_distinct_items(raw_items)
+def lookup_branch_serials(
+    shop,
+    branch,
+    variant_id=None,
+    status_filter="",
+    search="",
+    barcode="",
+    qr="",
+):
+    qs = (
+        ItemSerialNumber.objects.filter(
+            shop=shop,
+            branch=branch,
+            product__status=ProductStatus.ACTIVE,
+            variant__isnull=False,
+            variant__is_active=True,
+        )
+        .select_related("product", "variant", "branch")
+        .order_by("serial_number", "id")
+    )
+    if variant_id is not None:
+        qs = qs.filter(variant_id=variant_id)
+
+    clean_qr = (qr or "").strip()
+    clean_barcode = (barcode or "").strip()
+    clean_search = (search or "").strip()
+    clean_status = (status_filter or "").strip().upper()
+
+    if clean_qr:
+        qr_target = parse_catalog_qr_target(clean_qr)
+        if qr_target is None:
+            raise ValidationError({"qr": "Unrecognized RetailOne QR payload."})
+        qr_shop_id, qr_prod_id, qr_var_id, qr_serial_id = qr_target
+        if qr_shop_id != shop.id:
+            raise PermissionDenied("Scanned QR code belongs to a different shop.")
+        if qr_serial_id is not None:
+            ser_obj = ItemSerialNumber.objects.filter(pk=qr_serial_id, shop=shop).select_related("branch").first()
+            if ser_obj is None:
+                raise ValidationError({"qr": "Serial item not found in this shop."})
+            if ser_obj.branch_id != branch.id:
+                raise ValidationError(
+                    {"qr": f"Serial '{ser_obj.serial_number}' does not belong to branch '{branch.code}'."}
+                )
+            qs = qs.filter(pk=ser_obj.id)
+        elif qr_var_id is not None:
+            qs = qs.filter(variant_id=qr_var_id)
+        elif qr_prod_id is not None:
+            qs = qs.filter(product_id=qr_prod_id)
+    elif clean_barcode:
+        ser_direct = (
+            ItemSerialNumber.objects.filter(shop=shop, serial_number__iexact=clean_barcode)
+            .select_related("branch")
+            .first()
+        )
+        if ser_direct is not None:
+            if ser_direct.branch_id != branch.id:
+                raise ValidationError(
+                    {"barcode": f"Serial '{ser_direct.serial_number}' belongs to another branch or is in transit."}
+                )
+            qs = qs.filter(pk=ser_direct.id)
+        else:
+            qs = qs.filter(
+                Q(variant__internal_barcode__iexact=clean_barcode)
+                | Q(variant__sku__iexact=clean_barcode)
+            )
+    elif clean_search:
+        qs = qs.filter(
+            Q(serial_number__icontains=clean_search)
+            | Q(variant__sku__icontains=clean_search)
+            | Q(product__product_code__icontains=clean_search)
+            | Q(product__name__icontains=clean_search)
+        )
+
+    if clean_status and clean_status != "ALL":
+        valid_statuses = {s for s, _ in SerialStatus.choices}
+        if clean_status not in valid_statuses:
+            raise ValidationError({"status": f"Invalid serial status '{clean_status}'."})
+        qs = qs.filter(status=clean_status)
+    elif not clean_qr and not clean_barcode and not clean_status:
+        qs = qs.filter(status=SerialStatus.IN_STOCK)
+
+    rows = []
+    for ser in qs:
+        unit_price = _get_variant_configured_price(ser.variant)
+        rows.append(
+            {
+                "id": str(ser.id),
+                "serial_number": ser.serial_number,
+                "status": ser.status,
+                "product_id": str(ser.product_id),
+                "product_code": ser.product.product_code,
+                "product_name": ser.product.name,
+                "variant_id": str(ser.variant_id),
+                "sku": ser.variant.sku,
+                "size": ser.variant.size,
+                "color": ser.variant.color,
+                "unit_price": f"{unit_price:.2f}" if unit_price is not None else None,
+                "branch_id": str(ser.branch_id) if ser.branch_id else None,
+                "branch_code": ser.branch.code if ser.branch_id else None,
+                "notes": ser.notes,
+            }
+        )
+    return rows
+
+
+def _canonicalize_pos_cart_items(raw_items) -> tuple[list[dict], list[dict]]:
+    distinct_items = inv_services._validate_distinct_items_with_serials(raw_items)
+    canon_items = []
+    for i in distinct_items:
+        entry = {"variant_id": i["variant_id"], "quantity": i["quantity"]}
+        if i.get("serial_ids"):
+            entry["serial_ids"] = sorted(i["serial_ids"])
+        if i.get("serial_numbers"):
+            entry["serial_numbers"] = sorted(i["serial_numbers"])
+        canon_items.append(entry)
+    canon_items.sort(key=lambda x: x["variant_id"])
+    return distinct_items, canon_items
+
+
+def _validate_and_resolve_items(shop, raw_items, *, branch=None):
+    distinct_items = inv_services._validate_distinct_items_with_serials(raw_items)
     variant_ids = [uuid.UUID(i["variant_id"]) for i in distinct_items]
     variant_map = inv_services._lock_products_and_variants(shop, variant_ids)
 
     resolved = []
     subtotal = ZERO_MONEY
     canon_items = []
+    serial_ids_by_variant = {}
     for i in distinct_items:
-        vid = uuid.UUID(i["variant_id"])
+        vid_str = i["variant_id"]
+        vid = uuid.UUID(vid_str)
         qty = i["quantity"]
         v = variant_map[vid]
         if not v.is_active or v.product.status != ProductStatus.ACTIVE:
@@ -472,6 +754,36 @@ def _validate_and_resolve_items(shop, raw_items):
                 {"items": f"SKU '{v.sku}' must belong to an ACTIVE product and active variant."}
             )
         unit_price = _resolve_variant_unit_price(v)
+        req_sids = i.get("serial_ids")
+        req_snums = i.get("serial_numbers")
+        resolved_serials = []
+        if v.product.track_serial_numbers:
+            provided = req_sids if req_sids is not None else req_snums
+            if not provided or len(provided) != qty:
+                raise ValidationError(
+                    {
+                        "items": (
+                            f"Serial-tracked SKU '{v.sku}' requires {qty} exact IN_STOCK serial number(s)."
+                        )
+                    }
+                )
+            if branch is None:
+                raise ValidationError({"branch_id": "Branch context is required to validate serial numbers."})
+            resolved_serials = inv_services._resolve_target_serials_locked(
+                shop,
+                branch=branch,
+                variant=v,
+                raw_serial_ids=req_sids,
+                raw_serial_numbers=req_snums,
+                allowed_statuses=(SerialStatus.IN_STOCK,),
+            )
+            serial_ids_by_variant[vid_str] = [str(s.id) for s in resolved_serials]
+        else:
+            if req_sids or req_snums:
+                raise ValidationError(
+                    {"items": f"Product '{v.product.name}' does not have track_serial_numbers enabled."}
+                )
+
         line_total = (unit_price * Decimal(qty)).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
         subtotal = (subtotal + line_total).quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP)
         resolved.append(
@@ -480,12 +792,18 @@ def _validate_and_resolve_items(shop, raw_items):
                 "quantity": qty,
                 "unit_price": unit_price,
                 "line_total": line_total,
+                "serials": resolved_serials,
             }
         )
-        canon_items.append({"variant_id": str(vid), "quantity": qty})
+        c_entry = {"variant_id": vid_str, "quantity": qty}
+        if req_sids:
+            c_entry["serial_ids"] = sorted(req_sids)
+        if req_snums:
+            c_entry["serial_numbers"] = sorted(req_snums)
+        canon_items.append(c_entry)
 
     canon_items.sort(key=lambda x: x["variant_id"])
-    return resolved, canon_items, subtotal
+    return resolved, canon_items, subtotal, serial_ids_by_variant
 
 
 def _recompute_sale_payment_totals(sale: POSSale):
@@ -573,11 +891,7 @@ def create_draft_sale(shop_id, actor, validated_data, raw_header_key=None):
     customer_name = (validated_data.get("customer_name") or "").strip()
     customer_phone = (validated_data.get("customer_phone") or "").strip()
     notes = (validated_data.get("notes") or "").strip()
-    raw_distinct = inv_services._validate_distinct_items(validated_data.get("items"))
-    canon_items = sorted(
-        [{"variant_id": i["variant_id"], "quantity": i["quantity"]} for i in raw_distinct],
-        key=lambda x: x["variant_id"],
-    )
+    _, canon_items = _canonicalize_pos_cart_items(validated_data.get("items"))
     canonical_payload = {
         "branch_id": str(branch_id),
         "customer_name": customer_name,
@@ -613,7 +927,9 @@ def create_draft_sale(shop_id, actor, validated_data, raw_header_key=None):
         final_customer_name = customer_name or (customer.full_name if customer else "")
         final_customer_phone = customer_phone or (customer.phone if customer else "")
 
-        resolved_items, _, subtotal = _validate_and_resolve_items(shop, validated_data.get("items"))
+        resolved_items, _, subtotal, serial_ids_by_variant = _validate_and_resolve_items(
+            shop, validated_data.get("items"), branch=branch
+        )
         if subtotal <= ZERO_MONEY:
             raise ValidationError({"items": "POS sale total must be greater than 0.00."})
 
@@ -639,8 +955,9 @@ def create_draft_sale(shop_id, actor, validated_data, raw_header_key=None):
             cashier=actor,
         )
 
-        created_items = [
-            POSSaleItem.objects.create(
+        created_items = []
+        for item in resolved_items:
+            si = POSSaleItem.objects.create(
                 sale=sale,
                 variant=item["variant"],
                 product_code_snapshot=item["variant"].product.product_code,
@@ -653,9 +970,31 @@ def create_draft_sale(shop_id, actor, validated_data, raw_header_key=None):
                 unit_price=item["unit_price"],
                 line_total=item["line_total"],
             )
-            for item in resolved_items
-        ]
-        created_items.sort(key=lambda x: (x.sku_snapshot, str(x.id)))
+            for ser in item["serials"]:
+                POSSaleItemSerial.objects.create(
+                    shop=shop,
+                    sale=sale,
+                    sale_item=si,
+                    serial_item=ser,
+                    serial_number_snapshot=ser.serial_number,
+                )
+            created_items.append(si)
+
+        if serial_ids_by_variant:
+            inv_services.reserve_pos_draft_stock(
+                shop_id=shop.id,
+                branch_id=branch.id,
+                sale_id=sale.id,
+                sale_number=sale.sale_number,
+                actor=actor,
+                serial_ids_by_variant=serial_ids_by_variant,
+            )
+
+        created_items = list(
+            sale.items.select_related("variant", "variant__product")
+            .prefetch_related("serial_links")
+            .order_by("sku_snapshot", "id")
+        )
 
         payload_out = serialize_sale_dict(sale, items=created_items, payments=[])
         _record_pos_op(
@@ -703,11 +1042,7 @@ def update_draft_sale(shop_id, sale_id, actor, validated_data, raw_header_key=No
         resolved_items = None
         subtotal = None
         if has_items:
-            raw_distinct = inv_services._validate_distinct_items(validated_data["items"])
-            canon_raw = sorted(
-                [{"variant_id": i["variant_id"], "quantity": i["quantity"]} for i in raw_distinct],
-                key=lambda x: x["variant_id"],
-            )
+            _, canon_raw = _canonicalize_pos_cart_items(validated_data["items"])
             canonical_payload["items"] = canon_raw
 
         key, req_hash, replay_status, replay_payload, is_replay = _check_pos_idempotency(
@@ -726,10 +1061,33 @@ def update_draft_sale(shop_id, sale_id, actor, validated_data, raw_header_key=No
                 raise inv_services.ConflictError(
                     "Cannot modify cart items after a confirmed payment has been recorded on this sale."
                 )
-            resolved_items, _, subtotal = _validate_and_resolve_items(shop, validated_data["items"])
+            existing_reserved = {}
+            for link in (
+                POSSaleItemSerial.objects.select_for_update()
+                .filter(sale=sale)
+                .select_related("sale_item")
+                .order_by("id")
+            ):
+                existing_reserved.setdefault(str(link.sale_item.variant_id), []).append(
+                    str(link.serial_item_id)
+                )
+            if existing_reserved:
+                inv_services.release_pos_draft_stock(
+                    shop_id=shop.id,
+                    branch_id=branch.id,
+                    sale_id=sale.id,
+                    sale_number=sale.sale_number,
+                    actor=actor,
+                    serial_ids_by_variant=existing_reserved,
+                    reason=f"Released prior serial allocation on draft edit {sale.sale_number}",
+                )
+
+            resolved_items, _, subtotal, serial_ids_by_variant = _validate_and_resolve_items(
+                shop, validated_data["items"], branch=branch
+            )
             POSSaleItem.objects.filter(sale=sale).delete()
             for item in resolved_items:
-                POSSaleItem.objects.create(
+                si = POSSaleItem.objects.create(
                     sale=sale,
                     variant=item["variant"],
                     product_code_snapshot=item["variant"].product.product_code,
@@ -741,6 +1099,23 @@ def update_draft_sale(shop_id, sale_id, actor, validated_data, raw_header_key=No
                     quantity=item["quantity"],
                     unit_price=item["unit_price"],
                     line_total=item["line_total"],
+                )
+                for ser in item["serials"]:
+                    POSSaleItemSerial.objects.create(
+                        shop=shop,
+                        sale=sale,
+                        sale_item=si,
+                        serial_item=ser,
+                        serial_number_snapshot=ser.serial_number,
+                    )
+            if serial_ids_by_variant:
+                inv_services.reserve_pos_draft_stock(
+                    shop_id=shop.id,
+                    branch_id=branch.id,
+                    sale_id=sale.id,
+                    sale_number=sale.sale_number,
+                    actor=actor,
+                    serial_ids_by_variant=serial_ids_by_variant,
                 )
             sale.subtotal_amount = subtotal
             sale.discount_amount = ZERO_MONEY
@@ -824,6 +1199,27 @@ def cancel_draft_sale(shop_id, sale_id, actor, validated_data=None, raw_header_k
         if sale.confirmed_paid_amount > ZERO_MONEY:
             raise inv_services.ConflictError(
                 "Cannot cancel a draft sale with confirmed payments. Restore stock and complete the sale or reconcile externally."
+            )
+
+        existing_reserved = {}
+        for link in (
+            POSSaleItemSerial.objects.select_for_update()
+            .filter(sale=sale)
+            .select_related("sale_item")
+            .order_by("id")
+        ):
+            existing_reserved.setdefault(str(link.sale_item.variant_id), []).append(
+                str(link.serial_item_id)
+            )
+        if existing_reserved:
+            inv_services.release_pos_draft_stock(
+                shop_id=shop.id,
+                branch_id=branch.id,
+                sale_id=sale.id,
+                sale_number=sale.sale_number,
+                actor=actor,
+                serial_ids_by_variant=existing_reserved,
+                reason=reason or f"POS draft {sale.sale_number} cancelled",
             )
 
         POSPayment.objects.filter(sale=sale, status=POSPaymentStatus.PENDING).update(
@@ -1149,6 +1545,16 @@ def complete_sale(shop_id, sale_id, actor, validated_data=None, raw_header_key=N
             {"variant_id": str(item.variant_id), "quantity": item.quantity}
             for item in sale_items
         ]
+        serial_ids_by_variant = {}
+        for link in (
+            POSSaleItemSerial.objects.select_for_update()
+            .filter(sale=sale)
+            .select_related("sale_item")
+            .order_by("id")
+        ):
+            serial_ids_by_variant.setdefault(str(link.sale_item.variant_id), []).append(
+                str(link.serial_item_id)
+            )
         inv_key = f"pos-sale-complete:{sale.id}"
         try:
             with transaction.atomic():
@@ -1164,6 +1570,8 @@ def complete_sale(shop_id, sale_id, actor, validated_data=None, raw_header_key=N
                     raw_header_key=inv_key,
                     reference_type="POS_SALE",
                     reference_id=sale.id,
+                    serial_ids_by_variant=serial_ids_by_variant or None,
+                    from_reserved_for_pos=bool(serial_ids_by_variant),
                 )
         except ValidationError as exc:
             # Savepoint rolled back all inventory writes; confirmed payments stay preserved & auditable.
@@ -1242,11 +1650,8 @@ def atomic_checkout(shop_id, branch_id, actor, validated_data, raw_header_key=No
     external_reference = (pay_input.get("external_reference") or "").strip()
     confirmation_notes = (pay_input.get("confirmation_notes") or "").strip()
 
-    raw_distinct = inv_services._validate_distinct_items(validated_data.get("items"))
-    canon_items = sorted(
-        [{"variant_id": i["variant_id"], "quantity": i["quantity"]} for i in raw_distinct],
-        key=lambda x: x["variant_id"],
-    )
+    raw_items_in = validated_data.get("items")
+    _, canon_items = _canonicalize_pos_cart_items(raw_items_in)
     canon_client_amount = (
         inv_services.canonicalize_decimal(pay_input["amount"])
         if pay_input.get("amount") is not None
@@ -1300,7 +1705,9 @@ def atomic_checkout(shop_id, branch_id, actor, validated_data, raw_header_key=No
         final_customer_name = customer_name or (customer.full_name if customer else "")
         final_customer_phone = customer_phone or (customer.phone if customer else "")
 
-        resolved_items, _, subtotal = _validate_and_resolve_items(shop, validated_data.get("items"))
+        resolved_items, _, subtotal, serial_ids_by_variant = _validate_and_resolve_items(
+            shop, raw_items_in, branch=branch
+        )
         if subtotal <= ZERO_MONEY:
             raise ValidationError({"items": "POS sale total must be greater than 0.00."})
 
@@ -1342,18 +1749,24 @@ def atomic_checkout(shop_id, branch_id, actor, validated_data, raw_header_key=No
         sale_number = _allocate_sale_number(shop)
         receipt_number = _allocate_receipt_number(shop)
         sale_uuid = uuid.uuid4()
+        deduction_items = [
+            {"variant_id": str(item["variant"].id), "quantity": item["quantity"]}
+            for item in resolved_items
+        ]
         inv_payload, _ = inv_services.record_sale_deduction(
             shop_id=shop.id,
             branch_id=branch.id,
             actor=actor,
             validated_data={
-                "items": canon_items,
+                "items": deduction_items,
                 "reference_code": sale_number,
                 "reason": f"POS fast checkout {sale_number}",
             },
             raw_header_key=f"pos-checkout:{sale_uuid}",
             reference_type="POS_SALE",
             reference_id=sale_uuid,
+            serial_ids_by_variant=serial_ids_by_variant or None,
+            from_reserved_for_pos=False,
         )
         inv_op = InventoryOperation.objects.get(pk=inv_payload["operation_id"])
         now = timezone.now()
@@ -1385,8 +1798,8 @@ def atomic_checkout(shop_id, branch_id, actor, validated_data, raw_header_key=No
             completed_at=now,
         )
 
-        created_items = [
-            POSSaleItem.objects.create(
+        for item in resolved_items:
+            si = POSSaleItem.objects.create(
                 sale=sale,
                 variant=item["variant"],
                 product_code_snapshot=item["variant"].product.product_code,
@@ -1399,9 +1812,19 @@ def atomic_checkout(shop_id, branch_id, actor, validated_data, raw_header_key=No
                 unit_price=item["unit_price"],
                 line_total=item["line_total"],
             )
-            for item in resolved_items
-        ]
-        created_items.sort(key=lambda x: (x.sku_snapshot, str(x.id)))
+            for ser in item["serials"]:
+                POSSaleItemSerial.objects.create(
+                    shop=shop,
+                    sale=sale,
+                    sale_item=si,
+                    serial_item=ser,
+                    serial_number_snapshot=ser.serial_number,
+                )
+        created_items = list(
+            sale.items.select_related("variant", "variant__product")
+            .prefetch_related("serial_links")
+            .order_by("sku_snapshot", "id")
+        )
 
         payment = POSPayment.objects.create(
             shop=shop,

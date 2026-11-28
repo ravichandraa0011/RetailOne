@@ -49,6 +49,15 @@ interface InspectionDetailDraftRow {
   notes: string;
 }
 
+interface SerialInspectionDraftRow {
+  serial_id: string;
+  serial_number: string;
+  condition: POSReturnDetailCondition;
+  disposition: POSReturnDisposition;
+  reason_code: string;
+  notes: string;
+}
+
 const VALID_CONDITION_DISPOSITIONS: Record<POSReturnDetailCondition, POSReturnDisposition[]> = {
   NEW_UNWORN_TAGGED: ['RESTOCK_SELLABLE', 'QUARANTINE_REVIEW'],
   OPENED_SELLABLE: ['RESTOCK_SELLABLE', 'QUARANTINE_REVIEW'],
@@ -112,6 +121,7 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
   const [eligibility, setEligibility] = useState<POSSaleReturnEligibility | null>(null);
   const [eligibilityLoading, setEligibilityLoading] = useState(false);
   const [draftQtyBySaleItem, setDraftQtyBySaleItem] = useState<Record<string, number>>({});
+  const [draftSerialIdsBySaleItem, setDraftSerialIdsBySaleItem] = useState<Record<string, string[]>>({});
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
@@ -122,6 +132,7 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
 
   // Structured inspection editor per return_item_id
   const [inspectionDrafts, setInspectionDrafts] = useState<Record<string, InspectionDetailDraftRow[]>>({});
+  const [serialInspectionDrafts, setSerialInspectionDrafts] = useState<Record<string, SerialInspectionDraftRow[]>>({});
 
   // Refund request & action states
   const [selectedOrigPaymentId, setSelectedOrigPaymentId] = useState('');
@@ -177,7 +188,30 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
 
   const syncInspectionDraftsFromReturn = useCallback((ret: POSReturn) => {
     const next: Record<string, InspectionDetailDraftRow[]> = {};
+    const nextSerials: Record<string, SerialInspectionDraftRow[]> = {};
     for (const item of ret.items) {
+      if (item.track_serial_numbers && item.serials && item.serials.length > 0) {
+        const detailByPair = new Map<string, { reason_code: string; notes: string }>();
+        for (const d of item.inspection_details || []) {
+          detailByPair.set(`${d.condition}|${d.disposition}`, {
+            reason_code: d.reason_code || '',
+            notes: d.notes || '',
+          });
+        }
+        nextSerials[item.id] = item.serials.map((s) => {
+          const cond = (s.condition || 'NEW_UNWORN_TAGGED') as POSReturnDetailCondition;
+          const disp = (s.disposition || 'RESTOCK_SELLABLE') as POSReturnDisposition;
+          const matchedDetail = detailByPair.get(`${cond}|${disp}`);
+          return {
+            serial_id: s.serial_id,
+            serial_number: s.serial_number,
+            condition: cond,
+            disposition: disp,
+            reason_code: matchedDetail?.reason_code || '',
+            notes: matchedDetail?.notes || '',
+          };
+        });
+      }
       if (item.inspection_details.length > 0) {
         next[item.id] = item.inspection_details.map((d) => ({
           condition: d.condition,
@@ -199,6 +233,7 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
       }
     }
     setInspectionDrafts(next);
+    setSerialInspectionDrafts(nextSerials);
   }, []);
 
   const loadEligibility = useCallback(
@@ -219,10 +254,15 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
         if (existingDraft) {
           setEditingDraftId(existingDraft.id);
           const qMap: Record<string, number> = {};
+          const sMap: Record<string, string[]> = {};
           for (const item of existingDraft.items) {
             qMap[item.sale_item_id] = item.returned_quantity;
+            if (item.serials && item.serials.length > 0) {
+              sMap[item.sale_item_id] = item.serials.map((s) => s.serial_id);
+            }
           }
           setDraftQtyBySaleItem(qMap);
+          setDraftSerialIdsBySaleItem(sMap);
           setCustomerName(existingDraft.customer_name);
           setCustomerPhone(existingDraft.customer_phone);
           setReturnReason(existingDraft.return_reason);
@@ -236,6 +276,7 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
             qMap[item.sale_item_id] = 0;
           }
           setDraftQtyBySaleItem(qMap);
+          setDraftSerialIdsBySaleItem({});
           setCustomerName(data.customer_name || '');
           setCustomerPhone(data.customer_phone || '');
           setReturnReason('');
@@ -275,9 +316,22 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
 
   const handleSaveDraftReturn = async () => {
     if (!eligibility || !currentBranch || isBusy) return;
-    const items = Object.entries(draftQtyBySaleItem)
-      .filter(([, qty]) => qty > 0)
-      .map(([sale_item_id, quantity]) => ({ sale_item_id, quantity }));
+    const eligibilityMap = new Map(eligibility.items.map((it) => [it.sale_item_id, it]));
+    const items: Array<Record<string, unknown>> = [];
+    for (const [sale_item_id, qty] of Object.entries(draftQtyBySaleItem)) {
+      if (qty <= 0) continue;
+      const meta = eligibilityMap.get(sale_item_id);
+      if (meta?.track_serial_numbers) {
+        const chosenSerialIds = draftSerialIdsBySaleItem[sale_item_id] || [];
+        if (chosenSerialIds.length !== qty) {
+          onError(`Select exact ${qty} sold serial number(s) for ${meta.sku_snapshot}.`);
+          return;
+        }
+        items.push({ sale_item_id, quantity: qty, serial_ids: chosenSerialIds });
+      } else {
+        items.push({ sale_item_id, quantity: qty });
+      }
+    }
     if (items.length === 0) {
       onError('Select a positive return quantity for at least one line item.');
       return;
@@ -374,16 +428,49 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
     });
   };
 
+  const updateSerialInspectionRow = (
+    returnItemId: string,
+    idx: number,
+    patch: Partial<SerialInspectionDraftRow>
+  ) => {
+    setSerialInspectionDrafts((prev) => {
+      const list = [...(prev[returnItemId] || [])];
+      const current = { ...list[idx], ...patch };
+      if (patch.condition) {
+        const allowed = VALID_CONDITION_DISPOSITIONS[patch.condition];
+        if (!allowed.includes(current.disposition)) {
+          current.disposition = allowed[0];
+        }
+      }
+      list[idx] = current;
+      return { ...prev, [returnItemId]: list };
+    });
+  };
+
   const handleSubmitInspection = async () => {
     if (!selectedReturn || isBusy) return;
     setIsBusy(true);
     onError(null);
     onNotice(null);
     try {
-      const itemsPayload = selectedReturn.items.map((item) => ({
-        return_item_id: item.id,
-        details: inspectionDrafts[item.id] || [],
-      }));
+      const itemsPayload = selectedReturn.items.map((item) => {
+        if (item.track_serial_numbers && item.serials && item.serials.length > 0) {
+          return {
+            return_item_id: item.id,
+            serial_dispositions: (serialInspectionDrafts[item.id] || []).map((sd) => ({
+              serial_id: sd.serial_id,
+              condition: sd.condition,
+              disposition: sd.disposition,
+              reason_code: sd.reason_code,
+              notes: sd.notes,
+            })),
+          };
+        }
+        return {
+          return_item_id: item.id,
+          details: inspectionDrafts[item.id] || [],
+        };
+      });
       const res = await apiClient.post<POSReturn>(
         `/api/v1/shops/${shop.id}/pos/returns/${selectedReturn.id}/inspect/`,
         { items: itemsPayload },
@@ -650,6 +737,48 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
                             </span>
                           )}
                         </div>
+                        {item.track_serial_numbers && item.sold_serials && item.sold_serials.length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap gap-1.5">
+                            {item.sold_serials.map((ser) => {
+                              const selectedIds = draftSerialIdsBySaleItem[item.sale_item_id] || [];
+                              const isChecked = selectedIds.includes(ser.serial_id);
+                              const disabled = ser.is_returned_or_in_return && !isChecked;
+                              return (
+                                <label
+                                  key={ser.serial_id}
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono text-[11px] ${
+                                    disabled
+                                      ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'
+                                      : isChecked
+                                        ? 'bg-indigo-50 text-indigo-800 border-indigo-300 cursor-pointer'
+                                        : 'bg-white text-gray-700 border-gray-300 cursor-pointer'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    disabled={disabled}
+                                    checked={isChecked}
+                                    onChange={(e) => {
+                                      const next = e.target.checked
+                                        ? [...selectedIds, ser.serial_id]
+                                        : selectedIds.filter((id) => id !== ser.serial_id);
+                                      setDraftSerialIdsBySaleItem((prev) => ({
+                                        ...prev,
+                                        [item.sale_item_id]: next,
+                                      }));
+                                      setDraftQtyBySaleItem((prev) => ({
+                                        ...prev,
+                                        [item.sale_item_id]: next.length,
+                                      }));
+                                    }}
+                                  />
+                                  <span>{ser.serial_number}</span>
+                                  {disabled && <span className="font-sans text-[10px]">({ser.status})</span>}
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
                       </td>
                       <td className="px-2.5 py-2 text-right">{item.unit_price}</td>
                       <td className="px-2.5 py-2 text-right">
@@ -660,6 +789,7 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
                         <input
                           type="number"
                           min={0}
+                          disabled={Boolean(item.track_serial_numbers)}
                           max={
                             editingDraftId
                               ? item.remaining_returnable_quantity + (draftQtyBySaleItem[item.sale_item_id] || 0)
@@ -670,7 +800,7 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
                             const val = Math.max(0, parseInt(e.target.value || '0', 10) || 0);
                             setDraftQtyBySaleItem((prev) => ({ ...prev, [item.sale_item_id]: val }));
                           }}
-                          className="w-20 px-2 py-1 text-right border border-gray-300 rounded"
+                          className="w-20 px-2 py-1 text-right border border-gray-300 rounded disabled:bg-gray-100"
                         />
                       </td>
                     </tr>
@@ -953,6 +1083,62 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
                       </div>
 
                       {canEditInspection ? (
+                        item.track_serial_numbers && item.serials && item.serials.length > 0 ? (
+                          <div className="space-y-1.5">
+                            {(serialInspectionDrafts[item.id] || []).map((srow, idx) => (
+                              <div key={srow.serial_id} className="grid grid-cols-1 md:grid-cols-12 gap-1.5 items-center bg-indigo-50/40 p-1.5 rounded">
+                                <span className="md:col-span-3 font-mono font-semibold text-indigo-900 px-1">
+                                  {srow.serial_number}
+                                </span>
+                                <select
+                                  value={srow.condition}
+                                  onChange={(e) =>
+                                    updateSerialInspectionRow(item.id, idx, {
+                                      condition: e.target.value as POSReturnDetailCondition,
+                                    })
+                                  }
+                                  className="md:col-span-3 px-2 py-1 border border-gray-300 rounded bg-white"
+                                >
+                                  <option value="NEW_UNWORN_TAGGED">NEW_UNWORN_TAGGED</option>
+                                  <option value="OPENED_SELLABLE">OPENED_SELLABLE</option>
+                                  <option value="DEFECTIVE">DEFECTIVE</option>
+                                  <option value="CUSTOMER_DAMAGED">CUSTOMER_DAMAGED (Mgr)</option>
+                                  <option value="USED_UNTAGGED">USED_UNTAGGED (Mgr)</option>
+                                </select>
+                                <select
+                                  value={srow.disposition}
+                                  onChange={(e) =>
+                                    updateSerialInspectionRow(item.id, idx, {
+                                      disposition: e.target.value as POSReturnDisposition,
+                                    })
+                                  }
+                                  className="md:col-span-3 px-2 py-1 border border-gray-300 rounded bg-white"
+                                >
+                                  {VALID_CONDITION_DISPOSITIONS[srow.condition].map((disp) => (
+                                    <option key={disp} value={disp}>
+                                      {['DAMAGED_UNSELLABLE', 'RETURN_TO_SUPPLIER', 'DISPOSE_WRITEOFF'].includes(disp)
+                                        ? `${disp} (Mgr)`
+                                        : disp}
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  type="text"
+                                  value={srow.reason_code}
+                                  onChange={(e) =>
+                                    updateSerialInspectionRow(item.id, idx, { reason_code: e.target.value })
+                                  }
+                                  placeholder={
+                                    DISPOSITION_REASON_REQUIRED.includes(srow.disposition)
+                                      ? 'Required reason code'
+                                      : 'Optional reason code'
+                                  }
+                                  className="md:col-span-3 px-2 py-1 border border-gray-300 rounded bg-white"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
                         <div className="space-y-1.5">
                           {draftRows.map((row, idx) => (
                             <div key={idx} className="grid grid-cols-1 md:grid-cols-12 gap-1.5 items-center">
@@ -1043,13 +1229,28 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
                             </button>
                           </div>
                         </div>
+                        )
                       ) : (
-                        <div className="grid grid-cols-5 gap-1 text-[11px] bg-gray-50 p-2 rounded">
-                          <div>Restock: {item.qty_restock_sellable}</div>
-                          <div>Quarantine: {item.qty_quarantine}</div>
-                          <div>Damaged: {item.qty_damaged}</div>
-                          <div>Supplier: {item.qty_return_to_supplier}</div>
-                          <div>Dispose: {item.qty_dispose}</div>
+                        <div className="space-y-1">
+                          <div className="grid grid-cols-5 gap-1 text-[11px] bg-gray-50 p-2 rounded">
+                            <div>Restock: {item.qty_restock_sellable}</div>
+                            <div>Quarantine: {item.qty_quarantine}</div>
+                            <div>Damaged: {item.qty_damaged}</div>
+                            <div>Supplier: {item.qty_return_to_supplier}</div>
+                            <div>Dispose: {item.qty_dispose}</div>
+                          </div>
+                          {item.serials && item.serials.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-1">
+                              {item.serials.map((s) => (
+                                <span
+                                  key={s.id}
+                                  className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-mono text-[11px]"
+                                >
+                                  {s.serial_number}: {s.disposition || 'UNINSPECTED'}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1153,8 +1354,8 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
                           className="px-2 py-1.5 border border-gray-300 rounded bg-white"
                         >
                           <option value="CASH">CASH</option>
-                          <option value="UPI">UPI</option>
-                          <option value="CARD">CARD</option>
+                          <option value="EXTERNAL_UPI">UPI</option>
+                          <option value="EXTERNAL_CARD">CARD</option>
                         </select>
                         <button
                           type="button"
@@ -1380,6 +1581,11 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
                       {item.sku_snapshot} · {item.returned_quantity} x {item.original_unit_price} (
                       {item.inspection_condition})
                     </div>
+                    {item.serial_numbers && item.serial_numbers.length > 0 && (
+                      <div className="text-[11px] font-mono text-indigo-700 mt-0.5">
+                        Serials: {item.serial_numbers.join(', ')}
+                      </div>
+                    )}
                   </div>
                   <div className="font-semibold">
                     {returnReceiptModal.currency} {item.refund_line_amount}

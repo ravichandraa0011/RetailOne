@@ -676,3 +676,460 @@ class MarketplaceConcurrencyPostgreSQLTests(TransactionTestCase):
                 reference_code="MISMATCH",
                 expected_reserved_map={(self.env["br_a1"].id, self.env["var_a"].id): 1},
             )
+
+
+class MarketplaceOrderSerialAndReturnTests(TransactionTestCase):
+    """Phase 16D serialized marketplace checkout, seller assign-serials, prepaid fail/cancel release, buyer returns, and concurrency tests."""
+
+    def setUp(self):
+        self.env = _seed_two_shop_marketplace()
+        self.staff_a_b1 = User.objects.get(email="staff_a_b1@r1.test")
+        self.prod_lux = catalog_services.create_product(
+            self.env["shop_a"].id,
+            self.env["owner_a"],
+            {"name": "Couture Anarkali", "base_price": "12000.00", "track_serial_numbers": True},
+        )
+        self.var_lux = catalog_services.create_variant(
+            self.env["shop_a"].id,
+            self.prod_lux.id,
+            self.env["owner_a"],
+            {"size": "M", "color": "Emerald", "sku": "LUX-EMR-M"},
+        )
+        catalog_services.activate_product(self.env["shop_a"].id, self.prod_lux.id, self.env["owner_a"])
+        inv_services.record_stock_receipt(
+            self.env["shop_a"].id,
+            self.env["br_a1"].id,
+            self.env["owner_a"],
+            {
+                "receipt_type": MovementType.OPENING_STOCK,
+                "items": [{"variant_id": self.var_lux.id, "quantity": 3, "serial_numbers": ["MKT-001", "MKT-002", "MKT-003"]}],
+            },
+            raw_header_key="seed-mkt-lux",
+        )
+        lst_lux = mkt_services.create_marketplace_listing(
+            self.env["shop_a"].id,
+            self.env["owner_a"],
+            {"product_id": self.prod_lux.id, "variant_offers": [{"variant_id": self.var_lux.id, "marketplace_price": "12500.00"}]},
+        )
+        mkt_services.transition_marketplace_listing_status(self.env["shop_a"].id, lst_lux.id, self.env["owner_a"], "PUBLISHED")
+        self.offer_lux = lst_lux.variant_offers.get(variant=self.var_lux)
+
+    def _client(self, user):
+        c = APIClient()
+        c.force_authenticate(user=user)
+        return c
+
+    def test_serialized_order_lifecycle_swap_prepaid_release_and_returns(self):
+        from django.test import override_settings
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+        from apps.catalog.models import ItemSerialNumber, SerialStatus
+        from apps.orders.models import OrderReturnDisposition, ShopOrderItemSerial, ShopOrderReturn, ShopOrderReturnStatus
+
+        c_buyer = self._client(self.env["buyer"])
+        c_buyer_other = self._client(self.env["buyer_other"])
+        c_owner_a = self._client(self.env["owner_a"])
+        c_staff_a = self._client(self.staff_a_b1)
+        c_owner_b = self._client(self.env["owner_b"])
+
+        s1 = ItemSerialNumber.objects.get(shop=self.env["shop_a"], serial_number="MKT-001")
+        s2 = ItemSerialNumber.objects.get(shop=self.env["shop_a"], serial_number="MKT-002")
+        s3 = ItemSerialNumber.objects.get(shop=self.env["shop_a"], serial_number="MKT-003")
+
+        # 1. Open unserialized order blocks toggling prod_a.track_serial_numbers = True; cancel unblocks it
+        order_services.add_or_increment_cart_item(self.env["buyer"], self.env["offer_a"].id, 1)
+        unser_ord, _ = order_services.checkout_marketplace_order(
+            self.env["buyer"],
+            {
+                "buyer_phone": "+919900112233",
+                "shop_fulfillments": [
+                    {"shop_id": str(self.env["shop_a"].id), "fulfillment_type": "DELIVERY", "payment_method": "CASH_ON_DELIVERY"},
+                ],
+                "shipping_address": {
+                    "recipient_name": "Asha Rao",
+                    "phone": "+919900112233",
+                    "address_line1": "12 MG Rd",
+                    "city": "Bengaluru",
+                    "state": "KA",
+                    "postal_code": "560001",
+                },
+            },
+            raw_header_key="ord-toggle-guard",
+        )
+        with self.assertRaises(DRFValidationError):
+            catalog_services.update_product(
+                self.env["shop_a"].id,
+                self.env["var_a"].product_id,
+                self.env["owner_a"],
+                {"track_serial_numbers": True},
+            )
+        order_services.cancel_buyer_marketplace_order(self.env["buyer"], unser_ord["id"], reason="Done check", raw_header_key="ord-toggle-can")
+
+        # 2. Checkout 2 units of serialized offer_lux -> auto-reserves 2 exact serials
+        order_services.add_or_increment_cart_item(self.env["buyer"], self.offer_lux.id, 2)
+        chk_res = c_buyer.post(
+            "/api/v1/marketplace/checkout/",
+            {
+                "buyer_phone": "+919900112233",
+                "shop_fulfillments": [
+                    {"shop_id": str(self.env["shop_a"].id), "fulfillment_type": "DELIVERY", "payment_method": "CASH_ON_DELIVERY"},
+                ],
+                "shipping_address": {
+                    "recipient_name": "Asha Rao",
+                    "phone": "+919900112233",
+                    "address_line1": "12 MG Rd",
+                    "city": "Bengaluru",
+                    "state": "KA",
+                    "postal_code": "560001",
+                },
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="mkt-ser-chk-1",
+        )
+        self.assertEqual(chk_res.status_code, status.HTTP_201_CREATED)
+        mkt_id = chk_res.data["id"]
+        so_data = chk_res.data["shop_orders"][0]
+        so_id = so_data["id"]
+        soi_id = so_data["items"][0]["id"]
+        init_serial_ids = {x["id"] for x in so_data["items"][0]["serials"]}
+        self.assertEqual(len(init_serial_ids), 2)
+        reserved_pair = [s for s in (s1, s2, s3) if str(s.id) in init_serial_ids]
+        leftover = next(s for s in (s1, s2, s3) if str(s.id) not in init_serial_ids)
+        s1, s2, s3 = reserved_pair[0], reserved_pair[1], leftover
+        s1.refresh_from_db()
+        s2.refresh_from_db()
+        s3.refresh_from_db()
+        self.assertEqual((s1.status, s2.status, s3.status), (SerialStatus.RESERVED, SerialStatus.RESERVED, SerialStatus.IN_STOCK))
+
+        # 3. Seller confirms and reassigns s2 -> s3 via assign-serials
+        seller_base = f"/api/v1/shops/{self.env['shop_a'].id}/orders/{so_id}"
+        self.assertEqual(
+            c_staff_a.post(f"{seller_base}/confirm/", {}, format="json", HTTP_IDEMPOTENCY_KEY="mkt-ser-conf").status_code,
+            status.HTTP_200_OK,
+        )
+        assign_res = c_staff_a.post(
+            f"{seller_base}/assign-serials/",
+            {"items": [{"shop_order_item_id": soi_id, "serial_ids": [str(s1.id), str(s3.id)]}]},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="mkt-ser-swap",
+        )
+        self.assertEqual(assign_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(set(assign_res.data["items"][0]["serial_numbers"]), {s1.serial_number, s3.serial_number})
+        s1.refresh_from_db()
+        s2.refresh_from_db()
+        s3.refresh_from_db()
+        self.assertEqual((s1.status, s2.status, s3.status), (SerialStatus.RESERVED, SerialStatus.IN_STOCK, SerialStatus.RESERVED))
+        inv = BranchInventory.objects.get(branch=self.env["br_a1"], variant=self.var_lux)
+        self.assertEqual((inv.on_hand, inv.reserved), (3, 2))
+
+        # Pack -> Dispatch -> Deliver -> Complete; Dispatch marks MKT-001 & MKT-003 SOLD
+        self.assertEqual(c_staff_a.post(f"{seller_base}/pack/", {}, format="json", HTTP_IDEMPOTENCY_KEY="mkt-ser-pack").status_code, 200)
+        self.assertEqual(c_staff_a.post(f"{seller_base}/dispatch/", {}, format="json", HTTP_IDEMPOTENCY_KEY="mkt-ser-disp").status_code, 200)
+        s1.refresh_from_db()
+        s3.refresh_from_db()
+        self.assertEqual((s1.status, s3.status), (SerialStatus.SOLD, SerialStatus.SOLD))
+        inv.refresh_from_db()
+        self.assertEqual((inv.on_hand, inv.reserved), (1, 0))
+        self.assertEqual(c_staff_a.post(f"{seller_base}/deliver/", {}, format="json", HTTP_IDEMPOTENCY_KEY="mkt-ser-delv").status_code, 200)
+
+        # 4. Online prepaid checkout -> failed payment / buyer cancel releases MKT-002 back to IN_STOCK
+        from apps.marketplace.models import ShopMarketplaceSettings
+
+        ShopMarketplaceSettings.objects.filter(shop=self.env["shop_a"]).update(accepts_online_payment=True)
+        order_services.add_or_increment_cart_item(self.env["buyer_other"], self.offer_lux.id, 1)
+        pre_res = c_buyer_other.post(
+            "/api/v1/marketplace/checkout/",
+            {
+                "buyer_phone": "+919900445566",
+                "shop_fulfillments": [
+                    {"shop_id": str(self.env["shop_a"].id), "fulfillment_type": "PICKUP", "payment_method": "ONLINE_PREPAID"},
+                ],
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="mkt-ser-pre-chk",
+        )
+        self.assertEqual(pre_res.status_code, status.HTTP_201_CREATED)
+        pre_mkt_id = pre_res.data["id"]
+        s2.refresh_from_db()
+        self.assertEqual(s2.status, SerialStatus.RESERVED)
+
+        self.assertEqual(
+            c_buyer_other.post(
+                f"/api/v1/marketplace/orders/{pre_mkt_id}/payments/initiate/",
+                {"provider": "SANDBOX_MOCK"},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="mkt-ser-pre-init",
+            ).status_code,
+            status.HTTP_201_CREATED,
+        )
+        with override_settings(DEBUG=True):
+            self.assertEqual(
+                c_buyer_other.post(
+                    f"/api/v1/marketplace/orders/{pre_mkt_id}/payments/sandbox-simulate/",
+                    {"outcome": "FAILED"},
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY="mkt-ser-pre-fail",
+                ).status_code,
+                status.HTTP_402_PAYMENT_REQUIRED,
+            )
+        self.assertEqual(
+            c_buyer_other.post(
+                f"/api/v1/marketplace/orders/{pre_mkt_id}/payments/cancel/",
+                {"reason": "Abandon prepaid"},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="mkt-ser-pre-can",
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        s2.refresh_from_db()
+        self.assertEqual(s2.status, SerialStatus.IN_STOCK)
+        inv.refresh_from_db()
+        self.assertEqual((inv.on_hand, inv.reserved), (1, 0))
+
+        # 5. Buyer order return on delivered serialized order
+        ret_url = f"/api/v1/marketplace/orders/{mkt_id}/shop-orders/{so_id}/returns/"
+        # Unrelated buyer & Shop B blocked
+        self.assertEqual(
+            c_buyer_other.post(
+                ret_url,
+                {"reason": "Steal", "items": [{"shop_order_item_id": soi_id, "quantity": 1, "serial_ids": [str(s1.id)]}]},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="mkt-ret-other",
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        # Wrong/unsold MKT-002 rejected
+        self.assertEqual(
+            c_buyer.post(
+                ret_url,
+                {"reason": "Wrong serial", "items": [{"shop_order_item_id": soi_id, "quantity": 1, "serial_ids": [str(s2.id)]}]},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="mkt-ret-wrong-ser",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Valid return request for [MKT-001, MKT-003]
+        ret_res = c_buyer.post(
+            ret_url,
+            {
+                "reason": "Mixed fit/defect",
+                "items": [{"shop_order_item_id": soi_id, "quantity": 2, "serial_ids": [str(s1.id), str(s3.id)]}],
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="mkt-ret-ok",
+        )
+        self.assertEqual(ret_res.status_code, status.HTTP_201_CREATED)
+        ret_id = ret_res.data["id"]
+        ri_id = ret_res.data["items"][0]["id"]
+
+        # Duplicate active return for MKT-001 rejected
+        self.assertEqual(
+            c_buyer.post(
+                ret_url,
+                {"reason": "Duplicate", "items": [{"shop_order_item_id": soi_id, "quantity": 1, "serial_ids": [str(s1.id)]}]},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="mkt-ret-dup",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Staff cannot set DAMAGED_UNSELLABLE (403) or access Shop B returns (403)
+        self.assertEqual(
+            c_owner_b.get(f"/api/v1/shops/{self.env['shop_a'].id}/order-returns/").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            c_staff_a.post(
+                f"/api/v1/shops/{self.env['shop_a'].id}/order-returns/{ret_id}/inspect/",
+                {
+                    "items": [
+                        {
+                            "order_return_item_id": ri_id,
+                            "serial_dispositions": [
+                                {"serial_id": str(s1.id), "disposition": OrderReturnDisposition.RESTOCK_SELLABLE},
+                                {"serial_id": str(s3.id), "disposition": OrderReturnDisposition.DAMAGED_UNSELLABLE},
+                            ],
+                        }
+                    ]
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="mkt-insp-staff-dmg",
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # Staff inspects with quarantine first, then manager re-inspects MKT-003 as DAMAGED_UNSELLABLE
+        self.assertEqual(
+            c_staff_a.post(
+                f"/api/v1/shops/{self.env['shop_a'].id}/order-returns/{ret_id}/inspect/",
+                {
+                    "items": [
+                        {
+                            "order_return_item_id": ri_id,
+                            "serial_dispositions": [
+                                {"serial_id": str(s1.id), "disposition": OrderReturnDisposition.RESTOCK_SELLABLE},
+                                {"serial_id": str(s3.id), "disposition": OrderReturnDisposition.QUARANTINE_REVIEW},
+                            ],
+                        }
+                    ]
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="mkt-insp-staff-q",
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        # Staff cannot complete return (403)
+        self.assertEqual(
+            c_staff_a.post(
+                f"/api/v1/shops/{self.env['shop_a'].id}/order-returns/{ret_id}/complete/",
+                {},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="mkt-comp-staff-403",
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # Manager sets MKT-003 DAMAGED_UNSELLABLE & completes return
+        self.assertEqual(
+            c_owner_a.post(
+                f"/api/v1/shops/{self.env['shop_a'].id}/order-returns/{ret_id}/inspect/",
+                {
+                    "inspection_notes": "Confirmed tear on MKT-003",
+                    "items": [
+                        {
+                            "order_return_item_id": ri_id,
+                            "serial_dispositions": [
+                                {"serial_id": str(s1.id), "disposition": OrderReturnDisposition.RESTOCK_SELLABLE},
+                                {"serial_id": str(s3.id), "disposition": OrderReturnDisposition.DAMAGED_UNSELLABLE},
+                            ],
+                        }
+                    ],
+                },
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="mkt-insp-mgr-ok",
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        comp_ret = c_owner_a.post(
+            f"/api/v1/shops/{self.env['shop_a'].id}/order-returns/{ret_id}/complete/",
+            {},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="mkt-comp-mgr-ok",
+        )
+        self.assertEqual(comp_ret.status_code, status.HTTP_200_OK)
+        self.assertEqual(comp_ret.data["status"], ShopOrderReturnStatus.COMPLETED)
+
+        s1.refresh_from_db()
+        s3.refresh_from_db()
+        self.assertEqual(s1.status, SerialStatus.IN_STOCK)
+        self.assertEqual(s3.status, SerialStatus.DAMAGED)
+        inv.refresh_from_db()
+        self.assertEqual((inv.on_hand, inv.reserved), (2, 0))
+        self.assertEqual(ShopOrderReturn.objects.get(pk=ret_id).items.first().qty_restock, 1)
+
+    def test_concurrent_serialized_marketplace_checkout_and_return_race(self):
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+        from apps.catalog.models import ItemSerialNumber, SerialStatus
+        from apps.orders.models import ShopOrderReturn
+
+        # Leave only MKT-001 IN_STOCK by marking MKT-002 & MKT-003 damaged via short adjust/update or use qty=3 check:
+        # Even simpler: place an order consuming 2 units so only 1 serialized unit remains in br_a1
+        order_services.add_or_increment_cart_item(self.env["buyer"], self.offer_lux.id, 2)
+        pre_ord, _ = order_services.checkout_marketplace_order(
+            self.env["buyer"],
+            {
+                "buyer_phone": "+919900112233",
+                "shop_fulfillments": [
+                    {"shop_id": str(self.env["shop_a"].id), "fulfillment_type": "DELIVERY", "payment_method": "CASH_ON_DELIVERY"},
+                ],
+                "shipping_address": {
+                    "recipient_name": "Asha Rao",
+                    "phone": "+919900112233",
+                    "address_line1": "12 MG Rd",
+                    "city": "Bengaluru",
+                    "state": "KA",
+                    "postal_code": "560001",
+                },
+            },
+            raw_header_key="race-mkt-prefill",
+        )
+        # Only MKT-003 remains available (1 unit). Two buyers race for that last unit!
+        order_services.add_or_increment_cart_item(self.env["buyer"], self.offer_lux.id, 1)
+        order_services.add_or_increment_cart_item(self.env["buyer_other"], self.offer_lux.id, 1)
+        b_chk = threading.Barrier(2)
+
+        def _race_checkout(buyer_user, key):
+            connections.close_all()
+            try:
+                b_chk.wait(timeout=5)
+                payload, code = order_services.checkout_marketplace_order(
+                    buyer_user,
+                    {
+                        "buyer_phone": "+919900112233",
+                        "shop_fulfillments": [
+                            {"shop_id": str(self.env["shop_a"].id), "fulfillment_type": "PICKUP", "payment_method": "PAY_AT_PICKUP"},
+                        ],
+                    },
+                    raw_header_key=key,
+                )
+                return ("ok", payload)
+            except (DRFValidationError, ConflictError):
+                return ("rejected", None)
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fa = pool.submit(_race_checkout, self.env["buyer"], "race-last-u-1")
+            fb = pool.submit(_race_checkout, self.env["buyer_other"], "race-last-u-2")
+            res_list = [fa.result(), fb.result()]
+
+        ok_entries = [p for tag, p in res_list if tag == "ok"]
+        rej_entries = [tag for tag, _ in res_list if tag == "rejected"]
+        self.assertEqual(len(ok_entries), 1)
+        self.assertEqual(len(rej_entries), 1)
+        inv = BranchInventory.objects.get(branch=self.env["br_a1"], variant=self.var_lux)
+        self.assertEqual((inv.on_hand, inv.reserved), (3, 3))
+
+        # Fulfill winner PICKUP order -> MKT-003 becomes SOLD -> Race 2 concurrent return submissions on same serial
+        win_mkt = ok_entries[0]
+        win_so = win_mkt["shop_orders"][0]
+        so_id = win_so["id"]
+        soi_id = win_so["items"][0]["id"]
+        ser_id = win_so["items"][0]["serials"][0]["id"]
+        winner_user = User.objects.get(pk=win_mkt["buyer_id"])
+
+        for act, key in [("confirm", "w-c"), ("pack", "w-p"), ("ready_for_pickup", "w-r"), ("complete", "w-x")]:
+            order_services.transition_seller_shop_order(self.env["shop_a"].id, so_id, self.env["owner_a"], act, {}, raw_header_key=key)
+
+        s3 = ItemSerialNumber.objects.get(pk=ser_id)
+        self.assertEqual(s3.status, SerialStatus.SOLD)
+
+        b_ret = threading.Barrier(2)
+
+        def _race_return(key):
+            connections.close_all()
+            try:
+                b_ret.wait(timeout=5)
+                _, code = order_services.create_buyer_order_return(
+                    winner_user,
+                    win_mkt["id"],
+                    so_id,
+                    {
+                        "reason": "Concurrent return",
+                        "items": [{"shop_order_item_id": soi_id, "quantity": 1, "serial_ids": [ser_id]}],
+                    },
+                    raw_header_key=key,
+                )
+                return f"ok-{code}"
+            except (DRFValidationError, ConflictError):
+                return "rejected"
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            r1 = pool.submit(_race_return, "race-mkt-ret-1")
+            r2 = pool.submit(_race_return, "race-mkt-ret-2")
+            self.assertEqual(sorted([r1.result(), r2.result()]), ["ok-201", "rejected"])
+
+        self.assertEqual(ShopOrderReturn.objects.filter(shop_order_id=so_id).count(), 1)
+

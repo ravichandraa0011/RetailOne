@@ -4,6 +4,7 @@ import {
   Barcode,
   CheckCircle2,
   CreditCard,
+  Hash,
   History,
   Loader2,
   Minus,
@@ -30,6 +31,7 @@ import {
   POSPaymentMethod,
   POSReceipt,
   POSSale,
+  POSSerialSummary,
 } from './types';
 
 interface POSWorkspaceProps {
@@ -52,6 +54,9 @@ interface LocalCartLine {
   unit_price: string;
   available: number;
   quantity: number;
+  track_serial_numbers: boolean;
+  selected_serials: POSSerialSummary[];
+  available_serials: POSSerialSummary[];
 }
 
 const SALE_STATUS_BADGE: Record<string, string> = {
@@ -148,6 +153,8 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
   const [inStockOnly, setInStockOnly] = useState(false);
   const [catalogItems, setCatalogItems] = useState<POSCatalogItem[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
+  const [serialScanInput, setSerialScanInput] = useState('');
+  const [serialLookupBusy, setSerialLookupBusy] = useState(false);
 
   // Local Cart + Active Draft state
   const [cart, setCart] = useState<LocalCartLine[]>([]);
@@ -197,7 +204,20 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
           `/api/v1/shops/${shop.id}/pos/branches/${currentBranch.id}/catalog/`,
           { params }
         );
-        setCatalogItems(res.data.results || []);
+        const items = res.data.results || [];
+        setCatalogItems(items);
+        setCart((prev) =>
+          prev.map((line) => {
+            const refreshed = items.find((it) => it.variant_id === line.variant_id);
+            if (!refreshed) return line;
+            return {
+              ...line,
+              available: refreshed.available,
+              track_serial_numbers: Boolean(refreshed.track_serial_numbers),
+              available_serials: refreshed.available_serials || line.available_serials,
+            };
+          })
+        );
       } catch (err) {
         setCatalogItems([]);
         setError(extractErr(err, 'Failed to load branch catalog for POS.'));
@@ -207,6 +227,136 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
     },
     [shop.id, currentBranch, catalogSearch, inStockOnly]
   );
+
+  const handleLoadVariantSerials = async (variantId: string) => {
+    if (!currentBranch) return;
+    setError(null);
+    try {
+      const res = await apiClient.get<
+        PaginatedResponse<{
+          id: string;
+          serial_number: string;
+          notes: string;
+          status: string;
+          branch_id: string | null;
+        }>
+      >(`/api/v1/shops/${shop.id}/pos/branches/${currentBranch.id}/serials/`, {
+        params: { variant_id: variantId, status: 'IN_STOCK', page_size: '200' },
+      });
+      const fetched: POSSerialSummary[] = (res.data.results || []).map((r) => ({
+        id: r.id,
+        serial_number: r.serial_number,
+        notes: r.notes,
+        status: r.status,
+        branch_id: r.branch_id,
+      }));
+      setCart((prev) =>
+        prev.map((line) =>
+          line.variant_id === variantId ? { ...line, available_serials: fetched } : line
+        )
+      );
+    } catch (err) {
+      setError(extractErr(err, 'Unable to load available branch serials.'));
+    }
+  };
+
+  const handleScanSerialLookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = serialScanInput.trim();
+    if (!currentBranch || !raw || serialLookupBusy) return;
+    if (!canOperatePOS) return;
+    if (hasConfirmedPaymentOnDraft) {
+      setError('Cannot modify cart after confirmed payment on the active draft.');
+      return;
+    }
+    setSerialLookupBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const isQr = raw.toLowerCase().startsWith('http') || raw.toUpperCase().startsWith('RETAILONE');
+      const res = await apiClient.get<
+        PaginatedResponse<{
+          id: string;
+          serial_number: string;
+          status: string;
+          product_id: string;
+          product_code: string;
+          product_name: string;
+          variant_id: string;
+          sku: string;
+          size: string;
+          color: string;
+          unit_price: string | null;
+          branch_id: string | null;
+          notes: string;
+        }>
+      >(`/api/v1/shops/${shop.id}/pos/branches/${currentBranch.id}/serials/`, {
+        params: isQr ? { qr: raw, status: 'ALL' } : { barcode: raw, status: 'ALL' },
+      });
+      const rows = res.data.results || [];
+      if (rows.length === 0) {
+        setError(`No serial or SKU matching '${raw}' was found at branch ${currentBranch.code}.`);
+        return;
+      }
+      const match = rows[0];
+      if (match.status !== 'IN_STOCK') {
+        setError(
+          `Serial ${match.serial_number} (${match.sku}) has status ${match.status} at ${currentBranch.code} and cannot be sold.`
+        );
+        return;
+      }
+      const serialSummary: POSSerialSummary = {
+        id: match.id,
+        serial_number: match.serial_number,
+        notes: match.notes,
+        status: match.status,
+        branch_id: match.branch_id,
+      };
+      setCart((prev) => {
+        const existing = prev.find((c) => c.variant_id === match.variant_id);
+        if (existing) {
+          if (existing.selected_serials.some((s) => s.id === serialSummary.id)) {
+            return prev;
+          }
+          const nextSerials = [...existing.selected_serials, serialSummary];
+          return prev.map((c) =>
+            c.variant_id === match.variant_id
+              ? {
+                  ...c,
+                  track_serial_numbers: true,
+                  selected_serials: nextSerials,
+                  quantity: Math.max(c.quantity, nextSerials.length),
+                }
+              : c
+          );
+        }
+        return [
+          ...prev,
+          {
+            variant_id: match.variant_id,
+            product_name: match.product_name,
+            product_code: match.product_code,
+            sku: match.sku,
+            internal_barcode: '',
+            size: match.size,
+            color: match.color,
+            unit_price: match.unit_price || '0.00',
+            available: 1,
+            quantity: 1,
+            track_serial_numbers: true,
+            selected_serials: [serialSummary],
+            available_serials: [serialSummary],
+          },
+        ];
+      });
+      setSerialScanInput('');
+      setNotice(`Scanned & added serial ${match.serial_number} (${match.sku}).`);
+    } catch (err) {
+      setError(extractErr(err, 'Serial lookup failed.'));
+    } finally {
+      setSerialLookupBusy(false);
+    }
+  };
 
   const loadSales = useCallback(async () => {
     setHistoryLoading(true);
@@ -263,11 +413,38 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
       return;
     }
     setError(null);
+    const matched =
+      item.matched_serial && item.matched_serial.status === 'IN_STOCK'
+        ? {
+            id: item.matched_serial.id,
+            serial_number: item.matched_serial.serial_number,
+            status: item.matched_serial.status,
+            branch_id: item.matched_serial.branch_id,
+          }
+        : null;
+    if (item.matched_serial && item.matched_serial.status !== 'IN_STOCK') {
+      setError(
+        `Scanned serial ${item.matched_serial.serial_number} is ${item.matched_serial.status}; select an IN_STOCK serial instead.`
+      );
+    }
     setCart((prev) => {
       const existing = prev.find((c) => c.variant_id === item.variant_id);
       if (existing) {
+        const nextSerials =
+          matched && !existing.selected_serials.some((s) => s.id === matched.id)
+            ? [...existing.selected_serials, matched]
+            : existing.selected_serials;
         return prev.map((c) =>
-          c.variant_id === item.variant_id ? { ...c, quantity: c.quantity + 1, available: item.available } : c
+          c.variant_id === item.variant_id
+            ? {
+                ...c,
+                quantity: Math.max(c.quantity + 1, nextSerials.length),
+                available: item.available,
+                track_serial_numbers: Boolean(item.track_serial_numbers),
+                selected_serials: nextSerials,
+                available_serials: item.available_serials || c.available_serials,
+              }
+            : c
         );
       }
       return [
@@ -283,6 +460,9 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
           unit_price: item.unit_price,
           available: item.available,
           quantity: 1,
+          track_serial_numbers: Boolean(item.track_serial_numbers),
+          selected_serials: matched ? [matched] : [],
+          available_serials: item.available_serials || [],
         },
       ];
     });
@@ -295,8 +475,50 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
     }
     setCart((prev) =>
       prev
-        .map((c) => (c.variant_id === variantId ? { ...c, quantity: c.quantity + delta } : c))
+        .map((c) => {
+          if (c.variant_id !== variantId) return c;
+          const nextQty = c.quantity + delta;
+          return {
+            ...c,
+            quantity: nextQty,
+            selected_serials:
+              nextQty > 0 && c.selected_serials.length > nextQty
+                ? c.selected_serials.slice(0, nextQty)
+                : c.selected_serials,
+          };
+        })
         .filter((c) => c.quantity > 0)
+    );
+  };
+
+  const handleAssignSerialToLine = (variantId: string, serial: POSSerialSummary) => {
+    if (hasConfirmedPaymentOnDraft) return;
+    setError(null);
+    setCart((prev) =>
+      prev.map((c) => {
+        if (c.variant_id !== variantId) return c;
+        if (c.selected_serials.some((s) => s.id === serial.id)) return c;
+        if (c.selected_serials.length >= c.quantity) {
+          return {
+            ...c,
+            selected_serials: [...c.selected_serials, serial],
+            quantity: c.selected_serials.length + 1,
+          };
+        }
+        return { ...c, selected_serials: [...c.selected_serials, serial] };
+      })
+    );
+  };
+
+  const handleRemoveSerialFromLine = (variantId: string, serialId: string) => {
+    if (hasConfirmedPaymentOnDraft) return;
+    setError(null);
+    setCart((prev) =>
+      prev.map((c) =>
+        c.variant_id === variantId
+          ? { ...c, selected_serials: c.selected_serials.filter((s) => s.id !== serialId) }
+          : c
+      )
     );
   };
 
@@ -324,19 +546,28 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
     setCustomerName(sale.customer_name || '');
     setCustomerPhone(sale.customer_phone || '');
     setSaleNotes(sale.notes || '');
-    setCart(
-      sale.items.map((it) => ({
-        variant_id: it.variant_id,
-        product_name: it.product_name_snapshot,
-        product_code: it.product_code_snapshot,
-        sku: it.sku_snapshot,
-        internal_barcode: it.barcode_snapshot,
-        size: it.size_snapshot,
-        color: it.color_snapshot,
-        unit_price: it.unit_price,
-        available: 0,
-        quantity: it.quantity,
-      }))
+    setCart((prevCart) =>
+      sale.items.map((it) => {
+        const oldLine = prevCart.find((c) => c.variant_id === it.variant_id);
+        return {
+          variant_id: it.variant_id,
+          product_name: it.product_name_snapshot,
+          product_code: it.product_code_snapshot,
+          sku: it.sku_snapshot,
+          internal_barcode: it.barcode_snapshot,
+          size: it.size_snapshot,
+          color: it.color_snapshot,
+          unit_price: it.unit_price,
+          available: oldLine?.available ?? 0,
+          quantity: it.quantity,
+          track_serial_numbers: Boolean(it.track_serial_numbers),
+          selected_serials: (it.serials || []).map((s) => ({
+            id: s.id,
+            serial_number: s.serial_number,
+          })),
+          available_serials: oldLine?.available_serials || [],
+        };
+      })
     );
   };
 
@@ -403,9 +634,29 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
     }
   };
 
+  const buildValidatedCartItemsPayload = () => {
+    for (const c of cart) {
+      if (c.track_serial_numbers && c.selected_serials.length !== c.quantity) {
+        setError(
+          `Serialized SKU ${c.sku} requires exactly ${c.quantity} serial number(s) (${c.selected_serials.length} selected).`
+        );
+        return null;
+      }
+    }
+    return cart.map((c) => ({
+      variant_id: c.variant_id,
+      quantity: c.quantity,
+      ...(c.track_serial_numbers
+        ? { serial_ids: c.selected_serials.map((s) => s.id) }
+        : {}),
+    }));
+  };
+
   const handleSaveOrUpdateDraft = async (): Promise<POSSale | null> => {
     if (!currentBranch || cart.length === 0) return null;
     setError(null);
+    const itemsPayload = hasConfirmedPaymentOnDraft ? undefined : buildValidatedCartItemsPayload();
+    if (!hasConfirmedPaymentOnDraft && !itemsPayload) return null;
     setIsBusy(true);
     try {
       const payload = {
@@ -414,7 +665,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
         customer_name: customerName,
         customer_phone: customerPhone,
         notes: saleNotes,
-        items: cart.map((c) => ({ variant_id: c.variant_id, quantity: c.quantity })),
+        items: itemsPayload,
       };
       const headers = { 'Idempotency-Key': makeIdempotencyKey() };
       const res = activeDraft
@@ -433,7 +684,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
         : await apiClient.post<POSSale>(`/api/v1/shops/${shop.id}/pos/sales/`, payload, { headers });
       syncDraftFromResponse(res.data);
       setNotice(`Draft ${res.data.sale_number} saved.`);
-      await loadSales();
+      await Promise.all([loadCatalog(), loadSales()]);
       return res.data;
     } catch (err) {
       setError(extractErr(err, 'Unable to save draft sale.'));
@@ -451,6 +702,8 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
     }
     setError(null);
     setNotice(null);
+    const itemsPayload = buildValidatedCartItemsPayload();
+    if (!itemsPayload) return;
     setIsBusy(true);
     try {
       const totalStr = cartTotalNumber.toFixed(2);
@@ -465,7 +718,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
           customer_name: customerName,
           customer_phone: customerPhone,
           notes: saleNotes,
-          items: cart.map((c) => ({ variant_id: c.variant_id, quantity: c.quantity })),
+          items: itemsPayload,
           payment: {
             payment_method: paymentMethod,
             amount: totalStr,
@@ -494,7 +747,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
     setNotice(null);
 
     let draft = activeDraft;
-    if (!draft) {
+    if (!draft || (!hasConfirmedPaymentOnDraft && draft.status === 'DRAFT')) {
       draft = await handleSaveOrUpdateDraft();
       if (!draft) return;
     }
@@ -793,6 +1046,28 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
               </button>
             </form>
 
+            {canOperatePOS && currentBranch && (
+              <form onSubmit={handleScanSerialLookup} className="flex items-center gap-2">
+                <div className="relative flex-1">
+                  <Hash className="w-3.5 h-3.5 text-indigo-500 absolute left-3 top-2" />
+                  <input
+                    type="text"
+                    value={serialScanInput}
+                    onChange={(e) => setSerialScanInput(e.target.value)}
+                    placeholder="Quick scan item serial barcode or QR (e.g., ITEM-000001) to add to cart..."
+                    className="w-full pl-8 pr-3 py-1.5 text-xs font-mono border border-indigo-200 rounded-lg bg-indigo-50/30"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={serialLookupBusy || !serialScanInput.trim()}
+                  className="px-3 py-1.5 bg-indigo-600 text-white text-xs rounded-lg hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  {serialLookupBusy ? 'Checking...' : 'Scan Serial'}
+                </button>
+              </form>
+            )}
+
             {catalogLoading ? (
               <div className="py-10 flex justify-center text-gray-500 text-sm">
                 <Loader2 className="w-5 h-5 animate-spin mr-2" />
@@ -810,8 +1085,13 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
                     className="p-3 flex items-center justify-between gap-3 hover:bg-gray-50"
                   >
                     <div className="min-w-0">
-                      <div className="font-medium text-sm text-gray-900 truncate">
-                        {item.product_name}
+                      <div className="font-medium text-sm text-gray-900 truncate flex items-center gap-1.5">
+                        <span className="truncate">{item.product_name}</span>
+                        {item.track_serial_numbers && (
+                          <span className="px-1.5 py-0.5 text-[10px] rounded bg-indigo-50 text-indigo-700 border border-indigo-200 shrink-0">
+                            Serial ({item.available_serials_count ?? 0})
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-gray-500 flex flex-wrap gap-2">
                         <span>SKU: {item.sku}</span>
@@ -820,6 +1100,15 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
                           {item.size} / {item.color}
                         </span>
                       </div>
+                      {item.matched_serial && (
+                        <div
+                          className={`text-[11px] font-mono mt-0.5 ${
+                            item.matched_serial.status === 'IN_STOCK' ? 'text-indigo-700' : 'text-amber-700'
+                          }`}
+                        >
+                          Matched Serial: {item.matched_serial.serial_number} ({item.matched_serial.status})
+                        </div>
+                      )}
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
                       <div className="text-right">
@@ -1066,45 +1355,117 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
                 Add items from the branch catalog to start a sale.
               </div>
             ) : (
-              <div className="divide-y divide-gray-200 border border-gray-200 rounded-lg max-h-60 overflow-y-auto">
+              <div className="divide-y divide-gray-200 border border-gray-200 rounded-lg max-h-80 overflow-y-auto">
                 {cart.map((line) => (
-                  <div key={line.variant_id} className="p-2.5 flex items-center justify-between gap-2 text-xs">
-                    <div className="min-w-0">
-                      <div className="font-medium text-gray-900 truncate">{line.product_name}</div>
-                      <div className="text-gray-500">
-                        {line.sku} · {shop.currency} {line.unit_price}
+                  <div key={line.variant_id} className="p-2.5 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-medium text-gray-900 truncate">{line.product_name}</div>
+                        <div className="text-gray-500">
+                          {line.sku} · {shop.currency} {line.unit_price}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={!canOperatePOS || hasConfirmedPaymentOnDraft}
+                          onClick={() => handleUpdateQty(line.variant_id, -1)}
+                          className="p-1 border border-gray-300 rounded hover:bg-gray-100 disabled:opacity-40"
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        <span className="w-6 text-center font-medium">{line.quantity}</span>
+                        <button
+                          type="button"
+                          disabled={!canOperatePOS || hasConfirmedPaymentOnDraft}
+                          onClick={() => handleUpdateQty(line.variant_id, 1)}
+                          className="p-1 border border-gray-300 rounded hover:bg-gray-100 disabled:opacity-40"
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                        <span className="w-16 text-right font-semibold">
+                          {(parseFloat(line.unit_price) * line.quantity).toFixed(2)}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={!canOperatePOS || hasConfirmedPaymentOnDraft}
+                          onClick={() => handleUpdateQty(line.variant_id, -line.quantity)}
+                          className="p-1 text-red-500 hover:text-red-700 disabled:opacity-40"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={!canOperatePOS || hasConfirmedPaymentOnDraft}
-                        onClick={() => handleUpdateQty(line.variant_id, -1)}
-                        className="p-1 border border-gray-300 rounded hover:bg-gray-100 disabled:opacity-40"
-                      >
-                        <Minus className="w-3 h-3" />
-                      </button>
-                      <span className="w-6 text-center font-medium">{line.quantity}</span>
-                      <button
-                        type="button"
-                        disabled={!canOperatePOS || hasConfirmedPaymentOnDraft}
-                        onClick={() => handleUpdateQty(line.variant_id, 1)}
-                        className="p-1 border border-gray-300 rounded hover:bg-gray-100 disabled:opacity-40"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                      <span className="w-16 text-right font-semibold">
-                        {(parseFloat(line.unit_price) * line.quantity).toFixed(2)}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={!canOperatePOS || hasConfirmedPaymentOnDraft}
-                        onClick={() => handleUpdateQty(line.variant_id, -line.quantity)}
-                        className="p-1 text-red-500 hover:text-red-700 disabled:opacity-40"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+
+                    {line.track_serial_numbers && (
+                      <div className="bg-indigo-50/50 border border-indigo-100 rounded p-2 space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span
+                            className={`font-medium ${
+                              line.selected_serials.length === line.quantity
+                                ? 'text-emerald-700'
+                                : 'text-amber-700'
+                            }`}
+                          >
+                            Serials Required: {line.selected_serials.length} / {line.quantity}
+                          </span>
+                          {!hasConfirmedPaymentOnDraft && canOperatePOS && (
+                            <button
+                              type="button"
+                              onClick={() => handleLoadVariantSerials(line.variant_id)}
+                              className="text-indigo-700 hover:underline"
+                            >
+                              Load Branch Serials
+                            </button>
+                          )}
+                        </div>
+                        {line.selected_serials.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {line.selected_serials.map((s) => (
+                              <span
+                                key={s.id}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-white border border-indigo-200 rounded font-mono text-[11px] text-indigo-900"
+                              >
+                                {s.serial_number}
+                                {!hasConfirmedPaymentOnDraft && canOperatePOS && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveSerialFromLine(line.variant_id, s.id)}
+                                    className="text-red-500 hover:text-red-700 ml-0.5"
+                                    title="Remove Serial"
+                                  >
+                                    ×
+                                  </button>
+                                )}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {!hasConfirmedPaymentOnDraft && canOperatePOS && (
+                          <select
+                            value=""
+                            onChange={(e) => {
+                              const picked = line.available_serials.find((s) => s.id === e.target.value);
+                              if (picked) handleAssignSerialToLine(line.variant_id, picked);
+                            }}
+                            className="w-full px-2 py-1 text-[11px] font-mono border border-indigo-200 rounded bg-white"
+                          >
+                            <option value="">
+                              {line.available_serials.length > 0
+                                ? '+ Select available serial from branch...'
+                                : 'Click "Load Branch Serials" or use Scan Serial above'}
+                            </option>
+                            {line.available_serials
+                              .filter((s) => !line.selected_serials.some((sel) => sel.id === s.id))
+                              .map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.serial_number}
+                                </option>
+                              ))}
+                          </select>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1300,14 +1661,14 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
                     </button>
                   )}
 
-                  {!activeDraft && (
+                  {(!activeDraft || (activeDraft.status === 'DRAFT' && !hasConfirmedPaymentOnDraft)) && (
                     <button
                       type="button"
                       disabled={isBusy}
                       onClick={handleSaveOrUpdateDraft}
                       className="px-3 py-2 border border-gray-300 text-gray-700 text-xs rounded-lg hover:bg-gray-50 disabled:opacity-50"
                     >
-                      Save Draft
+                      {activeDraft ? 'Update Draft' : 'Save Draft'}
                     </button>
                   )}
 
@@ -1394,6 +1755,11 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
                         <div className="text-gray-500">
                           {s.receipt_number || 'No receipt'} {s.customer_name ? `· ${s.customer_name}` : ''}
                         </div>
+                        {s.items.some((it) => (it.serial_numbers || []).length > 0) && (
+                          <div className="text-[11px] font-mono text-indigo-700 mt-0.5">
+                            Serials: {s.items.flatMap((it) => it.serial_numbers || []).join(', ')}
+                          </div>
+                        )}
                       </td>
                       <td className="px-3 py-2">{s.branch_code}</td>
                       <td className="px-3 py-2">
@@ -1560,6 +1926,11 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
                     <div className="text-gray-500">
                       {item.sku_snapshot} · {item.quantity} x {item.unit_price}
                     </div>
+                    {item.serial_numbers && item.serial_numbers.length > 0 && (
+                      <div className="text-[11px] font-mono text-indigo-700 mt-0.5">
+                        Serials: {item.serial_numbers.join(', ')}
+                      </div>
+                    )}
                   </div>
                   <div className="font-semibold">
                     {receiptModal.currency} {item.line_total}

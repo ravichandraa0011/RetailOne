@@ -601,6 +601,59 @@ def update_product(shop_id, product_id, actor, validated_data):
                             )
                         }
                     )
+            elif not product.track_serial_numbers and requested_tracked:
+                from django.apps import apps
+
+                POSSaleItem = apps.get_model("pos", "POSSaleItem")
+                if POSSaleItem.objects.filter(
+                    variant__product=product,
+                    sale__status="DRAFT",
+                ).exists():
+                    raise ValidationError(
+                        {
+                            "track_serial_numbers": (
+                                "Cannot enable serial tracking while draft POS sales exist for this product."
+                            )
+                        }
+                    )
+
+                ShopOrderItem = apps.get_model("orders", "ShopOrderItem")
+                if (
+                    ShopOrderItem.objects.filter(variant__product=product)
+                    .filter(
+                        Q(reserved_quantity__gt=0)
+                        | Q(
+                            shop_order__status__in=[
+                                "PENDING_PAYMENT",
+                                "CONFIRMED",
+                                "PACKED",
+                                "READY_FOR_PICKUP",
+                                "DISPATCHED",
+                            ]
+                        )
+                    )
+                    .exists()
+                ):
+                    raise ValidationError(
+                        {
+                            "track_serial_numbers": (
+                                "Cannot enable serial tracking while active or reserved marketplace orders exist for this product."
+                            )
+                        }
+                    )
+
+                BranchTransferItem = apps.get_model("inventory", "BranchTransferItem")
+                if BranchTransferItem.objects.filter(
+                    variant__product=product,
+                    transfer__status__in=["DRAFT", "DISPATCHED"],
+                ).exists():
+                    raise ValidationError(
+                        {
+                            "track_serial_numbers": (
+                                "Cannot enable serial tracking while open or in-transit branch transfers exist for this product."
+                            )
+                        }
+                    )
             product.track_serial_numbers = requested_tracked
 
         for field in ["brand", "fabric", "fit", "season"]:

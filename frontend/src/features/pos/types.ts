@@ -7,6 +7,14 @@ export type SalePaymentStatus = 'UNPAID' | 'PARTIAL' | 'FAILED' | 'PAID';
 export type POSPaymentMethod = 'CASH' | 'EXTERNAL_UPI' | 'EXTERNAL_CARD';
 export type POSPaymentStatus = 'PENDING' | 'CONFIRMED' | 'FAILED' | 'CANCELLED';
 
+export interface POSSerialSummary {
+  id: string;
+  serial_number: string;
+  notes?: string;
+  status?: string;
+  branch_id?: string | null;
+}
+
 export interface POSCatalogItem {
   variant_id: string;
   product_id: string;
@@ -22,12 +30,27 @@ export interface POSCatalogItem {
   on_hand: number;
   reserved: number;
   available: number;
+  track_serial_numbers?: boolean;
+  available_serials_count?: number;
+  available_serials?: POSSerialSummary[];
+  matched_serial?: {
+    id: string;
+    serial_number: string;
+    status: string;
+    branch_id: string | null;
+  } | null;
+}
+
+export interface POSSaleItemSerialRef {
+  id: string;
+  serial_number: string;
 }
 
 export interface POSSaleItem {
   id: string;
   variant_id: string;
   product_id: string;
+  track_serial_numbers?: boolean;
   product_code_snapshot: string;
   product_name_snapshot: string;
   sku_snapshot: string;
@@ -37,6 +60,8 @@ export interface POSSaleItem {
   quantity: number;
   unit_price: string;
   line_total: string;
+  serial_numbers?: string[];
+  serials?: POSSaleItemSerialRef[];
 }
 
 export interface POSPayment {
@@ -224,11 +249,21 @@ export interface POSReturnInspectionLog {
   created_at: string;
 }
 
+export interface POSReturnItemSerialRef {
+  id: string;
+  serial_id: string;
+  sale_item_serial_id: string;
+  serial_number: string;
+  condition: POSReturnDetailCondition | '';
+  disposition: POSReturnDisposition | '';
+}
+
 export interface POSReturnItem {
   id: string;
   sale_item_id: string;
   variant_id: string;
   product_id: string;
+  track_serial_numbers?: boolean;
   product_code_snapshot: string;
   product_name_snapshot: string;
   sku_snapshot: string;
@@ -246,6 +281,8 @@ export interface POSReturnItem {
   qty_dispose: number;
   refund_line_amount: string;
   inspection_details: POSReturnItemInspectionDetail[];
+  serial_numbers?: string[];
+  serials?: POSReturnItemSerialRef[];
 }
 
 export interface POSRefund {
@@ -334,9 +371,18 @@ export interface POSReturn {
   inspection_logs: POSReturnInspectionLog[];
 }
 
+export interface POSSaleReturnSoldSerial {
+  sale_item_serial_id: string;
+  serial_id: string;
+  serial_number: string;
+  status: string;
+  is_returned_or_in_return: boolean;
+}
+
 export interface POSSaleReturnEligibilityItem {
   sale_item_id: string;
   variant_id: string;
+  track_serial_numbers?: boolean;
   product_code_snapshot: string;
   product_name_snapshot: string;
   sku_snapshot: string;
@@ -348,6 +394,7 @@ export interface POSSaleReturnEligibilityItem {
   reserved_or_returned_quantity: number;
   remaining_returnable_quantity: number;
   sku_restock_eligible: boolean;
+  sold_serials?: POSSaleReturnSoldSerial[];
 }
 
 export interface POSSaleReturnEligibilityPayment {

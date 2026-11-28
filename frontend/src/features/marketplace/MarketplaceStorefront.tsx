@@ -4,6 +4,7 @@ import {
   Building2,
   CheckCircle2,
   CreditCard,
+  Hash,
   Loader2,
   MapPin,
   Minus,
@@ -28,6 +29,7 @@ import {
   OrderPaymentMethod,
   PaginatedResponse,
   PublicShopSummary,
+  ShopOrder,
 } from './types';
 import { PublicMallDetail, PublicMallSummary } from '../mall/types';
 import { MarketplaceNavIntent } from '../notifications/types';
@@ -95,6 +97,15 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const [returnTarget, setReturnTarget] = useState<{
+    marketplaceOrderId: string;
+    shopOrder: ShopOrder;
+  } | null>(null);
+  const [returnReason, setReturnReason] = useState('');
+  const [returnNotes, setReturnNotes] = useState('');
+  const [returnQuantities, setReturnQuantities] = useState<Record<string, number>>({});
+  const [returnSelectedSerialIds, setReturnSelectedSerialIds] = useState<Record<string, string[]>>({});
 
   // Per-shop fulfillment selection in cart checkout
   const [shopChoices, setShopChoices] = useState<
@@ -446,6 +457,139 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
       setNotice('Order cancellation applied and stock reservation released.');
     } catch (err) {
       setError(extractErr(err, 'Failed to cancel order.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const getActiveReturnedQtyMap = (so: ShopOrder): Record<string, number> => {
+    const counts: Record<string, number> = {};
+    for (const ret of so.returns || []) {
+      if (ret.status === 'CANCELLED') continue;
+      for (const ri of ret.items || []) {
+        counts[ri.shop_order_item_id] = (counts[ri.shop_order_item_id] || 0) + ri.quantity;
+      }
+    }
+    return counts;
+  };
+
+  const getActiveReturnedSerialIdSet = (so: ShopOrder): Set<string> => {
+    const used = new Set<string>();
+    for (const ret of so.returns || []) {
+      if (ret.status === 'CANCELLED') continue;
+      for (const ri of ret.items || []) {
+        for (const rs of ri.serials || []) {
+          used.add(rs.serial_id);
+        }
+      }
+    }
+    return used;
+  };
+
+  const openBuyerReturnModal = (marketplaceOrderId: string, so: ShopOrder) => {
+    const returnedQty = getActiveReturnedQtyMap(so);
+    const returnedSerialIds = getActiveReturnedSerialIdSet(so);
+    const initQty: Record<string, number> = {};
+    const initSerials: Record<string, string[]> = {};
+    const eligibleItems = so.items.filter((it) => {
+      const remaining = it.quantity - (returnedQty[it.id] || 0);
+      return remaining > 0;
+    });
+
+    for (const it of so.items) {
+      const remaining = Math.max(0, it.quantity - (returnedQty[it.id] || 0));
+      if (it.track_serial_numbers && it.serials && it.serials.length > 0) {
+        const availableSerials = it.serials.filter((s) => !returnedSerialIds.has(s.id));
+        if (eligibleItems.length === 1 && availableSerials.length > 0) {
+          initSerials[it.id] = [availableSerials[0].id];
+          initQty[it.id] = 1;
+        } else {
+          initSerials[it.id] = [];
+          initQty[it.id] = 0;
+        }
+      } else {
+        initSerials[it.id] = [];
+        initQty[it.id] = eligibleItems.length === 1 && remaining > 0 ? remaining : 0;
+      }
+    }
+
+    setReturnTarget({ marketplaceOrderId, shopOrder: so });
+    setReturnReason('');
+    setReturnNotes('');
+    setReturnQuantities(initQty);
+    setReturnSelectedSerialIds(initSerials);
+  };
+
+  const handleToggleReturnSerial = (itemId: string, serialId: string) => {
+    setReturnSelectedSerialIds((prev) => {
+      const current = prev[itemId] || [];
+      const next = current.includes(serialId)
+        ? current.filter((id) => id !== serialId)
+        : [...current, serialId];
+      setReturnQuantities((qPrev) => ({ ...qPrev, [itemId]: next.length }));
+      return { ...prev, [itemId]: next };
+    });
+  };
+
+  const handleSubmitBuyerReturn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!returnTarget) return;
+    const { marketplaceOrderId, shopOrder } = returnTarget;
+    if (!returnReason.trim()) {
+      setError('Please enter a return reason.');
+      return;
+    }
+
+    const itemsPayload: Array<{
+      shop_order_item_id: string;
+      quantity: number;
+      serial_ids?: string[];
+    }> = [];
+
+    for (const it of shopOrder.items) {
+      if (it.track_serial_numbers && it.serials && it.serials.length > 0) {
+        const selectedIds = returnSelectedSerialIds[it.id] || [];
+        if (selectedIds.length > 0) {
+          itemsPayload.push({
+            shop_order_item_id: it.id,
+            quantity: selectedIds.length,
+            serial_ids: selectedIds,
+          });
+        }
+      } else {
+        const qty = returnQuantities[it.id] || 0;
+        if (qty > 0) {
+          itemsPayload.push({
+            shop_order_item_id: it.id,
+            quantity: qty,
+          });
+        }
+      }
+    }
+
+    if (itemsPayload.length === 0) {
+      setError('Select at least one item or serial number to return.');
+      return;
+    }
+
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiClient.post(
+        `/api/v1/marketplace/orders/${marketplaceOrderId}/shop-orders/${shopOrder.id}/returns/`,
+        {
+          reason: returnReason.trim(),
+          notes: returnNotes.trim(),
+          items: itemsPayload,
+        },
+        { headers: { 'Idempotency-Key': makeIdempotencyKey() } }
+      );
+      setReturnTarget(null);
+      await loadBuyerOrders();
+      setNotice(`Return request submitted for shop order ${shopOrder.order_number}.`);
+    } catch (err) {
+      setError(extractErr(err, 'Failed to submit return request.'));
     } finally {
       setBusy(false);
     }
@@ -1176,14 +1320,69 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
                         </div>
                         <div className="divide-y divide-gray-200 text-xs pt-1">
                           {so.items.map((it) => (
-                            <div key={it.id} className="py-1 flex justify-between">
-                              <span>
-                                {it.product_name} ({it.size || '—'}/{it.color || '—'}) x {it.quantity}
-                              </span>
-                              <span className="font-medium">₹{it.line_total}</span>
+                            <div key={it.id} className="py-1.5 space-y-1">
+                              <div className="flex justify-between gap-2">
+                                <span>
+                                  {it.product_name} ({it.size || '—'}/{it.color || '—'}) x {it.quantity}
+                                  {it.track_serial_numbers && (
+                                    <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                      Serialized
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="font-medium">₹{it.line_total}</span>
+                              </div>
+                              {it.serial_numbers && it.serial_numbers.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1 text-[11px] text-gray-600">
+                                  <Hash className="w-3 h-3 text-indigo-500" />
+                                  {it.serial_numbers.map((sn) => (
+                                    <span
+                                      key={sn}
+                                      className="font-mono px-1.5 py-0.5 bg-white border border-gray-200 rounded text-[10px]"
+                                    >
+                                      {sn}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           ))}
                         </div>
+                        {so.returns && so.returns.length > 0 && (
+                          <div className="p-2 bg-white border border-gray-200 rounded-lg space-y-1.5 text-[11px]">
+                            <div className="font-semibold text-gray-700">Return Requests</div>
+                            {so.returns.map((ret) => (
+                              <div key={ret.id} className="border-t border-gray-100 pt-1 first:border-t-0 first:pt-0">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-mono font-semibold text-gray-900">{ret.return_number}</span>
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-gray-100 text-gray-700 border border-gray-200">
+                                    {ret.status}
+                                  </span>
+                                </div>
+                                <div className="text-gray-600">Reason: {ret.reason}</div>
+                                <div className="flex flex-wrap gap-1 mt-0.5">
+                                  {ret.items.map((ri) =>
+                                    ri.serials && ri.serials.length > 0 ? (
+                                      ri.serials.map((rs) => (
+                                        <span
+                                          key={rs.id}
+                                          className="font-mono px-1.5 py-0.5 bg-gray-50 border border-gray-200 rounded text-[10px]"
+                                        >
+                                          {rs.serial_number}
+                                          {rs.disposition ? ` (${rs.disposition})` : ''}
+                                        </span>
+                                      ))
+                                    ) : (
+                                      <span key={ri.id} className="text-gray-500">
+                                        {ri.product_name} x {ri.quantity}
+                                      </span>
+                                    )
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                         <div className="flex items-center justify-between pt-2 border-t border-gray-200 text-xs">
                           <span className="font-bold">Shop Total: ₹{so.total_amount}</span>
                           <div className="flex items-center gap-3">
@@ -1199,6 +1398,27 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
                                   <RotateCcw className="w-3 h-3 mr-1" /> Request Refund
                                 </button>
                               )}
+                            {so.can_buyer_return &&
+                              (() => {
+                                const returnedQty = getActiveReturnedQtyMap(so);
+                                const returnedSerialIds = getActiveReturnedSerialIdSet(so);
+                                const hasReturnableUnits = so.items.some((it) => {
+                                  if (it.track_serial_numbers && it.serials && it.serials.length > 0) {
+                                    return it.serials.some((s) => !returnedSerialIds.has(s.id));
+                                  }
+                                  return it.quantity - (returnedQty[it.id] || 0) > 0;
+                                });
+                                return hasReturnableUnits ? (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => openBuyerReturnModal(ord.id, so)}
+                                    className="inline-flex items-center text-indigo-700 hover:underline font-medium disabled:opacity-50"
+                                  >
+                                    <RotateCcw className="w-3 h-3 mr-1" /> Request Return
+                                  </button>
+                                ) : null;
+                              })()}
                             {so.can_buyer_cancel && (
                               <button
                                 type="button"
@@ -1218,6 +1438,157 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
               );
             })
           )}
+        </div>
+      )}
+
+      {/* BUYER RETURN REQUEST MODAL */}
+      {returnTarget && (
+        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSubmitBuyerReturn}
+            className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-start justify-between">
+              <div>
+                <div className="text-xs font-semibold text-indigo-700">Order Return Request</div>
+                <h3 className="text-lg font-bold text-gray-900">
+                  {returnTarget.shopOrder.order_number} · {returnTarget.shopOrder.shop_name}
+                </h3>
+                <p className="text-xs text-gray-500">
+                  Return Branch: {returnTarget.shopOrder.branch_name} ({returnTarget.shopOrder.branch_code})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReturnTarget(null)}
+                className="p-1 text-gray-400 hover:text-gray-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3 border-t border-b border-gray-100 py-3">
+              {(() => {
+                const returnedQty = getActiveReturnedQtyMap(returnTarget.shopOrder);
+                const returnedSerialIds = getActiveReturnedSerialIdSet(returnTarget.shopOrder);
+                return returnTarget.shopOrder.items.map((it) => {
+                  const remaining = Math.max(0, it.quantity - (returnedQty[it.id] || 0));
+                  const isSerialized = Boolean(it.track_serial_numbers && it.serials && it.serials.length > 0);
+                  const availableSerials = (it.serials || []).filter((s) => !returnedSerialIds.has(s.id));
+                  const selectedIds = returnSelectedSerialIds[it.id] || [];
+                  return (
+                    <div key={it.id} className="p-3 bg-gray-50 border border-gray-200 rounded-lg space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-gray-900">{it.product_name}</div>
+                          <div className="text-gray-500">
+                            SKU: <span className="font-mono">{it.sku}</span> · {it.size || '—'}/{it.color || '—'} ·
+                            Ordered {it.quantity}, Eligible {remaining}
+                          </div>
+                        </div>
+                        {!isSerialized && (
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-gray-600">Return Qty:</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={remaining}
+                              disabled={remaining <= 0}
+                              value={returnQuantities[it.id] ?? 0}
+                              onChange={(e) => {
+                                const v = Math.max(0, Math.min(remaining, Number(e.target.value) || 0));
+                                setReturnQuantities((prev) => ({ ...prev, [it.id]: v }));
+                              }}
+                              className="w-16 px-2 py-1 border border-gray-300 rounded bg-white text-right"
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {isSerialized && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] font-medium text-gray-700">
+                            Select exact serial numbers to return ({selectedIds.length} selected):
+                          </div>
+                          {availableSerials.length === 0 ? (
+                            <div className="text-[11px] text-gray-500 italic">
+                              All serial numbers for this line already have active return requests.
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap gap-1.5">
+                              {availableSerials.map((s) => {
+                                const checked = selectedIds.includes(s.id);
+                                return (
+                                  <label
+                                    key={s.id}
+                                    className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border cursor-pointer font-mono text-[11px] ${
+                                      checked
+                                        ? 'bg-indigo-50 border-indigo-400 text-indigo-800'
+                                        : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-100'
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => handleToggleReturnSerial(it.id, s.id)}
+                                      className="rounded border-gray-300 text-indigo-600"
+                                    />
+                                    {s.serial_number}
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">Return Reason *</label>
+                <input
+                  type="text"
+                  required
+                  value={returnReason}
+                  onChange={(e) => setReturnReason(e.target.value)}
+                  placeholder="e.g. Wrong size / damaged stitching / unwanted item"
+                  className="w-full px-3 py-2 border border-gray-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">Additional Notes</label>
+                <textarea
+                  rows={2}
+                  value={returnNotes}
+                  onChange={(e) => setReturnNotes(e.target.value)}
+                  placeholder="Optional inspection notes for the seller..."
+                  className="w-full px-3 py-2 border border-gray-300 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setReturnTarget(null)}
+                className="px-3 py-2 text-xs text-gray-700 border border-gray-300 rounded-lg hover:bg-gray-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="inline-flex items-center px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg disabled:opacity-50"
+              >
+                {busy && <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />}
+                Submit Return Request
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

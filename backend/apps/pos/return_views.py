@@ -47,6 +47,7 @@ def _get_scoped_return_queryset(request):
         .prefetch_related(
             "items__variant__product",
             "items__inspection_details",
+            "items__serial_links",
             "refunds__original_payment",
             "refunds__requested_by",
             "refunds__approved_by",

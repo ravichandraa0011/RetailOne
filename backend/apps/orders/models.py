@@ -68,6 +68,7 @@ class BuyerOrderOperationType(models.TextChoices):
     MKT_CHECKOUT = "MKT_CHECKOUT", "Marketplace Checkout"
     MKT_ORDER_CANCEL = "MKT_ORDER_CANCEL", "Marketplace Order Cancel"
     MKT_SHOP_ORDER_CANCEL = "MKT_SHOP_ORDER_CANCEL", "Marketplace Shop Order Cancel"
+    MKT_ORDER_RETURN_CREATE = "MKT_ORDER_RETURN_CREATE", "Marketplace Order Return Create"
 
 
 class ShopOrderOperationType(models.TextChoices):
@@ -78,6 +79,22 @@ class ShopOrderOperationType(models.TextChoices):
     SHOP_ORDER_DELIVER = "SHOP_ORDER_DELIVER", "Mark Delivered"
     SHOP_ORDER_COMPLETE = "SHOP_ORDER_COMPLETE", "Complete Shop Order"
     SHOP_ORDER_CANCEL = "SHOP_ORDER_CANCEL", "Seller Cancel Shop Order"
+    SHOP_ORDER_ASSIGN_SERIALS = "SHOP_ORDER_ASSIGN_SERIALS", "Assign Shop Order Serials"
+    SHOP_ORDER_RETURN_INSPECT = "SHOP_ORDER_RETURN_INSPECT", "Inspect Order Return"
+    SHOP_ORDER_RETURN_COMPLETE = "SHOP_ORDER_RETURN_COMPLETE", "Complete Order Return"
+
+
+class ShopOrderReturnStatus(models.TextChoices):
+    REQUESTED = "REQUESTED", "Requested"
+    INSPECTED = "INSPECTED", "Inspected"
+    COMPLETED = "COMPLETED", "Completed"
+    CANCELLED = "CANCELLED", "Cancelled"
+
+
+class OrderReturnDisposition(models.TextChoices):
+    RESTOCK_SELLABLE = "RESTOCK_SELLABLE", "Restock as Sellable"
+    DAMAGED_UNSELLABLE = "DAMAGED_UNSELLABLE", "Damaged / Unsellable"
+    QUARANTINE_REVIEW = "QUARANTINE_REVIEW", "Quarantine / Hold for Review"
 
 
 class Cart(models.Model):
@@ -150,7 +167,7 @@ class MarketplaceOrderCounter(models.Model):
 
 
 class ShopOrderCounter(models.Model):
-    """Locked per-shop counter allocating concurrency-safe ShopOrder numbers."""
+    """Locked per-shop counter allocating concurrency-safe ShopOrder & ShopOrderReturn numbers."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     shop = models.OneToOneField(
@@ -159,12 +176,14 @@ class ShopOrderCounter(models.Model):
         related_name="order_counter",
     )
     next_order_seq = models.PositiveIntegerField(default=1)
+    next_return_seq = models.PositiveIntegerField(default=1)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         db_table = "orders_shop_counter"
         constraints = [
             models.CheckConstraint(condition=Q(next_order_seq__gte=1), name="orders_shop_counter_positive"),
+            models.CheckConstraint(condition=Q(next_return_seq__gte=1), name="orders_shop_counter_ret_positive"),
         ]
 
 
@@ -411,6 +430,223 @@ class ShopOrderItem(models.Model):
             models.CheckConstraint(
                 condition=Q(reserved_quantity__lte=F("quantity")),
                 name="shop_order_item_reserved_lte_qty",
+            ),
+        ]
+
+
+class ShopOrderItemSerial(models.Model):
+    """Links a specific ItemSerialNumber reserved or sold on a ShopOrderItem."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    shop = models.ForeignKey(
+        "shops.Shop",
+        on_delete=models.PROTECT,
+        related_name="order_serial_links",
+    )
+    shop_order = models.ForeignKey(
+        ShopOrder,
+        on_delete=models.CASCADE,
+        related_name="serial_links",
+    )
+    shop_order_item = models.ForeignKey(
+        ShopOrderItem,
+        on_delete=models.CASCADE,
+        related_name="serial_links",
+    )
+    serial_item = models.ForeignKey(
+        "catalog.ItemSerialNumber",
+        on_delete=models.PROTECT,
+        related_name="shop_order_links",
+    )
+    serial_number_snapshot = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "orders_shop_order_item_serial"
+        verbose_name = "Shop Order Item Serial"
+        verbose_name_plural = "Shop Order Item Serials"
+        ordering = ["serial_number_snapshot", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["shop_order", "serial_item"],
+                name="unique_serial_per_shop_order",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.shop_order.order_number}: {self.serial_number_snapshot}"
+
+
+class ShopOrderReturn(models.Model):
+    """Customer return against a delivered/completed marketplace ShopOrder."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    shop = models.ForeignKey(
+        "shops.Shop",
+        on_delete=models.PROTECT,
+        related_name="order_returns",
+    )
+    shop_order = models.ForeignKey(
+        ShopOrder,
+        on_delete=models.PROTECT,
+        related_name="returns",
+    )
+    marketplace_order = models.ForeignKey(
+        MarketplaceOrder,
+        on_delete=models.PROTECT,
+        related_name="order_returns",
+    )
+    return_branch = models.ForeignKey(
+        "shops.Branch",
+        on_delete=models.PROTECT,
+        related_name="order_returns",
+    )
+    buyer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="marketplace_order_returns",
+    )
+    inventory_operation = models.ForeignKey(
+        "inventory.InventoryOperation",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="order_returns",
+    )
+    return_number = models.CharField(max_length=40)
+    status = models.CharField(
+        max_length=20,
+        choices=ShopOrderReturnStatus.choices,
+        default=ShopOrderReturnStatus.REQUESTED,
+        db_index=True,
+    )
+    reason = models.TextField(blank=True, default="")
+    notes = models.TextField(blank=True, default="")
+    inspection_notes = models.TextField(blank=True, default="")
+    inspected_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="inspected_order_returns",
+    )
+    completed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="completed_order_returns",
+    )
+    inspected_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "orders_shop_order_return"
+        verbose_name = "Shop Order Return"
+        verbose_name_plural = "Shop Order Returns"
+        ordering = ["-created_at", "-id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["shop", "return_number"],
+                name="unique_order_return_number_per_shop",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.return_number} ({self.shop_order.order_number})"
+
+
+class ShopOrderReturnItem(models.Model):
+    """Line item belonging to a ShopOrderReturn."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    order_return = models.ForeignKey(
+        ShopOrderReturn,
+        on_delete=models.CASCADE,
+        related_name="items",
+    )
+    shop_order_item = models.ForeignKey(
+        ShopOrderItem,
+        on_delete=models.PROTECT,
+        related_name="return_items",
+    )
+    variant = models.ForeignKey(
+        "catalog.ProductVariant",
+        on_delete=models.PROTECT,
+        related_name="order_return_items",
+    )
+    product_name_snapshot = models.CharField(max_length=255)
+    sku_snapshot = models.CharField(max_length=100)
+    quantity = models.PositiveIntegerField()
+    qty_restock = models.PositiveIntegerField(default=0)
+    qty_damaged = models.PositiveIntegerField(default=0)
+    qty_quarantine = models.PositiveIntegerField(default=0)
+    notes = models.TextField(blank=True, default="")
+
+    class Meta:
+        db_table = "orders_shop_order_return_item"
+        verbose_name = "Shop Order Return Item"
+        verbose_name_plural = "Shop Order Return Items"
+        ordering = ["sku_snapshot", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["order_return", "shop_order_item"],
+                name="unique_order_item_per_order_return",
+            ),
+            models.CheckConstraint(condition=Q(quantity__gt=0), name="shop_order_return_item_qty_positive"),
+        ]
+
+
+class ShopOrderReturnItemSerial(models.Model):
+    """Links an individual returned serial to a ShopOrderReturnItem and its inspection disposition."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    shop = models.ForeignKey(
+        "shops.Shop",
+        on_delete=models.PROTECT,
+        related_name="order_return_serial_links",
+    )
+    order_return = models.ForeignKey(
+        ShopOrderReturn,
+        on_delete=models.CASCADE,
+        related_name="serial_links",
+    )
+    return_item = models.ForeignKey(
+        ShopOrderReturnItem,
+        on_delete=models.CASCADE,
+        related_name="serial_links",
+    )
+    shop_order_item_serial = models.ForeignKey(
+        ShopOrderItemSerial,
+        on_delete=models.PROTECT,
+        related_name="return_links",
+    )
+    serial_item = models.ForeignKey(
+        "catalog.ItemSerialNumber",
+        on_delete=models.PROTECT,
+        related_name="order_return_links",
+    )
+    serial_number_snapshot = models.CharField(max_length=64)
+    disposition = models.CharField(
+        max_length=32,
+        choices=OrderReturnDisposition.choices,
+        blank=True,
+        default="",
+    )
+    notes = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "orders_shop_order_return_item_serial"
+        verbose_name = "Shop Order Return Item Serial"
+        verbose_name_plural = "Shop Order Return Item Serials"
+        ordering = ["serial_number_snapshot", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["order_return", "serial_item"],
+                name="unique_serial_per_order_return",
             ),
         ]
 

@@ -204,11 +204,17 @@ export interface ShippingAddressSnapshot {
   country: string;
 }
 
+export interface ShopOrderItemSerialRef {
+  id: string;
+  serial_number: string;
+}
+
 export interface ShopOrderItem {
   id: string;
   listing_variant_id: string;
   variant_id: string;
   allocated_branch_id: string;
+  track_serial_numbers?: boolean;
   product_name: string;
   sku: string;
   size: string;
@@ -217,6 +223,58 @@ export interface ShopOrderItem {
   quantity: number;
   reserved_quantity: number;
   line_total: string;
+  serial_numbers?: string[];
+  serials?: ShopOrderItemSerialRef[];
+}
+
+export type ShopOrderReturnStatus = 'REQUESTED' | 'INSPECTED' | 'COMPLETED' | 'CANCELLED';
+export type OrderReturnDisposition = 'RESTOCK_SELLABLE' | 'DAMAGED_UNSELLABLE' | 'QUARANTINE_REVIEW';
+
+export interface ShopOrderReturnItemSerial {
+  id: string;
+  serial_id: string;
+  shop_order_item_serial_id: string;
+  serial_number: string;
+  disposition: OrderReturnDisposition | '';
+  notes: string;
+}
+
+export interface ShopOrderReturnItem {
+  id: string;
+  shop_order_item_id: string;
+  variant_id: string;
+  track_serial_numbers?: boolean;
+  product_name: string;
+  sku: string;
+  quantity: number;
+  qty_restock: number;
+  qty_damaged: number;
+  qty_quarantine: number;
+  notes: string;
+  serial_numbers?: string[];
+  serials?: ShopOrderReturnItemSerial[];
+}
+
+export interface ShopOrderReturn {
+  id: string;
+  shop_id: string;
+  shop_order_id: string;
+  shop_order_number: string;
+  marketplace_order_id: string;
+  return_branch_id: string;
+  return_branch_code: string;
+  inventory_operation_id: string | null;
+  return_number: string;
+  status: ShopOrderReturnStatus;
+  reason: string;
+  notes: string;
+  inspection_notes: string;
+  inspected_by_email: string | null;
+  completed_by_email: string | null;
+  inspected_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  items: ShopOrderReturnItem[];
 }
 
 export interface OrderStatusEvent {
@@ -256,7 +314,9 @@ export interface ShopOrder {
   seller_notes: string;
   cancellation_reason: string;
   can_buyer_cancel: boolean;
+  can_buyer_return?: boolean;
   items: ShopOrderItem[];
+  returns?: ShopOrderReturn[];
   status_history: OrderStatusEvent[];
   confirmed_at: string | null;
   packed_at: string | null;

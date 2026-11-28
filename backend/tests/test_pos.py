@@ -1139,3 +1139,322 @@ class POSConcurrencyTests(TransactionTestCase):
             sorted(s.receipt_number for s in all_sales),
             ["RCP-00001", "RCP-00002", "RCP-00003", "RCP-00004", "RCP-00005", "RCP-00006"],
         )
+
+
+class POSSerialTrackingTests(TransactionTestCase):
+    """Phase 16D POS serial lookup, draft reservation/swap/release, checkout validation, and concurrency tests."""
+
+    def setUp(self):
+        import threading  # noqa: F401
+        self.owner = User.objects.create_user(email="pos_ser_owner@r1.test", password="Password123!")
+        self.staff_a = User.objects.create_user(email="pos_ser_staff_a@r1.test", password="Password123!")
+        self.staff_b = User.objects.create_user(email="pos_ser_staff_b@r1.test", password="Password123!")
+        self.outsider = User.objects.create_user(email="pos_ser_out@r2.test", password="Password123!")
+
+        self.org1 = Organization.objects.create(name="Kala Serial Retail")
+        self.org2 = Organization.objects.create(name="Rival Serial Co")
+        self.mem_owner = OrganizationMembership.objects.create(
+            organization=self.org1, user=self.owner, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+        self.mem_staff_a = OrganizationMembership.objects.create(
+            organization=self.org1, user=self.staff_a, role=OrganizationRole.STAFF, status=MembershipStatus.ACTIVE
+        )
+        self.mem_staff_b = OrganizationMembership.objects.create(
+            organization=self.org1, user=self.staff_b, role=OrganizationRole.STAFF, status=MembershipStatus.ACTIVE
+        )
+        self.mem_out = OrganizationMembership.objects.create(
+            organization=self.org2, user=self.outsider, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+
+        self.shop = shop_services.create_shop(
+            self.org1.id, self.owner, {"name": "Kala Silk Studio", "code": "KSS"}, owner_membership_id=self.mem_owner.id
+        )
+        self.branch_a = shop_services.create_branch(self.shop.id, self.owner, {"name": "Main", "code": "MN"})
+        self.branch_b = shop_services.create_branch(self.shop.id, self.owner, {"name": "Annex", "code": "AN"})
+        shop_services.activate_shop(self.shop.id, self.owner)
+
+        sm_a = shop_services.assign_shop_member(
+            self.shop.id, self.owner, self.mem_staff_a.id, ShopRole.SHOP_STAFF, BranchAccessScope.ASSIGNED_BRANCHES
+        )
+        shop_services.assign_branch_staff(self.shop.id, self.branch_a.id, self.owner, sm_a.id, BranchRole.BRANCH_STAFF)
+        sm_b = shop_services.assign_shop_member(
+            self.shop.id, self.owner, self.mem_staff_b.id, ShopRole.SHOP_STAFF, BranchAccessScope.ASSIGNED_BRANCHES
+        )
+        shop_services.assign_branch_staff(self.shop.id, self.branch_b.id, self.owner, sm_b.id, BranchRole.BRANCH_STAFF)
+
+        self.shop2 = shop_services.create_shop(
+            self.org2.id, self.outsider, {"name": "Rival Shop", "code": "RVL"}, owner_membership_id=self.mem_out.id
+        )
+        self.branch_ext = shop_services.create_branch(self.shop2.id, self.outsider, {"name": "Ext", "code": "EX"})
+        shop_services.activate_shop(self.shop2.id, self.outsider)
+
+        self.prod_lux = catalog_services.create_product(
+            self.shop.id,
+            self.owner,
+            {"name": "Banarasi Bridals", "base_price": "15000.00", "track_serial_numbers": True},
+        )
+        self.v_lux = catalog_services.create_variant(
+            self.shop.id, self.prod_lux.id, self.owner, {"size": "OS", "color": "Crimson", "sku": "LUX-CRM"}
+        )
+        catalog_services.activate_product(self.shop.id, self.prod_lux.id, self.owner)
+
+        self.prod_plain = catalog_services.create_product(
+            self.shop.id,
+            self.owner,
+            {"name": "Plain Scarf", "base_price": "500.00", "track_serial_numbers": False},
+        )
+        self.v_plain = catalog_services.create_variant(
+            self.shop.id, self.prod_plain.id, self.owner, {"size": "OS", "color": "White", "sku": "PLN-WHT"}
+        )
+        catalog_services.activate_product(self.shop.id, self.prod_plain.id, self.owner)
+
+        inv_services.record_stock_receipt(
+            self.shop.id,
+            self.branch_a.id,
+            self.owner,
+            {
+                "receipt_type": MovementType.OPENING_STOCK,
+                "items": [
+                    {"variant_id": self.v_lux.id, "quantity": 3, "serial_numbers": ["SER-A1", "SER-A2", "SER-A3"]},
+                    {"variant_id": self.v_plain.id, "quantity": 4},
+                ],
+            },
+            raw_header_key="pos-ser-seed-a",
+        )
+        inv_services.record_stock_receipt(
+            self.shop.id,
+            self.branch_b.id,
+            self.owner,
+            {
+                "receipt_type": MovementType.OPENING_STOCK,
+                "items": [{"variant_id": self.v_lux.id, "quantity": 1, "serial_numbers": ["SER-B1"]}],
+            },
+            raw_header_key="pos-ser-seed-b",
+        )
+
+        ext_prod = catalog_services.create_product(
+            self.shop2.id, self.outsider, {"name": "Ext Bridal", "base_price": "9999.00", "track_serial_numbers": True}
+        )
+        ext_var = catalog_services.create_variant(
+            self.shop2.id, ext_prod.id, self.outsider, {"size": "OS", "color": "Blue", "sku": "EXT-BLU"}
+        )
+        catalog_services.activate_product(self.shop2.id, ext_prod.id, self.outsider)
+        inv_services.record_stock_receipt(
+            self.shop2.id,
+            self.branch_ext.id,
+            self.outsider,
+            {"receipt_type": MovementType.OPENING_STOCK, "items": [{"variant_id": ext_var.id, "quantity": 1, "serial_numbers": ["SER-X1"]}]},
+            raw_header_key="pos-ser-seed-ext",
+        )
+
+    def _client(self, user):
+        c = APIClient()
+        c.force_authenticate(user=user)
+        return c
+
+    def test_pos_serial_lookup_draft_reservation_swap_cancel_checkout_and_toggle_guard(self):
+        from apps.catalog.models import ItemSerialNumber, SerialStatus
+        from apps.pos.models import POSSaleItemSerial
+
+        s1 = ItemSerialNumber.objects.get(shop=self.shop, serial_number="SER-A1")
+        s2 = ItemSerialNumber.objects.get(shop=self.shop, serial_number="SER-A2")
+        s3 = ItemSerialNumber.objects.get(shop=self.shop, serial_number="SER-A3")
+        sb1 = ItemSerialNumber.objects.get(shop=self.shop, serial_number="SER-B1")
+        sx1 = ItemSerialNumber.objects.get(shop=self.shop2, serial_number="SER-X1")
+
+        c_a = self._client(self.staff_a)
+        cat_url = f"/api/v1/shops/{self.shop.id}/pos/branches/{self.branch_a.id}/catalog/"
+        ser_url = f"/api/v1/shops/{self.shop.id}/pos/branches/{self.branch_a.id}/serials/"
+
+        # 1. Branch serials list returns paginated IN_STOCK serials scoped strictly to Branch A
+        s_res = c_a.get(ser_url, {"variant_id": str(self.v_lux.id), "status": "IN_STOCK"})
+        self.assertEqual(s_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(s_res.data["count"], 3)
+        self.assertEqual([r["serial_number"] for r in s_res.data["results"]], ["SER-A1", "SER-A2", "SER-A3"])
+
+        # Cross-tenant serial endpoint blocked (403)
+        self.assertEqual(
+            c_a.get(f"/api/v1/shops/{self.shop2.id}/pos/branches/{self.branch_ext.id}/serials/").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # 2. QR & text lookup on catalog returns matched_serial
+        qr_s1 = build_catalog_qr_payload(None, self.shop.id, self.prod_lux.id, self.v_lux.id, s1.id)
+        cat_qr = c_a.get(cat_url, {"qr": qr_s1})
+        self.assertEqual(cat_qr.status_code, status.HTTP_200_OK)
+        self.assertEqual(cat_qr.data["results"][0]["matched_serial"]["serial_number"], "SER-A1")
+
+        # Wrong branch serial QR rejected
+        qr_sb1 = build_catalog_qr_payload(None, self.shop.id, self.prod_lux.id, self.v_lux.id, sb1.id)
+        self.assertEqual(c_a.get(cat_url, {"qr": qr_sb1}).status_code, status.HTTP_400_BAD_REQUEST)
+        # External shop serial QR rejected (cross-tenant PermissionDenied -> 403)
+        qr_sx1 = build_catalog_qr_payload(None, self.shop2.id, sx1.product_id, sx1.variant_id, sx1.id)
+        self.assertEqual(c_a.get(cat_url, {"qr": qr_sx1}).status_code, status.HTTP_403_FORBIDDEN)
+
+        # 3. Draft POS sale requires serial_ids for serialized product and reserves exact units
+        sales_url = f"/api/v1/shops/{self.shop.id}/pos/sales/"
+        missing_ser = c_a.post(
+            sales_url,
+            {"branch_id": str(self.branch_a.id), "items": [{"variant_id": str(self.v_lux.id), "quantity": 1}]},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ser-draft-missing",
+        )
+        self.assertEqual(missing_ser.status_code, status.HTTP_400_BAD_REQUEST)
+
+        d1_res = c_a.post(
+            sales_url,
+            {
+                "branch_id": str(self.branch_a.id),
+                "items": [
+                    {"variant_id": str(self.v_lux.id), "quantity": 1, "serial_ids": [str(s1.id)]},
+                    {"variant_id": str(self.v_plain.id), "quantity": 1},
+                ],
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ser-draft-1",
+        )
+        self.assertEqual(d1_res.status_code, status.HTTP_201_CREATED)
+        d1_id = d1_res.data["id"]
+        s1.refresh_from_db()
+        self.assertEqual(s1.status, SerialStatus.RESERVED)
+        inv_lux = BranchInventory.objects.get(branch=self.branch_a, variant=self.v_lux)
+        self.assertEqual((inv_lux.on_hand, inv_lux.reserved, inv_lux.available), (3, 1, 2))
+
+        # Cannot toggle unserialized product to track_serial_numbers=True while open DRAFT sale holds it
+        self.assertEqual(
+            self._client(self.owner)
+            .patch(
+                f"/api/v1/shops/{self.shop.id}/products/{self.prod_plain.id}/",
+                {"track_serial_numbers": True},
+                format="json",
+            )
+            .status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # 4. Patch draft swapping SER-A1 -> SER-A2 releases SER-A1 back to IN_STOCK & reserves SER-A2
+        patch_res = c_a.patch(
+            f"{sales_url}{d1_id}/",
+            {"items": [{"variant_id": str(self.v_lux.id), "quantity": 1, "serial_ids": [str(s2.id)]}]},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ser-draft-patch",
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+        s1.refresh_from_db()
+        s2.refresh_from_db()
+        self.assertEqual(s1.status, SerialStatus.IN_STOCK)
+        self.assertEqual(s2.status, SerialStatus.RESERVED)
+
+        # Duplicate sale prevention: another draft cannot claim RESERVED SER-A2
+        dup_res = c_a.post(
+            sales_url,
+            {
+                "branch_id": str(self.branch_a.id),
+                "items": [{"variant_id": str(self.v_lux.id), "quantity": 1, "serial_ids": [str(s2.id)]}],
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ser-draft-dup",
+        )
+        self.assertEqual(dup_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 5. Pay & complete draft transitions SER-A2 -> SOLD and includes serials in receipt
+        pay_res = c_a.post(
+            f"{sales_url}{d1_id}/payments/",
+            {"payment_method": "CASH", "amount": "15000.00", "tendered_amount": "15000.00", "confirmed_received": True},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ser-pay-1",
+        )
+        self.assertEqual(pay_res.status_code, status.HTTP_201_CREATED)
+        comp_res = c_a.post(f"{sales_url}{d1_id}/complete/", {}, format="json", HTTP_IDEMPOTENCY_KEY="ser-comp-1")
+        self.assertEqual(comp_res.status_code, status.HTTP_200_OK)
+        s2.refresh_from_db()
+        self.assertEqual(s2.status, SerialStatus.SOLD)
+        inv_lux.refresh_from_db()
+        self.assertEqual((inv_lux.on_hand, inv_lux.reserved), (2, 0))
+
+        rcp_res = c_a.get(f"{sales_url}{d1_id}/receipt/")
+        self.assertEqual(rcp_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(rcp_res.data["items"][0]["serial_numbers"], ["SER-A2"])
+
+        # Fast checkout attempting already-SOLD SER-A2 must fail
+        chk_url = f"/api/v1/shops/{self.shop.id}/pos/branches/{self.branch_a.id}/checkout/"
+        sold_again = c_a.post(
+            chk_url,
+            {
+                "items": [{"variant_id": str(self.v_lux.id), "quantity": 1, "serial_ids": [str(s2.id)]}],
+                "payment": {"payment_method": "CASH", "amount": "15000.00", "tendered_amount": "15000.00"},
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ser-sold-again",
+        )
+        self.assertEqual(sold_again.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(POSSaleItemSerial.objects.filter(serial_item=s2).count(), 1)
+
+        # 6. Draft with SER-A3 cancelled releases SER-A3 back to IN_STOCK
+        d2_res = c_a.post(
+            sales_url,
+            {"branch_id": str(self.branch_a.id), "items": [{"variant_id": str(self.v_lux.id), "quantity": 1, "serial_ids": [str(s3.id)]}]},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ser-draft-2",
+        )
+        self.assertEqual(d2_res.status_code, status.HTTP_201_CREATED)
+        s3.refresh_from_db()
+        self.assertEqual(s3.status, SerialStatus.RESERVED)
+        can_res = c_a.post(
+            f"{sales_url}{d2_res.data['id']}/cancel/",
+            {"reason": "Customer changed mind"},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ser-cancel-2",
+        )
+        self.assertEqual(can_res.status_code, status.HTTP_200_OK)
+        s3.refresh_from_db()
+        self.assertEqual(s3.status, SerialStatus.IN_STOCK)
+        inv_lux.refresh_from_db()
+        self.assertEqual((inv_lux.on_hand, inv_lux.reserved), (2, 0))
+
+    def test_pos_concurrent_same_serial_checkout_race(self):
+        import threading
+        from apps.catalog.models import ItemSerialNumber, SerialStatus
+        from apps.inventory.services import ConflictError
+        from apps.pos.models import POSSaleItemSerial
+
+        s1 = ItemSerialNumber.objects.get(shop=self.shop, serial_number="SER-A1")
+        barrier = threading.Barrier(2)
+
+        def _checkout(worker_key, actor):
+            connections.close_all()
+            try:
+                barrier.wait(timeout=5)
+                _, code = pos_services.atomic_checkout(
+                    self.shop.id,
+                    self.branch_a.id,
+                    actor,
+                    {
+                        "items": [{"variant_id": str(self.v_lux.id), "quantity": 1, "serial_ids": [str(s1.id)]}],
+                        "payment": {
+                            "payment_method": POSPaymentMethod.CASH,
+                            "amount": Decimal("15000.00"),
+                            "tendered_amount": Decimal("15000.00"),
+                            "confirmed_received": True,
+                        },
+                    },
+                    raw_header_key=worker_key,
+                )
+                return f"ok-{code}"
+            except (DRFValidationError, ConflictError):
+                return "rejected"
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_checkout, "race-ser-1", self.owner)
+            f2 = pool.submit(_checkout, "race-ser-2", self.staff_a)
+            outcomes = sorted([f1.result(), f2.result()])
+
+        self.assertEqual(outcomes, ["ok-201", "rejected"])
+        s1.refresh_from_db()
+        self.assertEqual(s1.status, SerialStatus.SOLD)
+        self.assertEqual(POSSaleItemSerial.objects.filter(serial_item=s1).count(), 1)
+        inv_lux = BranchInventory.objects.get(branch=self.branch_a, variant=self.v_lux)
+        self.assertEqual((inv_lux.on_hand, inv_lux.reserved), (2, 0))
+

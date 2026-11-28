@@ -2,6 +2,7 @@ from django.urls import path
 from .views import (
     POSBranchCatalogLookupView,
     POSBranchCheckoutView,
+    POSBranchSerialLookupView,
     POSSaleCancelView,
     POSSaleCompleteView,
     POSSaleDetailView,
@@ -33,6 +34,11 @@ urlpatterns = [
         "<uuid:shop_id>/pos/branches/<uuid:branch_id>/catalog/",
         POSBranchCatalogLookupView.as_view(),
         name="pos-branch-catalog",
+    ),
+    path(
+        "<uuid:shop_id>/pos/branches/<uuid:branch_id>/serials/",
+        POSBranchSerialLookupView.as_view(),
+        name="pos-branch-serials",
     ),
     path(
         "<uuid:shop_id>/pos/branches/<uuid:branch_id>/checkout/",
