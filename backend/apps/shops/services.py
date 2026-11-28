@@ -1093,7 +1093,7 @@ def update_branch(shop_id, branch_id, actor, validated_data):
             sub_services.enforce_branch_quota_locked(org)
 
         # Handle status transitions for primary branch invariant and active mall leases
-        if target.status == BranchStatus.ACTIVE and new_status == BranchStatus.INACTIVE:
+        if target.status != BranchStatus.INACTIVE and new_status == BranchStatus.INACTIVE:
             from apps.malls.models import MallLease, MallLeaseStatus
             if MallLease.objects.select_for_update().filter(branch=target, status=MallLeaseStatus.ACTIVE).exists():
                 raise ShopConflictError(

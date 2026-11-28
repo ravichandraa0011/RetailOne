@@ -875,3 +875,145 @@ class PaymentsPostgresConcurrencyTests(TransactionTestCase):
             self.assertEqual(ShopPaymentAllocation.objects.filter(marketplace_payment__marketplace_order_id=ord_res["id"]).count(), 2)
             _assert_all_ledger_transactions_balanced()
         self.assertEqual(PaymentOperation.objects.filter(is_finalized=False).count(), 0)
+
+
+class PhaseAPaymentsHardeningTests(APITestCase):
+    def test_suspended_kyc_deferred_razorpay_webhook_amount_and_return_refund(self):
+        from apps.orders.models import FulfillmentType, OrderReturnDisposition
+        from apps.payments.models import SellerMerchantProfile
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        data = _seed_two_shop_marketplace()
+        profile, _ = SellerMerchantProfile.objects.get_or_create(shop=data["shop_a"])
+        profile.kyc_status = SellerKYCStatus.SUSPENDED
+        profile.settlements_enabled = False
+        profile.save(update_fields=["kyc_status", "settlements_enabled"])
+
+        c_owner_a = APIClient()
+        c_owner_a.force_authenticate(user=data["owner_a"])
+        r_reinstate = c_owner_a.patch(
+            f"/api/v1/shops/{data['shop_a'].id}/payments/onboarding/",
+            {"provider_account_id": "acc_test_1", "kyc_status": SellerKYCStatus.ACTIVE, "settlements_enabled": True},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="susp-kyc-patch",
+        )
+        self.assertEqual(r_reinstate.status_code, status.HTTP_409_CONFLICT)
+
+        # Unsuspend KYC -> run online order -> deliver -> complete return -> online refund works & is capped
+        profile.kyc_status = SellerKYCStatus.ACTIVE
+        profile.settlements_enabled = True
+        profile.save(update_fields=["kyc_status", "settlements_enabled"])
+
+        order_services.add_or_increment_cart_item(data["buyer"], data["offer_a"].id, 2)
+        ord_res, _ = order_services.checkout_marketplace_order(
+            data["buyer"],
+            {
+                "buyer_phone": "+919900112233",
+                "shop_fulfillments": [
+                    {"shop_id": str(data["shop_a"].id), "fulfillment_type": FulfillmentType.PICKUP, "payment_method": OrderPaymentMethod.ONLINE_PREPAID}
+                ],
+            },
+            raw_header_key="rfd-ret-chk",
+        )
+        init_p, _ = pay_services.initiate_or_retry_payment(data["buyer"], ord_res["id"], raw_header_key="rfd-ret-init")
+        prov_order_id = init_p["provider_order_id"]
+
+        # Mismatched webhook amount rejected cleanly
+        bad_wh = json.dumps(
+            {
+                "event_id": f"evt_bad_{uuid.uuid4()}",
+                "event": "payment.captured",
+                "payload": {
+                    "provider_order_id": prov_order_id,
+                    "provider_payment_id": "sbx_pay_mismatch",
+                    "amount_paise": 100,
+                    "currency": "INR",
+                },
+            }
+        ).encode("utf-8")
+        bad_sig = SandboxMockProvider.build_webhook_signature(bad_wh)
+        with self.assertRaises(pay_services.PaymentIntegrityError):
+            pay_services.process_provider_webhook(
+                PaymentProviderType.SANDBOX_MOCK, raw_body=bad_wh, headers={"X-Webhook-Signature": bad_sig}
+            )
+
+        sig = SandboxMockProvider.build_callback_signature(prov_order_id, "sbx_pay_ok_1")
+        pay_services.verify_online_payment(
+            data["buyer"],
+            ord_res["id"],
+            {"provider_order_id": prov_order_id, "provider_payment_id": "sbx_pay_ok_1", "provider_signature": sig},
+            raw_header_key="rfd-ret-ver",
+        )
+        so = ord_res["shop_orders"][0]
+        for act, key in [("confirm", "r1"), ("pack", "r2"), ("ready_for_pickup", "r3"), ("complete", "r4")]:
+            order_services.transition_seller_shop_order(data["shop_a"].id, so["id"], data["owner_a"], act, {}, raw_header_key=key)
+
+        # Partial return (1 of 2 items = 500.00)
+        ret_res, _ = order_services.create_buyer_order_return(
+            data["buyer"],
+            ord_res["id"],
+            so["id"],
+            {"reason": "Too tight", "items": [{"shop_order_item_id": so["items"][0]["id"], "quantity": 1}]},
+            raw_header_key="rfd-ret-create",
+        )
+        order_services.inspect_seller_order_return(
+            data["shop_a"].id,
+            ret_res["id"],
+            data["owner_a"],
+            {"items": [{"order_return_item_id": ret_res["items"][0]["id"], "qty_restock": 1}]},
+            raw_header_key="rfd-ret-insp",
+        )
+        order_services.complete_seller_order_return(data["shop_a"].id, ret_res["id"], data["owner_a"], {}, raw_header_key="rfd-ret-comp")
+
+        # Over-cap refund rejected; exact returned amount (1 unit = 900.00) succeeds!
+        with self.assertRaises(DRFValidationError):
+            pay_services.request_online_refund(
+                data["buyer"],
+                marketplace_order_id=ord_res["id"],
+                shop_order_id=so["id"],
+                amount=Decimal("1000.00"),
+                reason="Over cap",
+                raw_header_key="rfd-over-cap",
+            )
+        rfd, rfd_code = pay_services.request_online_refund(
+            data["buyer"],
+            marketplace_order_id=ord_res["id"],
+            shop_order_id=so["id"],
+            reason="Returned 1 item",
+            raw_header_key="rfd-ret-req",
+        )
+        self.assertEqual(rfd_code, status.HTTP_201_CREATED)
+        self.assertEqual(Decimal(rfd["amount"]), Decimal("900.00"))
+        pay_services.approve_online_refund(data["shop_a"].id, rfd["id"], data["owner_a"], raw_header_key="rfd-ret-app")
+
+        # Deferred Razorpay provider cleanly raises DRFValidationError (400) & preserves APPROVED state
+        profile.provider = PaymentProviderType.RAZORPAY_ROUTE
+        profile.provider_account_id = "acc_test_1"
+        profile.save(update_fields=["provider", "provider_account_id"])
+        mp = MarketplacePayment.objects.filter(marketplace_order_id=ord_res["id"]).first()
+        mp.provider = PaymentProviderType.RAZORPAY_ROUTE
+        mp.save(update_fields=["provider"])
+        MarketplaceRefund.objects.filter(pk=rfd["id"]).update(provider=PaymentProviderType.RAZORPAY_ROUTE)
+        with self.assertRaises(DRFValidationError):
+            pay_services.execute_approved_refund(data["shop_a"].id, rfd["id"], data["owner_a"], raw_header_key="rfd-rzp-exec")
+        self.assertEqual(MarketplaceRefund.objects.get(pk=rfd["id"]).status, MarketplaceRefundStatus.APPROVED)
+
+        # Initiating payment with deferred Razorpay Route also cleanly raises DRFValidationError (400)
+        order_services.add_or_increment_cart_item(data["buyer"], data["offer_a"].id, 1)
+        rzp_ord, _ = order_services.checkout_marketplace_order(
+            data["buyer"],
+            {
+                "buyer_phone": "+919900112233",
+                "shop_fulfillments": [
+                    {"shop_id": str(data["shop_a"].id), "fulfillment_type": FulfillmentType.PICKUP, "payment_method": OrderPaymentMethod.ONLINE_PREPAID}
+                ],
+            },
+            raw_header_key="rfd-rzp-chk",
+        )
+        with self.assertRaises(DRFValidationError):
+            pay_services.initiate_or_retry_payment(
+                data["buyer"],
+                rzp_ord["id"],
+                provider_name=PaymentProviderType.RAZORPAY_ROUTE,
+                raw_header_key="rfd-rzp-init",
+            )

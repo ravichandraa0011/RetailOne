@@ -279,11 +279,26 @@ def serialize_shop_order_dict(shop_order: ShopOrder, items=None, history=None) -
 
 
 def serialize_marketplace_order_dict(mkt_order: MarketplaceOrder) -> dict:
-    child_orders = list(
-        mkt_order.shop_orders.select_related("marketplace_order", "shop", "fulfillment_branch")
-        .prefetch_related("items", "status_history__actor")
-        .order_by("created_at", "id")
-    )
+    prefetch_cache = getattr(mkt_order, "_prefetched_objects_cache", {})
+    if "shop_orders" in prefetch_cache:
+        child_orders = sorted(
+            list(mkt_order.shop_orders.all()),
+            key=lambda so: (so.created_at, so.id),
+        )
+    else:
+        child_orders = list(
+            mkt_order.shop_orders.select_related("marketplace_order", "shop", "fulfillment_branch")
+            .prefetch_related(
+                "items__serial_links",
+                "items__variant__product",
+                "returns__return_branch",
+                "returns__inspected_by",
+                "returns__completed_by",
+                "returns__items__serial_links",
+                "status_history__actor",
+            )
+            .order_by("created_at", "id")
+        )
     return {
         "id": str(mkt_order.id),
         "order_number": mkt_order.order_number,
@@ -554,7 +569,7 @@ def _evaluate_offer_for_cart(offer: MarketplaceListingVariant):
     variant = offer.variant
 
     branch = mkt_services.resolve_effective_fulfillment_branch(shop)
-    if shop.status != ShopStatus.ACTIVE or not shop.is_marketplace_enabled:
+    if not shop.organization.is_active or shop.status != ShopStatus.ACTIVE or not shop.is_marketplace_enabled:
         return None, None, "Shop is currently unavailable on the marketplace."
     if branch is None or branch.status != BranchStatus.ACTIVE:
         return None, None, "Shop has no active fulfillment branch."
@@ -956,6 +971,7 @@ def checkout_marketplace_order(buyer, validated_data: dict, raw_header_key=None)
         shops_locked = {
             s.id: s
             for s in Shop.objects.select_for_update()
+            .select_related("organization")
             .filter(pk__in=sorted_shop_ids)
             .order_by("id")
         }
@@ -991,7 +1007,12 @@ def checkout_marketplace_order(buyer, validated_data: dict, raw_header_key=None)
 
         for sid in sorted_shop_ids:
             shop = shops_locked.get(sid)
-            if shop is None or shop.status != ShopStatus.ACTIVE or not shop.is_marketplace_enabled:
+            if (
+                shop is None
+                or not shop.organization.is_active
+                or shop.status != ShopStatus.ACTIVE
+                or not shop.is_marketplace_enabled
+            ):
                 raise ValidationError({"shop_fulfillments": f"Shop '{sid}' is not currently eligible on the marketplace."})
             currencies.add(shop.currency)
 
@@ -1499,7 +1520,7 @@ def transition_seller_shop_order(
     reason = (validated_data.get("reason") or "").strip()
     seller_notes = (validated_data.get("seller_notes") or "").strip()
     raw_serial_assignments = validated_data.get("serial_assignments")
-    if raw_serial_assignments and action not in ("pack", "dispatch"):
+    if raw_serial_assignments and action not in ("pack", "dispatch", "complete"):
         raise ValidationError(
             {"serial_assignments": f"serial_assignments is not permitted on action '{action}'."}
         )
@@ -1596,6 +1617,10 @@ def transition_seller_shop_order(
             .order_by("id")
         )
         if raw_serial_assignments:
+            if action == "complete" and target.fulfillment_type != FulfillmentType.PICKUP:
+                raise ValidationError(
+                    {"serial_assignments": "serial_assignments on complete is only supported for PICKUP orders."}
+                )
             _apply_seller_serial_assignments_locked(target, items, actor, raw_serial_assignments)
 
         if should_fulfill or should_release:
@@ -1938,6 +1963,7 @@ def assign_seller_order_serials(
     )
 
     with transaction.atomic():
+        inv_services._lock_shop_context(shop.id, actor)
         claim, replay_payload, replay_status = _claim_or_replay_shop_operation(
             shop=shop,
             op_type=ShopOrderOperationType.SHOP_ORDER_ASSIGN_SERIALS,
@@ -2124,17 +2150,17 @@ def create_buyer_order_return(
                 )
 
             matched_serials = []
-            if oi.variant.product.track_serial_numbers:
+            links = list(
+                ShopOrderItemSerial.objects.select_for_update(of=("self",))
+                .filter(shop_order=so, shop_order_item=oi)
+                .order_by("serial_number_snapshot", "id")
+            )
+            if oi.variant.product.track_serial_numbers or bool(links):
                 req_vals = entry.get("serial_ids") if entry.get("serial_ids") is not None else entry.get("serial_numbers")
                 if not req_vals or len(req_vals) != entry["quantity"]:
                     raise ValidationError(
                         {"items": f"Serial-tracked SKU '{oi.sku_snapshot}' requires {entry['quantity']} exact delivered serial(s) to return."}
                     )
-                links = list(
-                    ShopOrderItemSerial.objects.select_for_update(of=("self",))
-                    .filter(shop_order=so, shop_order_item=oi)
-                    .order_by("serial_number_snapshot", "id")
-                )
                 ser_objs = {
                     s.id: s
                     for s in ItemSerialNumber.objects.select_for_update()
@@ -2355,6 +2381,7 @@ def inspect_seller_order_return(
     )
 
     with transaction.atomic():
+        inv_services._lock_shop_context(shop.id, actor)
         claim, replay_payload, replay_status = _claim_or_replay_shop_operation(
             shop=shop,
             op_type=ShopOrderOperationType.SHOP_ORDER_RETURN_INSPECT,
@@ -2410,7 +2437,7 @@ def inspect_seller_order_return(
         for entry in norm_items:
             ri = item_map[entry["order_return_item_id"]]
             ri_serials = serials_by_ri.get(str(ri.id), [])
-            if ri.variant.product.track_serial_numbers:
+            if ri.variant.product.track_serial_numbers or bool(ri_serials):
                 if len(ri_serials) != ri.quantity:
                     raise ValidationError({"items": f"Missing returned serial links for SKU '{ri.sku_snapshot}'."})
                 if entry.get("serial_dispositions") is not None:
@@ -2531,6 +2558,7 @@ def complete_seller_order_return(
     )
 
     with transaction.atomic():
+        inv_services._lock_shop_context(shop.id, actor)
         claim, replay_payload, replay_status = _claim_or_replay_shop_operation(
             shop=shop,
             op_type=ShopOrderOperationType.SHOP_ORDER_RETURN_COMPLETE,

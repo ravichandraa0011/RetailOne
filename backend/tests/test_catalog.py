@@ -1812,3 +1812,55 @@ class CatalogConcurrencyTests(TransactionTestCase):
 
         counter.refresh_from_db()
         self.assertEqual(counter.next_serial_seq, 6)
+
+
+class PhaseASerialToggleGuardTests(APITestCase):
+    def test_enable_serial_tracking_blocked_by_open_pos_return(self):
+        from apps.pos import return_services, services as pos_services
+        from apps.pos.models import POSPaymentMethod
+
+        owner = User.objects.create_user(email="ser_tog_owner@r1.test", password="Password123!")
+        org = Organization.objects.create(name="Serial Toggle Org")
+        OrganizationMembership.objects.create(
+            organization=org, user=owner, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+        shop = shop_services.create_shop(org.id, owner, {"name": "Toggle Shop", "code": "TGS-1"})
+        branch = shop_services.create_branch(shop.id, owner, {"name": "Main", "code": "MAIN"})
+        shop_services.activate_shop(shop.id, owner)
+
+        prod = catalog_services.create_product(
+            shop.id, owner, {"name": "Open Return Kurta", "base_price": Decimal("800.00"), "track_serial_numbers": False}
+        )
+        catalog_services.activate_product(shop.id, prod.id, owner)
+        var = catalog_services.create_variant(shop.id, prod.id, owner, {"size": "L", "color": "Blue"})
+        inv_services.record_stock_receipt(
+            shop.id, branch.id, owner, {"items": [{"variant_id": var.id, "quantity": 2}]}, raw_header_key="tgs-rec"
+        )
+        sale_payload, _ = pos_services.atomic_checkout(
+            shop.id,
+            branch.id,
+            owner,
+            {
+                "items": [{"variant_id": str(var.id), "quantity": 1}],
+                "payment": {
+                    "payment_method": POSPaymentMethod.CASH,
+                    "amount": Decimal("800.00"),
+                    "tendered_amount": Decimal("800.00"),
+                    "confirmed_received": True,
+                },
+            },
+            raw_header_key="tgs-sale",
+        )
+        return_services.create_draft_return(
+            shop.id,
+            branch.id,
+            owner,
+            {
+                "original_sale_id": sale_payload["sale"]["id"],
+                "return_reason": "Exchange",
+                "items": [{"sale_item_id": sale_payload["sale"]["items"][0]["id"], "quantity": 1}],
+            },
+            raw_header_key="tgs-ret",
+        )
+        with self.assertRaises(DRFValidationError):
+            catalog_services.update_product(shop.id, prod.id, owner, {"track_serial_numbers": True})

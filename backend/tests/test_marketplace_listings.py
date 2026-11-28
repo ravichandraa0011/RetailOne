@@ -343,3 +343,33 @@ class MarketplaceSettingsListingsAndDiscoveryTests(APITestCase):
             self.assertIsNone(imgs[0]["variant_id"])
             self.assertEqual(imgs[1]["photo_type"], "DETAIL")
             self.assertEqual(imgs[1]["variant_id"], str(self.var_m.id))
+
+    def test_suspended_organization_hidden_from_public_discovery(self):
+        self._client(self.owner).patch(f"/api/v1/shops/{self.shop.id}/", {"is_marketplace_enabled": True}, format="json")
+        r_create = self._client(self.manager).post(
+            f"/api/v1/shops/{self.shop.id}/marketplace/listings/",
+            {
+                "product_id": str(self.prod.id),
+                "variant_offers": [{"variant_id": str(self.var_m.id), "is_listed": True}],
+            },
+            format="json",
+        )
+        self.assertEqual(r_create.status_code, status.HTTP_201_CREATED)
+        listing_id = r_create.data["id"]
+        self.assertEqual(
+            self._client(self.manager)
+            .post(f"/api/v1/shops/{self.shop.id}/marketplace/listings/{listing_id}/publish/", {}, format="json")
+            .status_code,
+            status.HTTP_200_OK,
+        )
+
+        anon = APIClient()
+        self.assertEqual(anon.get("/api/v1/marketplace/shops/").data["count"], 1)
+        self.assertEqual(anon.get("/api/v1/marketplace/products/").data["count"], 1)
+
+        self.org.is_active = False
+        self.org.save(update_fields=["is_active"])
+
+        self.assertEqual(anon.get("/api/v1/marketplace/shops/").data["count"], 0)
+        self.assertEqual(anon.get("/api/v1/marketplace/products/").data["count"], 0)
+        self.assertEqual(anon.get(f"/api/v1/marketplace/products/{listing_id}/").status_code, status.HTTP_404_NOT_FOUND)

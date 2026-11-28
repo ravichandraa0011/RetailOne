@@ -1,7 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 import uuid
 from datetime import timedelta
 from django.conf import settings
-from django.test import override_settings
+from django.db import connections
+from django.test import TransactionTestCase, override_settings
 from django.urls import reverse
 from django.contrib.auth import get_user_model
 from rest_framework import status
@@ -846,3 +848,139 @@ class AuthenticationAndOrganizationTests(APITestCase):
         resp = self.client.patch(url, {"role": "OWNER"}, format='json', **self.get_jwt_header(self.user2))
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("Only Organization Owners", str(resp.data))
+
+
+class PhaseAOrganizationSecurityAndConcurrencyTests(TransactionTestCase):
+    def setUp(self):
+        self.owner1 = User.objects.create_user(email="p3a_owner1@r1.test", password="StrongPassword123!")
+        self.owner2 = User.objects.create_user(email="p3a_owner2@r1.test", password="StrongPassword123!")
+        self.admin = User.objects.create_user(email="p3a_admin@r1.test", password="StrongPassword123!")
+        self.staff = User.objects.create_user(email="p3a_staff@r1.test", password="StrongPassword123!")
+        self.susp_user = User.objects.create_user(email="p3a_susp@r1.test", password="StrongPassword123!")
+
+        self.org = Organization.objects.create(name="P3A Org")
+        self.other_org = Organization.objects.create(name="P3A Other Org")
+        self.m_o1 = OrganizationMembership.objects.create(
+            organization=self.org, user=self.owner1, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+        self.m_o2 = OrganizationMembership.objects.create(
+            organization=self.org, user=self.owner2, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+        OrganizationMembership.objects.create(
+            organization=self.other_org, user=self.owner1, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+        self.m_adm = OrganizationMembership.objects.create(
+            organization=self.org, user=self.admin, role=OrganizationRole.ADMIN, status=MembershipStatus.ACTIVE
+        )
+        OrganizationMembership.objects.create(
+            organization=self.org, user=self.staff, role=OrganizationRole.STAFF, status=MembershipStatus.ACTIVE
+        )
+        OrganizationMembership.objects.create(
+            organization=self.org, user=self.susp_user, role=OrganizationRole.STAFF, status=MembershipStatus.SUSPENDED
+        )
+
+    def _auth_header(self, user):
+        refresh = RefreshToken.for_user(user)
+        return {"HTTP_AUTHORIZATION": f"Bearer {refresh.access_token}"}
+
+    def test_header_mismatch_admin_delete_owner_staff_visibility_and_cookie_clearing(self):
+        client = APIClient()
+
+        # 1. X-Organization-ID header mismatch against URL pk -> 403
+        res_hdr = client.get(
+            reverse("organization-detail", kwargs={"pk": self.org.id}),
+            HTTP_X_ORGANIZATION_ID=str(self.other_org.id),
+            **self._auth_header(self.owner1),
+        )
+        self.assertEqual(res_hdr.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 2. ADMIN cannot remove an OWNER (403)
+        res_del_owner = client.delete(
+            reverse("organization-member-detail", kwargs={"pk": self.org.id, "member_id": self.m_o1.id}),
+            **self._auth_header(self.admin),
+        )
+        self.assertEqual(res_del_owner.status_code, status.HTTP_403_FORBIDDEN)
+        self.m_o1.refresh_from_db()
+        self.assertEqual(self.m_o1.status, MembershipStatus.ACTIVE)
+
+        # 3. STAFF sees only ACTIVE members (SUSPENDED hidden)
+        res_staff_list = client.get(
+            reverse("organization-members", kwargs={"pk": self.org.id}),
+            **self._auth_header(self.staff),
+        )
+        self.assertEqual(res_staff_list.status_code, status.HTTP_200_OK)
+        emails = {m["user"]["email"] for m in res_staff_list.data}
+        self.assertIn("p3a_owner1@r1.test", emails)
+        self.assertNotIn("p3a_susp@r1.test", emails)
+
+        # 4. Login -> password change clears refresh cookie -> refresh fails; inactive user refresh clears cookie
+        login_res = client.post(
+            reverse("auth-login"),
+            {"email": "p3a_staff@r1.test", "password": "StrongPassword123!"},
+            format="json",
+        )
+        self.assertEqual(login_res.status_code, status.HTTP_200_OK)
+        access_tok = login_res.data["access"]
+        pw_res = client.post(
+            reverse("auth-password-change"),
+            {
+                "old_password": "StrongPassword123!",
+                "new_password": "NewStrongPassword456!",
+                "new_password_confirm": "NewStrongPassword456!",
+            },
+            format="json",
+            HTTP_AUTHORIZATION=f"Bearer {access_tok}",
+        )
+        self.assertEqual(pw_res.status_code, status.HTTP_200_OK)
+        cleared = pw_res.cookies.get(settings.AUTH_REFRESH_COOKIE_NAME)
+        self.assertIsNotNone(cleared)
+        self.assertEqual(cleared.value, "")
+
+        # Log back in with admin -> deactivate admin -> /auth/refresh/ rejects & clears cookie
+        adm_login = client.post(
+            reverse("auth-login"),
+            {"email": "p3a_admin@r1.test", "password": "StrongPassword123!"},
+            format="json",
+        )
+        self.assertEqual(adm_login.status_code, status.HTTP_200_OK)
+        self.admin.is_active = False
+        self.admin.save(update_fields=["is_active"])
+        ref_res = client.post(reverse("auth-refresh"), {}, format="json")
+        self.assertEqual(ref_res.status_code, status.HTTP_401_UNAUTHORIZED)
+        cleared_ref = ref_res.cookies.get(settings.AUTH_REFRESH_COOKIE_NAME)
+        self.assertIsNotNone(cleared_ref)
+        self.assertEqual(cleared_ref.value, "")
+
+    def test_concurrent_last_owner_demotion_preserves_at_least_one_owner(self):
+        import threading
+
+        barrier = threading.Barrier(2)
+
+        def _demote(target_mem_id, actor):
+            connections.close_all()
+            try:
+                barrier.wait(timeout=5)
+                c = APIClient()
+                refresh = RefreshToken.for_user(actor)
+                resp = c.patch(
+                    reverse("organization-member-detail", kwargs={"pk": self.org.id, "member_id": target_mem_id}),
+                    {"role": OrganizationRole.ADMIN},
+                    format="json",
+                    HTTP_AUTHORIZATION=f"Bearer {refresh.access_token}",
+                )
+                return resp.status_code
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_demote, self.m_o1.id, self.owner2)
+            f2 = pool.submit(_demote, self.m_o2.id, self.owner1)
+            codes = sorted([f1.result(), f2.result()])
+
+        self.assertEqual(codes, [status.HTTP_200_OK, status.HTTP_400_BAD_REQUEST])
+        self.assertEqual(
+            OrganizationMembership.objects.filter(
+                organization=self.org, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+            ).count(),
+            1,
+        )

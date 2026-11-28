@@ -34,6 +34,7 @@ def resolve_shop_order_recipients(shop, fulfillment_branch) -> list[User]:
         User.objects.filter(
             is_active=True,
             organization_memberships__organization_id=org_id,
+            organization_memberships__organization__is_active=True,
             organization_memberships__status=MembershipStatus.ACTIVE,
         )
         .filter(
@@ -80,6 +81,7 @@ def resolve_shop_lease_recipients(shop) -> list[User]:
         User.objects.filter(
             is_active=True,
             organization_memberships__organization_id=org_id,
+            organization_memberships__organization__is_active=True,
             organization_memberships__status=MembershipStatus.ACTIVE,
         )
         .filter(
@@ -108,6 +110,7 @@ def resolve_mall_lease_recipients(mall) -> list[User]:
         User.objects.filter(
             is_active=True,
             organization_memberships__organization_id=org_id,
+            organization_memberships__organization__is_active=True,
             organization_memberships__status=MembershipStatus.ACTIVE,
         )
         .filter(
@@ -132,6 +135,7 @@ def resolve_org_subscription_recipients(organization) -> list[User]:
         User.objects.filter(
             is_active=True,
             organization_memberships__organization_id=organization.id,
+            organization_memberships__organization__is_active=True,
             organization_memberships__status=MembershipStatus.ACTIVE,
             organization_memberships__role__in=[OrganizationRole.OWNER, OrganizationRole.ADMIN],
         )

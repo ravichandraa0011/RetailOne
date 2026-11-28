@@ -152,7 +152,7 @@ class UpdateMemberSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Only Organization Owners can modify another Owner's membership.")
 
         # Protect the last active Owner!
-        if instance.role == OrganizationRole.OWNER:
+        if instance.role == OrganizationRole.OWNER and instance.status == MembershipStatus.ACTIVE:
             if new_role != OrganizationRole.OWNER or new_status != MembershipStatus.ACTIVE:
                 active_owners_count = OrganizationMembership.objects.filter(
                     organization=instance.organization,

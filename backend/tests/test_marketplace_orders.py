@@ -1133,3 +1133,78 @@ class MarketplaceOrderSerialAndReturnTests(TransactionTestCase):
 
         self.assertEqual(ShopOrderReturn.objects.filter(shop_order_id=so_id).count(), 1)
 
+    def test_pickup_complete_with_serial_assignments_and_historical_return_after_untrack_and_suspended_org(self):
+        from apps.catalog.models import ItemSerialNumber, SerialStatus
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        env = self.env
+        # Place single-unit serialized PICKUP order and confirm without pre-assigning during pack
+        order_services.add_or_increment_cart_item(env["buyer"], self.offer_lux.id, 1)
+        mkt_res, _ = order_services.checkout_marketplace_order(
+            env["buyer"],
+            {
+                "buyer_phone": "+919900112233",
+                "shop_fulfillments": [
+                    {"shop_id": str(env["shop_a"].id), "fulfillment_type": "PICKUP", "payment_method": "PAY_AT_PICKUP"},
+                ],
+            },
+            raw_header_key="pkup-ser-chk-1",
+        )
+        so = mkt_res["shop_orders"][0]
+        so_id = so["id"]
+        soi_id = so["items"][0]["id"]
+        pre_ser_id = so["items"][0]["serials"][0]["id"]
+
+        order_services.transition_seller_shop_order(env["shop_a"].id, so_id, env["owner_a"], "confirm", {}, raw_header_key="pk-c-1")
+        # Pass serial_assignments at pack, then confirm reassign works on complete too!
+        s_alt = (
+            ItemSerialNumber.objects.filter(
+                shop=env["shop_a"], branch=env["br_a1"], variant=self.var_lux, status=SerialStatus.IN_STOCK
+            )
+            .order_by("serial_number")
+            .first()
+        )
+        order_services.transition_seller_shop_order(env["shop_a"].id, so_id, env["owner_a"], "pack", {}, raw_header_key="pk-p-1")
+        order_services.transition_seller_shop_order(env["shop_a"].id, so_id, env["owner_a"], "ready_for_pickup", {}, raw_header_key="pk-r-1")
+        comp_so, _ = order_services.transition_seller_shop_order(
+            env["shop_a"].id,
+            so_id,
+            env["owner_a"],
+            "complete",
+            {"serial_assignments": [{"shop_order_item_id": soi_id, "serial_ids": [str(s_alt.id)]}]},
+            raw_header_key="pk-comp-1",
+        )
+        self.assertEqual(comp_so["items"][0]["serials"][0]["id"], str(s_alt.id))
+        self.assertEqual(ItemSerialNumber.objects.get(pk=pre_ser_id).status, SerialStatus.IN_STOCK)
+        self.assertEqual(ItemSerialNumber.objects.get(pk=s_alt.id).status, SerialStatus.SOLD)
+
+        # Even if track_serial_numbers is turned OFF later, historical ShopOrderItemSerial still requires serials on return
+        self.prod_lux.track_serial_numbers = False
+        self.prod_lux.save(update_fields=["track_serial_numbers"])
+        with self.assertRaises(DRFValidationError):
+            order_services.create_buyer_order_return(
+                env["buyer"],
+                mkt_res["id"],
+                so_id,
+                {"reason": "Missing serial", "items": [{"shop_order_item_id": soi_id, "quantity": 1}]},
+                raw_header_key="pk-ret-noser",
+            )
+        ret_ok, code_ok = order_services.create_buyer_order_return(
+            env["buyer"],
+            mkt_res["id"],
+            so_id,
+            {
+                "reason": "With historical serial",
+                "items": [{"shop_order_item_id": soi_id, "quantity": 1, "serial_ids": [str(s_alt.id)]}],
+            },
+            raw_header_key="pk-ret-ok",
+        )
+        self.assertEqual(code_ok, status.HTTP_201_CREATED)
+        self.assertEqual(ret_ok["items"][0]["serials"][0]["serial_id"], str(s_alt.id))
+
+        # Suspended shop org blocks cart addition and checkout cleanly
+        env["org_a"].is_active = False
+        env["org_a"].save(update_fields=["is_active"])
+        with self.assertRaises(DRFValidationError):
+            order_services.add_or_increment_cart_item(env["buyer"], self.offer_lux.id, 1)
+

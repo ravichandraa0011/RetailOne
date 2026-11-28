@@ -890,3 +890,40 @@ class PostgreSQLConcurrencyTests(TransactionTestCase):
         old_sm.refresh_from_db()
         self.assertEqual(mem_removed.status, MembershipStatus.ACTIVE)
         self.assertEqual(old_sm.status, AssignmentStatus.REMOVED)
+
+
+class PhaseABranchLeaseDeactivationTests(APITestCase):
+    def test_maintenance_branch_deactivation_blocked_by_active_mall_lease(self):
+        from apps.malls import services as mall_services
+        from apps.malls.models import MallLease, MallLeaseStatus, MallUnitStatus
+
+        owner = User.objects.create_user(email="br_lease_owner@r1.test", password="Password123!")
+        org = Organization.objects.create(name="Br Lease Org")
+        OrganizationMembership.objects.create(
+            organization=org, user=owner, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+        shop = services.create_shop(org.id, owner, {"name": "Lease Shop", "code": "LSH-1"})
+        branch = services.create_branch(shop.id, owner, {"name": "Mall Unit Br", "code": "MUB-1"})
+        branch2 = services.create_branch(shop.id, owner, {"name": "High Street", "code": "HST-2"})
+        services.activate_shop(shop.id, owner)
+        services.set_primary_branch(shop.id, branch2.id, owner)
+
+        mall = mall_services.create_mall(owner, {"organization_id": org.id, "name": "Metro Mall", "code": "MET-1"})
+        mall_services.update_mall(mall.id, owner, {"status": "ACTIVE"})
+        fl = mall_services.create_mall_floor(mall.id, owner, {"code": "G", "name": "Ground"})
+        un = mall_services.create_mall_unit(mall.id, owner, {"floor_id": fl.id, "unit_number": "G-01"})
+        un.status = MallUnitStatus.OCCUPIED
+        un.save(update_fields=["status"])
+        MallLease.objects.create(
+            mall=mall,
+            unit=un,
+            shop=shop,
+            branch=branch,
+            lease_number="LSE-MAINT-1",
+            status=MallLeaseStatus.ACTIVE,
+        )
+
+        # Transition ACTIVE -> MAINTENANCE is allowed, then MAINTENANCE -> INACTIVE must fail due to active MallLease
+        services.update_branch(shop.id, branch.id, owner, {"status": BranchStatus.MAINTENANCE})
+        with self.assertRaises(services.ShopConflictError):
+            services.update_branch(shop.id, branch.id, owner, {"status": BranchStatus.INACTIVE})

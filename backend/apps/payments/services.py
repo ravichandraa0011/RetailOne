@@ -19,6 +19,8 @@ from apps.orders.models import (
     OrderPaymentMethod,
     OrderPaymentStatus,
     ShopOrder,
+    ShopOrderReturn,
+    ShopOrderReturnStatus,
     ShopOrderStatus,
 )
 from apps.organizations.models import MembershipStatus, OrganizationMembership, OrganizationRole
@@ -452,9 +454,12 @@ def initiate_or_retry_payment(
         children = list(
             ShopOrder.objects.select_for_update()
             .filter(marketplace_order=mkt_order)
-            .select_related("shop")
+            .select_related("shop", "shop__organization")
             .order_by("id")
         )
+        for c in children:
+            if not c.shop.organization.is_active or c.shop.status != ShopStatus.ACTIVE:
+                raise ValidationError({"payment": f"Shop '{c.shop.name}' is currently inactive or suspended."})
         # D6: Live providers require verified KYC + active provider_account_id; SANDBOX_MOCK works without onboarding
         if provider_name != PaymentProviderType.SANDBOX_MOCK:
             profiles = {
@@ -559,6 +564,13 @@ def initiate_or_retry_payment(
             idempotency_key=provider_idem_key,
             notes={"marketplace_order_id": str(marketplace_order_id), "attempt": next_attempt_num},
         )
+    except NotImplementedError as exc:
+        with transaction.atomic():
+            PaymentAttempt.objects.filter(pk=attempt_id, status=PaymentAttemptStatus.INITIATING).update(
+                status=PaymentAttemptStatus.FAILED,
+                failure_reason=str(exc)[:255],
+            )
+        raise ValidationError({"provider": str(exc)})
     except Exception as exc:
         with transaction.atomic():
             PaymentAttempt.objects.filter(pk=attempt_id, status=PaymentAttemptStatus.INITIATING).update(
@@ -797,12 +809,15 @@ def verify_online_payment(buyer, marketplace_order_id, validated_data: dict, *, 
 
     # External provider fetch OUTSIDE DB locks
     expected_paise = to_paise(payment_meta["amount"])
-    snapshot = adapter.fetch_payment(
-        provider_order_id=prov_order_id,
-        provider_payment_id=prov_payment_id,
-        expected_amount_paise=expected_paise,
-        expected_currency=payment_meta["currency"],
-    )
+    try:
+        snapshot = adapter.fetch_payment(
+            provider_order_id=prov_order_id,
+            provider_payment_id=prov_payment_id,
+            expected_amount_paise=expected_paise,
+            expected_currency=payment_meta["currency"],
+        )
+    except NotImplementedError as exc:
+        raise ValidationError({"provider": str(exc)})
     if snapshot.amount_paise != expected_paise or snapshot.currency != payment_meta["currency"]:
         raise PaymentIntegrityError("Provider payment amount or currency mismatch.")
 
@@ -1193,8 +1208,28 @@ def request_online_refund(
 
         if target_so.payment_method != OrderPaymentMethod.ONLINE_PREPAID:
             raise ValidationError({"refund": "Online refunds apply only to ONLINE_PREPAID orders."})
+        returned_cap = None
         if target_so.status not in (ShopOrderStatus.CANCELLED_BY_BUYER, ShopOrderStatus.CANCELLED_BY_SELLER):
-            raise inv_services.ConflictError("Online refund requires the shop order to be cancelled first.")
+            if target_so.status not in (ShopOrderStatus.DELIVERED, ShopOrderStatus.COMPLETED):
+                raise inv_services.ConflictError(
+                    "Online refund requires the shop order to be cancelled or have a completed return first."
+                )
+            completed_returns = list(
+                ShopOrderReturn.objects.filter(
+                    shop_order=target_so,
+                    status=ShopOrderReturnStatus.COMPLETED,
+                ).prefetch_related("items__shop_order_item")
+            )
+            if not completed_returns:
+                raise inv_services.ConflictError(
+                    "Online refund requires the shop order to be cancelled or have a completed return first."
+                )
+            returned_total = sum(
+                (ri.shop_order_item.unit_price * ri.quantity)
+                for ret in completed_returns
+                for ri in ret.items.all()
+            )
+            returned_cap = returned_total.quantize(Decimal("0.01"))
 
         payment = (
             MarketplacePayment.objects.select_for_update()
@@ -1219,6 +1254,8 @@ def request_online_refund(
             raise inv_services.ConflictError("An active refund already exists for this shop order.")
 
         remaining_shop = alloc.gross_amount - alloc.refunded_amount
+        if returned_cap is not None:
+            remaining_shop = min(remaining_shop, max(Decimal("0.00"), returned_cap - alloc.refunded_amount))
         remaining_payment = payment.captured_amount - payment.refunded_amount
         refund_amt = Decimal(req_amt_str).quantize(Decimal("0.01")) if req_amt_str is not None else remaining_shop
         if refund_amt <= Decimal("0.00"):
@@ -1389,12 +1426,29 @@ def execute_approved_refund(
 
     # Step 2 (Zero DB locks held during PA HTTP!)
     adapter = get_payment_provider(provider_name)
-    prov_res = adapter.initiate_refund(
-        provider_payment_id=prov_pay_id,
-        amount_paise=amount_paise,
-        idempotency_key=provider_idem_key,
-        notes={"simulate_async": simulate_async, "simulate_fail": simulate_fail},
-    )
+    try:
+        prov_res = adapter.initiate_refund(
+            provider_payment_id=prov_pay_id,
+            amount_paise=amount_paise,
+            idempotency_key=provider_idem_key,
+            notes={"simulate_async": simulate_async, "simulate_fail": simulate_fail},
+        )
+    except NotImplementedError as exc:
+        with transaction.atomic():
+            MarketplaceRefund.objects.filter(pk=refund_id, status=MarketplaceRefundStatus.INITIATED).update(
+                status=MarketplaceRefundStatus.APPROVED,
+                executed_by=None,
+                initiated_at=None,
+            )
+        raise ValidationError({"provider": str(exc)})
+    except Exception:
+        with transaction.atomic():
+            MarketplaceRefund.objects.filter(pk=refund_id, status=MarketplaceRefundStatus.INITIATED).update(
+                status=MarketplaceRefundStatus.APPROVED,
+                executed_by=None,
+                initiated_at=None,
+            )
+        raise
 
     # Step 3 (Reconcile TX): Lock Parent -> Children -> Payment -> Refund -> finalize claim
     with transaction.atomic():
@@ -1506,6 +1560,12 @@ def process_provider_webhook(provider_name: str, *, raw_body: bytes, headers: di
             payment = MarketplacePayment.objects.select_for_update().get(pk=pay_meta["id"])
 
             if event_type == "payment.captured":
+                wh_paise = data.get("amount_paise")
+                wh_currency = data.get("currency")
+                if wh_paise is not None and int(wh_paise) != to_paise(payment.amount):
+                    raise PaymentIntegrityError("Webhook amount_paise does not match payment amount.")
+                if wh_currency is not None and str(wh_currency).upper() != str(payment.currency).upper():
+                    raise PaymentIntegrityError("Webhook currency does not match payment currency.")
                 _reconcile_payment_captured_locked(
                     mkt_order=mkt_order,
                     children=children,
@@ -1561,6 +1621,12 @@ def process_provider_webhook(provider_name: str, *, raw_body: bytes, headers: di
             # Out-of-order protection: if payment wasn't captured yet on webhook stream when refund.processed arrives,
             # reject/mark error cleanly rather than corrupting payment state; or handle monotonic refund failure
             if event_type == "refund.processed":
+                wh_paise = data.get("amount_paise")
+                wh_currency = data.get("currency")
+                if wh_paise is not None and int(wh_paise) != to_paise(refund.amount):
+                    raise PaymentIntegrityError("Webhook refund amount_paise does not match refund amount.")
+                if wh_currency is not None and str(wh_currency).upper() != str(refund.currency).upper():
+                    raise PaymentIntegrityError("Webhook refund currency does not match refund currency.")
                 if payment.status not in (
                     MarketplacePaymentStatus.CAPTURED,
                     MarketplacePaymentStatus.PARTIALLY_REFUNDED,
@@ -1649,6 +1715,10 @@ def update_seller_merchant_profile(shop_id, actor, validated_data: dict, *, raw_
             raise ValidationError({"provider_account_id": "Provider linked-account ID is required for ACTIVE KYC."})
 
         profile, _ = SellerMerchantProfile.objects.select_for_update().get_or_create(shop=shop)
+        if profile.kyc_status == SellerKYCStatus.SUSPENDED:
+            raise inv_services.ConflictError(
+                "Merchant KYC profile is suspended and requires Platform Governance review before updates."
+            )
         profile.provider = provider
         profile.provider_account_id = provider_account_id
         profile.kyc_status = kyc_status
@@ -1696,6 +1766,10 @@ def create_and_settle_sandbox_batch(shop_id, actor, validated_data: dict, *, raw
             return replay_p, replay_s
 
         shop = Shop.objects.select_for_update().get(pk=shop_id)
+        if SellerMerchantProfile.objects.filter(shop=shop, kyc_status=SellerKYCStatus.SUSPENDED).exists():
+            raise inv_services.ConflictError(
+                "Cannot settle payouts while shop merchant KYC profile is suspended."
+            )
         settled_alloc_ids = SellerSettlementItem.objects.values("shop_allocation_id")
         allocs = list(
             ShopPaymentAllocation.objects.select_for_update()

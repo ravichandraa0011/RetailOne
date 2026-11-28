@@ -654,6 +654,32 @@ def update_product(shop_id, product_id, actor, validated_data):
                             )
                         }
                     )
+
+                POSReturnItem = apps.get_model("pos", "POSReturnItem")
+                if POSReturnItem.objects.filter(
+                    variant__product=product,
+                    pos_return__status__in=["DRAFT", "INSPECTED", "APPROVED"],
+                ).exists():
+                    raise ValidationError(
+                        {
+                            "track_serial_numbers": (
+                                "Cannot enable serial tracking while open POS returns exist for this product."
+                            )
+                        }
+                    )
+
+                ShopOrderReturnItem = apps.get_model("orders", "ShopOrderReturnItem")
+                if ShopOrderReturnItem.objects.filter(
+                    variant__product=product,
+                    order_return__status__in=["REQUESTED", "INSPECTED"],
+                ).exists():
+                    raise ValidationError(
+                        {
+                            "track_serial_numbers": (
+                                "Cannot enable serial tracking while open marketplace order returns exist for this product."
+                            )
+                        }
+                    )
             product.track_serial_numbers = requested_tracked
 
         for field in ["brand", "fabric", "fit", "season"]:

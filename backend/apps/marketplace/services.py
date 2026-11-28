@@ -418,11 +418,16 @@ def public_eligible_shops_queryset(mall_slug: str | None = None):
     )
     valid_settings_shops = Shop.objects.filter(
         pk=OuterRef("pk"),
+        organization__is_active=True,
         status=ShopStatus.ACTIVE,
         is_marketplace_enabled=True,
     ).filter(has_configured_active | has_primary_fallback)
     qs = (
-        Shop.objects.filter(status=ShopStatus.ACTIVE, is_marketplace_enabled=True)
+        Shop.objects.filter(
+            organization__is_active=True,
+            status=ShopStatus.ACTIVE,
+            is_marketplace_enabled=True,
+        )
         .filter(Exists(valid_settings_shops))
         .select_related("marketplace_settings", "marketplace_settings__default_fulfillment_branch")
         .order_by("name")

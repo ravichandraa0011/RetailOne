@@ -680,7 +680,10 @@ def _resolve_pos_return_line_serials_locked(
     reserved_sale_item_serial_ids: set,
     seen_global_sale_item_serial_ids: set,
 ) -> list[POSSaleItemSerial]:
-    is_serial_tracked = sale_item.variant.product.track_serial_numbers
+    is_serial_tracked = bool(
+        sale_item.variant.product.track_serial_numbers
+        or sale_item.serial_links.exists()
+    )
     if not is_serial_tracked:
         if raw_serial_ids or raw_serial_numbers:
             raise ValidationError(
@@ -792,7 +795,9 @@ def get_sale_return_eligibility(shop, branch, sale: POSSale) -> dict:
             {
                 "sale_item_id": str(si.id),
                 "variant_id": str(si.variant_id),
-                "track_serial_numbers": si.variant.product.track_serial_numbers,
+                "track_serial_numbers": bool(
+                    si.variant.product.track_serial_numbers or bool(sold_serials)
+                ),
                 "product_code_snapshot": si.product_code_snapshot,
                 "product_name_snapshot": si.product_name_snapshot,
                 "sku_snapshot": si.sku_snapshot,
@@ -1090,6 +1095,17 @@ def update_draft_return(shop_id, branch_id, return_id, actor, validated_data, ra
         branch = branch_map[uuid.UUID(str(branch_id))]
         inv_services._assert_branch_pos_operator(caller_org_mem, caller_shop_mem, branch)
 
+        pos_return = (
+            POSReturn.objects.select_for_update(of=("self",))
+            .filter(pk=ret_uuid, shop=shop)
+            .first()
+        )
+        if pos_return is None:
+            raise ValidationError({"return_id": "POS return was not found in this shop."})
+        if pos_return.return_branch_id != branch.id:
+            raise ValidationError({"branch": "Return does not belong to this branch."})
+
+        canonical_payload["branch_id"] = str(branch.id)
         key, req_hash, replay_status, replay_payload, is_replay = _check_pos_idempotency(
             shop, POSOperationType.POS_RETURN_UPDATE, ret_uuid, key, canonical_payload
         )
@@ -1100,16 +1116,6 @@ def update_draft_return(shop_id, branch_id, return_id, actor, validated_data, ra
             raise ValidationError({"shop": "POS return updates require an ACTIVE shop."})
         if branch.status != BranchStatus.ACTIVE:
             raise ValidationError({"branch": "POS return updates require an ACTIVE branch."})
-
-        pos_return = (
-            POSReturn.objects.select_for_update(of=("self",))
-            .filter(pk=ret_uuid, shop=shop)
-            .first()
-        )
-        if pos_return is None:
-            raise ValidationError({"return_id": "POS return was not found in this shop."})
-        if pos_return.return_branch_id != branch.id:
-            raise ValidationError({"branch": "Return does not belong to this branch."})
         if pos_return.status != POSReturnStatus.DRAFT:
             raise ValidationError({"status": "Only DRAFT returns can be edited before inspection."})
 
@@ -1470,7 +1476,7 @@ def inspect_return(shop_id, branch_id, return_id, actor, validated_data, raw_hea
 
             item_serials = ret_serials_by_item.get(str(item.id), [])
             req_serial_disps = row.get("serial_dispositions")
-            if variant.product.track_serial_numbers:
+            if variant.product.track_serial_numbers or bool(item_serials):
                 if len(item_serials) != item.returned_quantity:
                     raise ValidationError(
                         {"items": f"Missing serial return links for SKU '{item.sku_snapshot}'."}

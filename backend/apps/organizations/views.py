@@ -89,10 +89,19 @@ class OrganizationDetailView(APIView):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     def delete(self, request, pk):
-        org = self.get_object(pk)
-        # Soft-deactivate organization
-        org.is_active = False
-        org.save(update_fields=['is_active'])
+        with transaction.atomic():
+            org = get_object_or_404(Organization.objects.select_for_update(), pk=pk)
+            caller_membership = OrganizationMembership.objects.select_for_update().filter(
+                organization=org,
+                user=request.user,
+                status=MembershipStatus.ACTIVE,
+                role=OrganizationRole.OWNER,
+            ).first()
+            if caller_membership is None or not org.is_active:
+                raise PermissionDenied("Active Organization Owner permissions required.")
+            # Soft-deactivate organization
+            org.is_active = False
+            org.save(update_fields=['is_active'])
         return Response(
             {"message": "Organization deactivated successfully."},
             status=status.HTTP_200_OK,
@@ -115,25 +124,40 @@ class OrganizationMemberListCreateView(APIView):
 
     def get(self, request, pk):
         org = self.get_organization(pk)
-        members = OrganizationMembership.objects.filter(
-            organization=org
-        ).exclude(status=MembershipStatus.REMOVED).select_related('user')
+        members = OrganizationMembership.objects.filter(organization=org)
+        if request.membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]:
+            members = members.exclude(status=MembershipStatus.REMOVED)
+        else:
+            members = members.filter(status=MembershipStatus.ACTIVE)
+        members = members.select_related('user')
         serializer = OrganizationMembershipSerializer(members, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     def post(self, request, pk):
         with transaction.atomic():
-            org = Organization.objects.select_for_update().get(pk=pk)
-            list(
+            org = get_object_or_404(Organization.objects.select_for_update(), pk=pk)
+            locked_memberships = list(
                 OrganizationMembership.objects.select_for_update()
                 .filter(organization=org)
                 .order_by("id")
             )
+            caller_membership = next(
+                (
+                    m
+                    for m in locked_memberships
+                    if m.user_id == request.user.id
+                    and m.status == MembershipStatus.ACTIVE
+                    and m.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                ),
+                None,
+            )
+            if caller_membership is None or not org.is_active:
+                raise PermissionDenied("Active Organization Owner or Admin permissions required.")
             serializer = AddMemberSerializer(
                 data=request.data,
                 context={
                     'organization': org,
-                    'caller_membership': request.membership,
+                    'caller_membership': caller_membership,
                 },
             )
             serializer.is_valid(raise_exception=True)
@@ -152,24 +176,42 @@ class OrganizationMemberDetailView(APIView):
     """
     permission_classes = [IsAuthenticated, IsOrganizationAdmin]
 
-    def get_membership(self, org_pk, member_pk):
-        return get_object_or_404(
-            OrganizationMembership.objects.select_for_update().select_related('organization', 'user'),
-            pk=member_pk,
-            organization_id=org_pk,
+    def _lock_org_and_caller(self, org_pk, user):
+        org = get_object_or_404(Organization.objects.select_for_update(), pk=org_pk)
+        locked_memberships = list(
+            OrganizationMembership.objects.select_for_update()
+            .select_related('organization', 'user')
+            .filter(organization=org)
+            .order_by("id")
         )
+        caller_membership = next(
+            (
+                m
+                for m in locked_memberships
+                if m.user_id == user.id
+                and m.status == MembershipStatus.ACTIVE
+                and m.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+            ),
+            None,
+        )
+        if caller_membership is None or not org.is_active:
+            raise PermissionDenied("Active Organization Owner or Admin permissions required.")
+        return org, locked_memberships, caller_membership
 
     def patch(self, request, pk, member_id):
         from apps.shops.services import validate_org_member_deactivation_locked
 
         with transaction.atomic():
-            org = Organization.objects.select_for_update().get(pk=pk)
-            membership = self.get_membership(pk, member_id)
+            org, locked_memberships, caller_membership = self._lock_org_and_caller(pk, request.user)
+            membership = next((m for m in locked_memberships if str(m.id) == str(member_id)), None)
+            if membership is None:
+                from django.http import Http404
+                raise Http404("Organization membership not found.")
             serializer = UpdateMemberSerializer(
                 membership,
                 data=request.data,
                 partial=True,
-                context={'caller_membership': request.membership},
+                context={'caller_membership': caller_membership},
             )
             serializer.is_valid(raise_exception=True)
             new_status = serializer.validated_data.get('status', membership.status)
@@ -185,16 +227,24 @@ class OrganizationMemberDetailView(APIView):
         from apps.shops.services import validate_org_member_deactivation_locked
 
         with transaction.atomic():
-            org = Organization.objects.select_for_update().get(pk=pk)
-            membership = self.get_membership(pk, member_id)
+            org, locked_memberships, caller_membership = self._lock_org_and_caller(pk, request.user)
+            membership = next((m for m in locked_memberships if str(m.id) == str(member_id)), None)
+            if membership is None:
+                from django.http import Http404
+                raise Http404("Organization membership not found.")
+
+            if membership.role == OrganizationRole.OWNER and caller_membership.role != OrganizationRole.OWNER:
+                raise PermissionDenied("Only Organization Owners can remove another Owner's membership.")
 
             # Protect last active owner from removal
             if membership.role == OrganizationRole.OWNER and membership.status == MembershipStatus.ACTIVE:
-                active_owners_count = OrganizationMembership.objects.filter(
-                    organization=membership.organization,
-                    role=OrganizationRole.OWNER,
-                    status=MembershipStatus.ACTIVE,
-                ).exclude(pk=membership.pk).count()
+                active_owners_count = sum(
+                    1
+                    for m in locked_memberships
+                    if m.pk != membership.pk
+                    and m.role == OrganizationRole.OWNER
+                    and m.status == MembershipStatus.ACTIVE
+                )
 
                 if active_owners_count == 0:
                     raise ValidationError("Cannot remove the last active Owner of the organization.")

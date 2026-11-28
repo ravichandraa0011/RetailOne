@@ -18,12 +18,20 @@ def get_active_membership(user, organization_id):
     ).select_related('organization').first()
 
 
+def _resolve_authorized_org_id(request, view):
+    path_org_id = view.kwargs.get('organization_id') or view.kwargs.get('pk')
+    header_org_id = request.headers.get('X-Organization-ID')
+    if path_org_id and header_org_id and str(path_org_id).strip().lower() != str(header_org_id).strip().lower():
+        return None
+    return path_org_id or header_org_id
+
+
 class IsOrganizationMember(permissions.BasePermission):
     """
     Permission allowing access only to active members of the organization.
     """
     def has_permission(self, request, view):
-        org_id = view.kwargs.get('organization_id') or view.kwargs.get('pk') or request.headers.get('X-Organization-ID')
+        org_id = _resolve_authorized_org_id(request, view)
         if not org_id:
             return False
 
@@ -41,7 +49,7 @@ class IsOrganizationAdmin(permissions.BasePermission):
     Permission allowing access to Organization Owners and Admins.
     """
     def has_permission(self, request, view):
-        org_id = view.kwargs.get('organization_id') or view.kwargs.get('pk') or request.headers.get('X-Organization-ID')
+        org_id = _resolve_authorized_org_id(request, view)
         if not org_id:
             return False
 
@@ -59,7 +67,7 @@ class IsOrganizationOwner(permissions.BasePermission):
     Permission allowing access only to Organization Owners.
     """
     def has_permission(self, request, view):
-        org_id = view.kwargs.get('organization_id') or view.kwargs.get('pk') or request.headers.get('X-Organization-ID')
+        org_id = _resolve_authorized_org_id(request, view)
         if not org_id:
             return False
 

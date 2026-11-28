@@ -1827,3 +1827,75 @@ class POSSerialReturnTests(TransactionTestCase):
 
         self.assertEqual(POSReturnItemSerial.objects.filter(serial_item=self.s1).count(), 1)
 
+    def test_cross_branch_draft_idempotency_isolated_and_historical_serial_return_after_untrack(self):
+        from apps.pos.models import POSReturnItemSerial
+
+        c_owner = self._client(self.owner)
+        base = f"/api/v1/shops/{self.shop.id}/pos"
+
+        draft_res = c_owner.post(
+            f"{base}/returns/",
+            {
+                "branch_id": str(self.branch_a.id),
+                "original_sale_id": str(self.sale.id),
+                "return_reason": "Branch check",
+                "items": [{"sale_item_id": str(self.sale_item.id), "quantity": 1, "serial_ids": [str(self.s1.id)]}],
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ret-br-chk-create",
+        )
+        self.assertEqual(draft_res.status_code, status.HTTP_201_CREATED)
+        ret_id = draft_res.data["id"]
+
+        branch_b = shop_services.create_branch(self.shop.id, self.owner, {"name": "Branch B", "code": "BR-B"})
+        # Valid PATCH on branch A records idempotency key; replaying exact same key against branch B rejects 400
+        patch_a = c_owner.patch(
+            f"{base}/returns/{ret_id}/",
+            {"branch_id": str(self.branch_a.id), "return_reason": "Updated branch A"},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ret-patch-branch-iso",
+        )
+        self.assertEqual(patch_a.status_code, status.HTTP_200_OK)
+        patch_b = c_owner.patch(
+            f"{base}/returns/{ret_id}/",
+            {"branch_id": str(branch_b.id), "return_reason": "Updated branch A"},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ret-patch-branch-iso",
+        )
+        self.assertEqual(patch_b.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Turn off track_serial_numbers on the product -> historical sale STILL enforces sold serial links on eligibility/return
+        self.prod.track_serial_numbers = False
+        self.prod.save(update_fields=["track_serial_numbers"])
+
+        elig = c_owner.get(f"{base}/sales/{self.sale.id}/return-eligibility/", {"branch_id": str(self.branch_a.id)})
+        self.assertEqual(elig.status_code, status.HTTP_200_OK)
+        self.assertTrue(len(elig.data["items"][0]["sold_serials"]) >= 2)
+
+        missing_ser = c_owner.post(
+            f"{base}/returns/",
+            {
+                "branch_id": str(self.branch_a.id),
+                "original_sale_id": str(self.sale.id),
+                "return_reason": "Missing historical serial",
+                "items": [{"sale_item_id": str(self.sale_item.id), "quantity": 1}],
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ret-hist-missing",
+        )
+        self.assertEqual(missing_ser.status_code, status.HTTP_400_BAD_REQUEST)
+
+        valid_hist = c_owner.post(
+            f"{base}/returns/",
+            {
+                "branch_id": str(self.branch_a.id),
+                "original_sale_id": str(self.sale.id),
+                "return_reason": "With historical serial",
+                "items": [{"sale_item_id": str(self.sale_item.id), "quantity": 1, "serial_ids": [str(self.s2.id)]}],
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ret-hist-valid",
+        )
+        self.assertEqual(valid_hist.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(POSReturnItemSerial.objects.filter(serial_item=self.s2).exists())
+

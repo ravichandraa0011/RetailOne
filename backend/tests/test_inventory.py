@@ -1660,3 +1660,44 @@ class InventoryConcurrencyTests(TransactionTestCase):
             outcomes = sorted([fd.result(), fm.result()])
         self.assertIn("rejected", outcomes)
         self.assertEqual(len([x for x in outcomes if x != "rejected"]), 1)
+
+
+class PhaseAReversalGuardTests(APITestCase):
+    def test_reverse_stock_movement_blocks_system_ledger_types(self):
+        owner = User.objects.create_user(email="inv_rev_owner@r1.test", password="Password123!")
+        org = Organization.objects.create(name="Inv Rev Org")
+        OrganizationMembership.objects.create(
+            organization=org, user=owner, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+        shop = shop_services.create_shop(org.id, owner, {"name": "Rev Shop", "code": "RVS-1"})
+        branch = shop_services.create_branch(shop.id, owner, {"name": "Main", "code": "MAIN"})
+        shop_services.activate_shop(shop.id, owner)
+        var_plain = catalog_services.create_product(
+            shop.id, owner, {"name": "Rev Block Tee", "base_price": "500.00"}
+        )
+        catalog_services.activate_product(shop.id, var_plain.id, owner)
+        sku = catalog_services.create_variant(shop.id, var_plain.id, owner, {"size": "M", "color": "Black"})
+        inv_services.record_stock_receipt(
+            shop.id,
+            branch.id,
+            owner,
+            {"items": [{"variant_id": sku.id, "quantity": 3}]},
+            raw_header_key="sys-rev-seed",
+        )
+        op = InventoryOperation.objects.filter(shop=shop).first()
+        mv = StockMovement.objects.create(
+            shop=shop,
+            branch=branch,
+            variant=sku,
+            operation=op,
+            movement_type=MovementType.SALE_DEDUCTION,
+            quantity_delta=-1,
+            before_on_hand=3,
+            after_on_hand=2,
+            reason="POS test",
+            actor=owner,
+        )
+        with self.assertRaises(DRFValidationError):
+            inv_services.reverse_stock_movement(
+                shop.id, mv.id, owner, {"reason": "Direct reversal forbidden"}, raw_header_key="sys-rev-block"
+            )

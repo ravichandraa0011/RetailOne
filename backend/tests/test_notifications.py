@@ -908,3 +908,50 @@ class NotificationEventIntegrationTests(APITestCase):
             ).status_code,
             status.HTTP_400_BAD_REQUEST,
         )
+
+
+class PhaseASuspendedOrgNotificationTests(APITestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user(email="notif_susp_owner@r1.test", password="Password123!")
+        self.org = Organization.objects.create(name="Susp Notif Org")
+        OrganizationMembership.objects.create(
+            organization=self.org, user=self.owner, role=OrganizationRole.OWNER, status=MembershipStatus.ACTIVE
+        )
+
+    def test_suspended_org_blocks_notification_creation_and_listing(self):
+        notif = notif_services.create_notification(
+            recipient=self.owner,
+            organization=self.org,
+            notification_type=NotificationType.ORDER_PLACED,
+            category=NotificationCategory.ORDER,
+            title="Shop Order Live",
+            message="Shop order placed cleanly.",
+            entity_type=NotificationEntityType.SHOP,
+            entity_id=uuid.uuid4(),
+        )
+        self.org.is_active = False
+        self.org.save(update_fields=["is_active"])
+
+        with self.assertRaises(ValidationError):
+            notif_services.create_notification(
+                recipient=self.owner,
+                organization=self.org,
+                notification_type=NotificationType.ORDER_PLACED,
+                category=NotificationCategory.ORDER,
+                title="Blocked",
+                message="Should fail.",
+                entity_type=NotificationEntityType.SHOP,
+                entity_id=uuid.uuid4(),
+            )
+
+        client = APIClient()
+        client.force_authenticate(user=self.owner)
+        res_list = client.get("/api/v1/notifications/")
+        self.assertEqual(res_list.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_list.data["count"], 0)
+        res_cnt = client.get("/api/v1/notifications/unread-count/")
+        self.assertEqual(res_cnt.data["unread_count"], 0)
+        self.assertEqual(
+            client.post(f"/api/v1/notifications/{notif.id}/mark-read/").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )

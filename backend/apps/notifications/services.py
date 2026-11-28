@@ -222,8 +222,8 @@ def _validate_organization_arg(organization) -> Organization | None:
         return None
     if not isinstance(organization, Organization) or organization.pk is None:
         raise ValidationError({"organization": "Invalid organization instance."})
-    if not Organization.objects.filter(pk=organization.pk).exists():
-        raise ValidationError({"organization": "Target organization does not exist."})
+    if not Organization.objects.filter(pk=organization.pk, is_active=True).exists():
+        raise ValidationError({"organization": "Target organization does not exist or is inactive."})
     return organization
 
 
@@ -235,6 +235,7 @@ def _validate_single_recipient(recipient, *, organization: Organization | None =
     if organization is not None:
         has_membership = OrganizationMembership.objects.filter(
             organization=organization,
+            organization__is_active=True,
             user=recipient,
             status=MembershipStatus.ACTIVE,
         ).exists()
@@ -365,6 +366,7 @@ def create_notifications_for_users(
         org_member_user_ids = set(
             OrganizationMembership.objects.filter(
                 organization=org_obj,
+                organization__is_active=True,
                 user_id__in=seen_ids,
                 status=MembershipStatus.ACTIVE,
             ).values_list("user_id", flat=True)
@@ -419,6 +421,7 @@ def _accessible_notifications_qs(user: User, *, organization_id=None):
     active_org_ids = OrganizationMembership.objects.filter(
         user=user,
         status=MembershipStatus.ACTIVE,
+        organization__is_active=True,
     ).values_list("organization_id", flat=True)
 
     qs = Notification.objects.filter(recipient=user).filter(
@@ -430,6 +433,7 @@ def _accessible_notifications_qs(user: User, *, organization_id=None):
             user=user,
             organization_id=organization_id,
             status=MembershipStatus.ACTIVE,
+            organization__is_active=True,
         ).exists()
         if not has_org_access:
             raise PermissionDenied("You do not have active access to this organization's notifications.")

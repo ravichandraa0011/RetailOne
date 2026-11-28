@@ -2,10 +2,12 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.middleware.csrf import get_token, rotate_token
 from rest_framework import status
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenRefreshView
 from .cookies import clear_refresh_cookie, enforce_csrf, set_refresh_cookie
 from .serializers import (
@@ -106,7 +108,7 @@ class CookieTokenRefreshView(TokenRefreshView):
         serializer = self.get_serializer(data={"refresh": raw_refresh})
         try:
             serializer.is_valid(raise_exception=True)
-        except (TokenError, User.DoesNotExist):
+        except (TokenError, User.DoesNotExist, AuthenticationFailed):
             response = Response(
                 {
                     "detail": "Token is invalid or expired.",
@@ -162,7 +164,20 @@ class PasswordChangeView(APIView):
         serializer.is_valid(raise_exception=True)
         request.user.set_password(serializer.validated_data['new_password'])
         request.user.save(update_fields=['password'])
-        return Response({"message": "Password changed successfully."}, status=status.HTTP_200_OK)
+
+        raw_refresh = request.COOKIES.get(settings.AUTH_REFRESH_COOKIE_NAME)
+        if raw_refresh:
+            try:
+                token = RefreshToken(raw_refresh)
+                if str(token.get('user_id', '')) == str(request.user.id):
+                    token.blacklist()
+            except TokenError:
+                pass
+
+        response = Response({"message": "Password changed successfully."}, status=status.HTTP_200_OK)
+        if raw_refresh:
+            clear_refresh_cookie(response)
+        return response
 
 
 class LogoutView(APIView):

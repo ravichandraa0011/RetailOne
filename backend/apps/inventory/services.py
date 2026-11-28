@@ -1879,6 +1879,9 @@ def reverse_stock_movement(shop_id, movement_id, actor, validated_data, raw_head
             MovementType.TRANSFER_IN,
             MovementType.REVERSAL_IN,
             MovementType.REVERSAL_OUT,
+            MovementType.SALE_DEDUCTION,
+            MovementType.CUSTOMER_RETURN,
+            MovementType.ONLINE_ORDER_OUT,
         ):
             raise ValidationError(
                 {"movement_id": f"Movements of type '{mov_row['movement_type']}' cannot be reversed directly."}
