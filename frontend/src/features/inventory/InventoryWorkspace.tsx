@@ -1179,8 +1179,31 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
                             <button
                               type="button"
                               disabled={isSubmitting}
-                              onClick={() => handleTransferAction(trf.id, 'dispatch')}
-                              className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700"
+                              onClick={() => {
+                                if (hasSerializedLine) {
+                                  const missingLine = trf.items.find(
+                                    (it) =>
+                                      it.track_serial_numbers &&
+                                      (it.serial_numbers || []).length !== it.quantity
+                                  );
+                                  if (missingLine) {
+                                    const init: Record<string, string> = {};
+                                    trf.items.forEach((it) => {
+                                      if (it.track_serial_numbers) {
+                                        init[it.variant] = (it.serial_numbers || []).join(', ');
+                                      }
+                                    });
+                                    setDispatchSerialTextByVariant(init);
+                                    setDispatchingTransferId(trf.id);
+                                    setError(
+                                      `Serialized item ${missingLine.sku} requires ${missingLine.quantity} serial number(s) before dispatch.`
+                                    );
+                                    return;
+                                  }
+                                }
+                                handleTransferAction(trf.id, 'dispatch');
+                              }}
+                              className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50"
                             >
                               <Truck className="w-3.5 h-3.5" />
                               <span>Dispatch</span>
@@ -1266,7 +1289,7 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
                     {trf.status === 'DRAFT' && isPickingDispatch && (
                       <div className="border-t border-gray-100 pt-3 bg-indigo-50/40 rounded-lg p-3 space-y-2">
                         <div className="text-xs font-medium text-indigo-900">
-                          Specify dispatch serial numbers per serialized line (leave blank to auto-pick IN_STOCK serials):
+                          Specify exact IN_STOCK serial numbers for each serialized item before dispatching:
                         </div>
                         {trf.items
                           .filter((it) => it.track_serial_numbers)
@@ -1294,13 +1317,18 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
                             type="button"
                             disabled={isSubmitting}
                             onClick={async () => {
-                              const itemsPayload = trf.items
-                                .filter((it) => it.track_serial_numbers)
-                                .map((it) => {
-                                  const snums = parseSerialInput(dispatchSerialTextByVariant[it.variant] || '');
-                                  return snums.length > 0 ? { variant_id: it.variant, serial_numbers: snums } : null;
-                                })
-                                .filter(Boolean);
+                              const itemsPayload: { variant_id: string; serial_numbers: string[] }[] = [];
+                              for (const it of trf.items) {
+                                if (!it.track_serial_numbers) continue;
+                                const snums = parseSerialInput(dispatchSerialTextByVariant[it.variant] || '');
+                                if (snums.length !== it.quantity) {
+                                  setError(
+                                    `Enter exactly ${it.quantity} IN_STOCK serial number(s) for ${it.sku} (got ${snums.length}).`
+                                  );
+                                  return;
+                                }
+                                itemsPayload.push({ variant_id: it.variant, serial_numbers: snums });
+                              }
                               await handleTransferAction(
                                 trf.id,
                                 'dispatch',
@@ -1308,7 +1336,7 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
                               );
                               setDispatchingTransferId(null);
                             }}
-                            className="px-3 py-1 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700"
+                            className="px-3 py-1 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50"
                           >
                             Confirm Dispatch
                           </button>
@@ -1376,9 +1404,15 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
                   {movements.map((mv) => {
                     const eligibleForReversal =
                       !mv.reversal_movement_id &&
-                      !['TRANSFER_OUT', 'TRANSFER_IN', 'REVERSAL_IN', 'REVERSAL_OUT'].includes(
-                        mv.movement_type
-                      );
+                      ![
+                        'TRANSFER_OUT',
+                        'TRANSFER_IN',
+                        'REVERSAL_IN',
+                        'REVERSAL_OUT',
+                        'SALE_DEDUCTION',
+                        'CUSTOMER_RETURN',
+                        'ONLINE_ORDER_OUT',
+                      ].includes(mv.movement_type);
                     return (
                       <tr key={mv.id}>
                         <td className="px-3 py-2 text-gray-500 whitespace-nowrap">

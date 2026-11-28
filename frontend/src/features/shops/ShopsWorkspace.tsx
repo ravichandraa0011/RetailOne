@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import {
   Store,
   GitBranch,
@@ -101,6 +101,9 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
   const [transferTargetId, setTransferTargetId] = useState('');
 
   const orgId = activeOrganization?.organization_id;
+  const shopsReqSeq = useRef(0);
+  const detailsReqSeq = useRef(0);
+  const staffReqSeq = useRef(0);
 
   const extractErr = (err: any, fallback: string): string => {
     const data = err?.response?.data;
@@ -117,23 +120,27 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
 
   const loadShops = useCallback(async () => {
     if (!orgId) return;
+    const seq = ++shopsReqSeq.current;
     setIsLoadingShops(true);
     try {
       const [shopsRes, membersRes] = await Promise.all([
         apiClient.get<Shop[]>(`/api/v1/organizations/${orgId}/shops/`),
         apiClient.get<OrganizationMember[]>(`/api/v1/organizations/${orgId}/members/`),
       ]);
+      if (seq !== shopsReqSeq.current) return;
       setShops(shopsRes.data);
       setOrgMembers(membersRes.data.filter((m) => m.status === 'ACTIVE'));
       setShopsLoadedOrgId(orgId);
     } catch (err: any) {
+      if (seq !== shopsReqSeq.current) return;
       setError(extractErr(err, 'Failed to load organization shops.'));
     } finally {
-      setIsLoadingShops(false);
+      if (seq === shopsReqSeq.current) setIsLoadingShops(false);
     }
   }, [orgId, setShops]);
 
   const loadShopDetails = useCallback(async () => {
+    const seq = ++detailsReqSeq.current;
     if (!activeShop) {
       setBranches([]);
       setShopMembers([]);
@@ -145,16 +152,19 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
         apiClient.get<Branch[]>(`/api/v1/shops/${activeShop.id}/branches/`),
         apiClient.get<ShopMembership[]>(`/api/v1/shops/${activeShop.id}/members/`),
       ]);
+      if (seq !== detailsReqSeq.current) return;
       setBranches(branchesRes.data);
       setShopMembers(membersRes.data);
     } catch (err: any) {
+      if (seq !== detailsReqSeq.current) return;
       setError(extractErr(err, 'Failed to load shop details.'));
     } finally {
-      setIsLoadingDetails(false);
+      if (seq === detailsReqSeq.current) setIsLoadingDetails(false);
     }
   }, [activeShop, setBranches]);
 
   const loadBranchStaff = useCallback(async () => {
+    const seq = ++staffReqSeq.current;
     if (!activeShop || !activeBranch) {
       setBranchStaff([]);
       return;
@@ -163,19 +173,29 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
       const res = await apiClient.get<BranchAssignment[]>(
         `/api/v1/shops/${activeShop.id}/branches/${activeBranch.id}/staff/`
       );
+      if (seq !== staffReqSeq.current) return;
       setBranchStaff(res.data);
-    } catch {
+    } catch (err: any) {
+      if (seq !== staffReqSeq.current) return;
       setBranchStaff([]);
+      setError(extractErr(err, 'Failed to load branch staff assignments.'));
     }
   }, [activeShop, activeBranch]);
 
   useEffect(() => {
     setError(null);
     setNotice(null);
+    setOwnerMemId('');
+    setAssignOrgMemId('');
+    setAssignShopMemId('');
+    setTransferTargetId('');
     loadShops();
   }, [loadShops]);
 
   useEffect(() => {
+    setAssignOrgMemId('');
+    setAssignShopMemId('');
+    setTransferTargetId('');
     loadShopDetails();
   }, [loadShopDetails]);
 
@@ -954,7 +974,7 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
                 (activeShop.status === 'ACTIVE' &&
                   shopMembers.some(
                     (m) =>
-                      m.email === user?.email &&
+                      m.user_id === user?.id &&
                       m.status === 'ACTIVE' &&
                       m.role === 'SHOP_STAFF'
                   ))
@@ -994,7 +1014,7 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
             />
           )}
 
-          {activeTab === 'customers' && (
+            {activeTab === 'customers' && (
             <CustomersWorkspace
               shop={activeShop}
               branches={branches}
@@ -1037,7 +1057,9 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
           {activeTab === 'payments' && (
             <SellerPaymentsWorkspace
               shop={activeShop}
-              canManageShop={Boolean(isShopWideManager || isOwnerTier)}
+              canManageShop={Boolean(
+                activeShop.status === 'ACTIVE' && (isShopWideManager || isOwnerTier)
+              )}
             />
           )}
 
@@ -1045,7 +1067,9 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
             <ShopMallLeasesPanel
               shop={activeShop}
               branches={branches}
-              canManageLeases={Boolean(isShopWideManager || isOwnerTier)}
+              canManageLeases={Boolean(
+                activeShop.status === 'ACTIVE' && (isShopWideManager || isOwnerTier)
+              )}
             />
           )}
 

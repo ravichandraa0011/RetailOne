@@ -9,6 +9,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { apiClient } from '../../services/api';
+import { PaginationBar } from '../../components/PaginationBar';
 import { Shop } from '../shops/types';
 import {
   LedgerEntry,
@@ -52,9 +53,17 @@ export const SellerPaymentsWorkspace: React.FC<SellerPaymentsWorkspaceProps> = (
 }) => {
   const [profile, setProfile] = useState<SellerMerchantProfile | null>(null);
   const [allocations, setAllocations] = useState<ShopPaymentAllocation[]>([]);
+  const [allocsPage, setAllocsPage] = useState(1);
+  const [allocsCount, setAllocsCount] = useState(0);
   const [refunds, setRefunds] = useState<MarketplaceRefund[]>([]);
+  const [refundsPage, setRefundsPage] = useState(1);
+  const [refundsCount, setRefundsCount] = useState(0);
   const [settlements, setSettlements] = useState<SellerSettlement[]>([]);
+  const [settlementsPage, setSettlementsPage] = useState(1);
+  const [settlementsCount, setSettlementsCount] = useState(0);
   const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>([]);
+  const [ledgerPage, setLedgerPage] = useState(1);
+  const [ledgerCount, setLedgerCount] = useState(0);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -75,11 +84,18 @@ export const SellerPaymentsWorkspace: React.FC<SellerPaymentsWorkspaceProps> = (
       const [profRes, allocRes, refRes, stlRes, ledRes] = await Promise.all([
         apiClient.get<SellerMerchantProfile>(`/api/v1/shops/${shop.id}/payments/onboarding/`),
         apiClient.get<PaginatedResponse<ShopPaymentAllocation>>(
-          `/api/v1/shops/${shop.id}/payments/allocations/`
+          `/api/v1/shops/${shop.id}/payments/allocations/`,
+          { params: { page: allocsPage } }
         ),
-        apiClient.get<PaginatedResponse<MarketplaceRefund>>(`/api/v1/shops/${shop.id}/refunds/`),
-        apiClient.get<PaginatedResponse<SellerSettlement>>(`/api/v1/shops/${shop.id}/settlements/`),
-        apiClient.get<PaginatedResponse<LedgerEntry>>(`/api/v1/shops/${shop.id}/ledger/`),
+        apiClient.get<PaginatedResponse<MarketplaceRefund>>(`/api/v1/shops/${shop.id}/refunds/`, {
+          params: { page: refundsPage },
+        }),
+        apiClient.get<PaginatedResponse<SellerSettlement>>(`/api/v1/shops/${shop.id}/settlements/`, {
+          params: { page: settlementsPage },
+        }),
+        apiClient.get<PaginatedResponse<LedgerEntry>>(`/api/v1/shops/${shop.id}/ledger/`, {
+          params: { page: ledgerPage },
+        }),
       ]);
       const p = profRes.data;
       setProfile(p);
@@ -90,14 +106,25 @@ export const SellerPaymentsWorkspace: React.FC<SellerPaymentsWorkspaceProps> = (
       setSettlementsEnabled(p.settlements_enabled);
 
       setAllocations(allocRes.data.results || []);
+      setAllocsCount(allocRes.data.count || 0);
       setRefunds(refRes.data.results || []);
+      setRefundsCount(refRes.data.count || 0);
       setSettlements(stlRes.data.results || []);
+      setSettlementsCount(stlRes.data.count || 0);
       setLedgerEntries(ledRes.data.results || []);
+      setLedgerCount(ledRes.data.count || 0);
     } catch (err) {
       setError(extractErr(err, 'Failed to load shop payments & settlement data.'));
     } finally {
       setLoading(false);
     }
+  }, [shop.id, allocsPage, refundsPage, settlementsPage, ledgerPage]);
+
+  useEffect(() => {
+    setAllocsPage(1);
+    setRefundsPage(1);
+    setSettlementsPage(1);
+    setLedgerPage(1);
   }, [shop.id]);
 
   useEffect(() => {
@@ -106,6 +133,7 @@ export const SellerPaymentsWorkspace: React.FC<SellerPaymentsWorkspaceProps> = (
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -396,6 +424,13 @@ export const SellerPaymentsWorkspace: React.FC<SellerPaymentsWorkspaceProps> = (
             </table>
           </div>
         )}
+        <PaginationBar
+          page={refundsPage}
+          count={refundsCount}
+          onPageChange={setRefundsPage}
+          disabled={loading}
+          label="refunds"
+        />
       </div>
 
       {/* Payment Allocations & Sandbox Settlements */}
@@ -432,6 +467,13 @@ export const SellerPaymentsWorkspace: React.FC<SellerPaymentsWorkspaceProps> = (
               </table>
             </div>
           )}
+          <PaginationBar
+            page={allocsPage}
+            count={allocsCount}
+            onPageChange={setAllocsPage}
+            disabled={loading}
+            label="allocations"
+          />
         </div>
 
         <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-3">
@@ -487,6 +529,13 @@ export const SellerPaymentsWorkspace: React.FC<SellerPaymentsWorkspaceProps> = (
               </table>
             </div>
           )}
+          <PaginationBar
+            page={settlementsPage}
+            count={settlementsCount}
+            onPageChange={setSettlementsPage}
+            disabled={loading}
+            label="settlements"
+          />
         </div>
       </div>
 
@@ -521,6 +570,13 @@ export const SellerPaymentsWorkspace: React.FC<SellerPaymentsWorkspaceProps> = (
             </table>
           </div>
         )}
+        <PaginationBar
+          page={ledgerPage}
+          count={ledgerCount}
+          onPageChange={setLedgerPage}
+          disabled={loading}
+          label="entries"
+        />
       </div>
 
       {loading && (

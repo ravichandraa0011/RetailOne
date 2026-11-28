@@ -38,7 +38,12 @@ export const RegisterForm: React.FC<RegisterFormProps> = ({ onSuccess, onToggleL
       onSuccess();
     } catch (err: any) {
       const data = err.response?.data;
-      const message = data?.email?.[0] || data?.password?.[0] || data?.non_field_errors?.[0] || 'Registration failed.';
+      const firstKey = data && typeof data === 'object' ? Object.keys(data)[0] : undefined;
+      const firstVal = firstKey ? data[firstKey] : undefined;
+      const message =
+        data?.detail ||
+        (Array.isArray(firstVal) ? firstVal[0] : typeof firstVal === 'string' ? firstVal : null) ||
+        'Registration failed.';
       setError(message);
     } finally {
       setLoading(false);
@@ -53,7 +58,7 @@ export const RegisterForm: React.FC<RegisterFormProps> = ({ onSuccess, onToggleL
       </div>
 
       {error && (
-        <div className="mb-4 p-3 bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg">
+        <div role="alert" className="mb-4 p-3 bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg">
           {error}
         </div>
       )}

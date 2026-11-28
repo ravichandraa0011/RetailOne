@@ -149,3 +149,16 @@ apiClient.interceptors.response.use(
     return Promise.reject(error);
   }
 );
+
+export const bootstrapAuthSession = async (): Promise<boolean> => {
+  try {
+    const newAccess = await refreshAccessToken();
+    const meRes = await apiClient.get('/api/v1/auth/me/', {
+      headers: { Authorization: `Bearer ${newAccess}` },
+    });
+    useAuthStore.getState().setAuth(meRes.data, newAccess, useAuthStore.getState().csrfToken);
+    return true;
+  } catch {
+    return false;
+  }
+};

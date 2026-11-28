@@ -11,6 +11,7 @@ import {
   Tag,
 } from 'lucide-react';
 import { apiClient } from '../../services/api';
+import { PaginationBar } from '../../components/PaginationBar';
 import { Branch, Shop } from '../shops/types';
 import {
   MarketplaceListing,
@@ -63,6 +64,8 @@ export const SellerMarketplaceWorkspace: React.FC<SellerMarketplaceWorkspaceProp
 }) => {
   const [settings, setSettings] = useState<ShopMarketplaceSettings | null>(null);
   const [listings, setListings] = useState<MarketplaceListing[]>([]);
+  const [listingsPage, setListingsPage] = useState(1);
+  const [listingsCount, setListingsCount] = useState(0);
   const [catalogProducts, setCatalogProducts] = useState<CatalogProductLite[]>([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -98,7 +101,9 @@ export const SellerMarketplaceWorkspace: React.FC<SellerMarketplaceWorkspaceProp
     try {
       const [settingsRes, listingsRes, prodRes] = await Promise.all([
         apiClient.get<ShopMarketplaceSettings>(`/api/v1/shops/${shop.id}/marketplace/settings/`),
-        apiClient.get<PaginatedResponse<MarketplaceListing>>(`/api/v1/shops/${shop.id}/marketplace/listings/`),
+        apiClient.get<PaginatedResponse<MarketplaceListing>>(`/api/v1/shops/${shop.id}/marketplace/listings/`, {
+          params: { page: listingsPage },
+        }),
         apiClient.get<CatalogProductLite[] | PaginatedResponse<CatalogProductLite>>(
           `/api/v1/shops/${shop.id}/products/`
         ),
@@ -115,6 +120,7 @@ export const SellerMarketplaceWorkspace: React.FC<SellerMarketplaceWorkspaceProp
 
       const lstRows = listingsRes.data.results || [];
       setListings(lstRows);
+      setListingsCount(listingsRes.data.count || 0);
 
       const rawProds = Array.isArray(prodRes.data) ? prodRes.data : prodRes.data.results || [];
       setCatalogProducts(rawProds.filter((p) => p.status !== 'ARCHIVED'));
@@ -123,6 +129,10 @@ export const SellerMarketplaceWorkspace: React.FC<SellerMarketplaceWorkspaceProp
     } finally {
       setLoading(false);
     }
+  }, [shop.id, listingsPage]);
+
+  useEffect(() => {
+    setListingsPage(1);
   }, [shop.id]);
 
   useEffect(() => {
@@ -408,7 +418,7 @@ export const SellerMarketplaceWorkspace: React.FC<SellerMarketplaceWorkspaceProp
         {settings && (
           <div className="text-[11px] text-gray-500">
             Active Branch Snapshot: {settings.default_fulfillment_branch_name || 'None'} (
-            {settings.default_fulfillment_branch_code || '—'}) · Payment Mode: Unpaid Offline Settlement (Phase 9)
+            {settings.default_fulfillment_branch_code || '—'}) · Supports Offline Settlement &amp; Sandbox Online Payment
           </div>
         )}
       </div>
@@ -624,6 +634,13 @@ export const SellerMarketplaceWorkspace: React.FC<SellerMarketplaceWorkspaceProp
               )}
             </div>
           ))}
+          <PaginationBar
+            page={listingsPage}
+            count={listingsCount}
+            onPageChange={setListingsPage}
+            disabled={loading}
+            label="listings"
+          />
         </div>
       )}
     </div>

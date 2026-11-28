@@ -21,6 +21,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiClient } from '../../services/api';
+import { PaginationBar } from '../../components/PaginationBar';
 import { CustomerSummary } from '../customers/types';
 import { Branch, Shop } from '../shops/types';
 import { CodePreviewModal, CodePreviewTarget } from '../catalog/CodePreviewModal';
@@ -181,6 +182,8 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
 
   // History & Receipt modal state
   const [sales, setSales] = useState<POSSale[]>([]);
+  const [salesPage, setSalesPage] = useState(1);
+  const [salesCount, setSalesCount] = useState(0);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyStatusFilter, setHistoryStatusFilter] = useState('');
   const [historySearch, setHistorySearch] = useState('');
@@ -273,7 +276,10 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
     setError(null);
     setNotice(null);
     try {
-      const isQr = raw.toLowerCase().startsWith('http') || raw.toUpperCase().startsWith('RETAILONE');
+      const isQr =
+        raw.toLowerCase().startsWith('http') ||
+        raw.toUpperCase().startsWith('RETAILONE') ||
+        raw.startsWith('/api/');
       const res = await apiClient.get<
         PaginatedResponse<{
           id: string;
@@ -298,6 +304,70 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
         setError(`No serial or SKU matching '${raw}' was found at branch ${currentBranch.code}.`);
         return;
       }
+
+      if (rows.length > 1) {
+        const inStockRows = rows.filter((r) => r.status === 'IN_STOCK');
+        if (inStockRows.length === 0) {
+          setError(
+            `All ${rows.length} serials matching '${raw}' at ${currentBranch.code} are unavailable for sale.`
+          );
+          return;
+        }
+        const first = inStockRows[0];
+        const availSummaries: POSSerialSummary[] = inStockRows.map((r) => ({
+          id: r.id,
+          serial_number: r.serial_number,
+          notes: r.notes,
+          status: r.status,
+          branch_id: r.branch_id,
+        }));
+        const autoSelected = availSummaries.length === 1 ? [availSummaries[0]] : [];
+        setCart((prev) => {
+          const existing = prev.find((c) => c.variant_id === first.variant_id);
+          if (existing) {
+            return prev.map((c) =>
+              c.variant_id === first.variant_id
+                ? {
+                    ...c,
+                    available: Math.max(c.available, availSummaries.length),
+                    track_serial_numbers: true,
+                    available_serials: availSummaries,
+                    selected_serials:
+                      autoSelected.length === 1 && !c.selected_serials.some((s) => s.id === autoSelected[0].id)
+                        ? [...c.selected_serials, autoSelected[0]]
+                        : c.selected_serials,
+                  }
+                : c
+            );
+          }
+          return [
+            ...prev,
+            {
+              variant_id: first.variant_id,
+              product_name: first.product_name,
+              product_code: first.product_code,
+              sku: first.sku,
+              internal_barcode: '',
+              size: first.size,
+              color: first.color,
+              unit_price: first.unit_price || '0.00',
+              available: availSummaries.length,
+              quantity: 1,
+              track_serial_numbers: true,
+              selected_serials: autoSelected,
+              available_serials: availSummaries,
+            },
+          ];
+        });
+        setSerialScanInput('');
+        setNotice(
+          availSummaries.length === 1
+            ? `Scanned & added serial ${availSummaries[0].serial_number} (${first.sku}).`
+            : `Found ${availSummaries.length} IN_STOCK serials for ${first.sku}; pick serial(s) in the cart.`
+        );
+        return;
+      }
+
       const match = rows[0];
       if (match.status !== 'IN_STOCK') {
         setError(
@@ -361,7 +431,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
   const loadSales = useCallback(async () => {
     setHistoryLoading(true);
     try {
-      const params: Record<string, string> = {};
+      const params: Record<string, string | number> = { page: salesPage };
       if (historyStatusFilter) params.status = historyStatusFilter;
       if (historySearch.trim()) params.search = historySearch.trim();
       if (onlyRecovery) params.reconciliation_required = 'true';
@@ -370,11 +440,16 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
         { params }
       );
       setSales(res.data.results || []);
+      setSalesCount(res.data.count || 0);
     } catch (err) {
       setError(extractErr(err, 'Failed to load POS sales history.'));
     } finally {
       setHistoryLoading(false);
     }
+  }, [shop.id, historyStatusFilter, historySearch, onlyRecovery, salesPage]);
+
+  useEffect(() => {
+    setSalesPage(1);
   }, [shop.id, historyStatusFilter, historySearch, onlyRecovery]);
 
   useEffect(() => {
@@ -653,7 +728,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
   };
 
   const handleSaveOrUpdateDraft = async (): Promise<POSSale | null> => {
-    if (!currentBranch || cart.length === 0) return null;
+    if (!currentBranch || cart.length === 0 || isBusy) return null;
     setError(null);
     const itemsPayload = hasConfirmedPaymentOnDraft ? undefined : buildValidatedCartItemsPayload();
     if (!hasConfirmedPaymentOnDraft && !itemsPayload) return null;
@@ -789,6 +864,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
   };
 
   const handleConfirmPendingPayment = async (saleId: string, paymentId: string) => {
+    if (!activeDraft || isBusy) return;
     setError(null);
     setIsBusy(true);
     try {
@@ -813,6 +889,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
   };
 
   const handleFailPendingPayment = async (saleId: string, paymentId: string) => {
+    if (!activeDraft || isBusy) return;
     setError(null);
     setIsBusy(true);
     try {
@@ -832,6 +909,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
   };
 
   const handleCompleteDraftSale = async (saleId: string) => {
+    if (isBusy) return;
     setError(null);
     setNotice(null);
     setIsBusy(true);
@@ -862,6 +940,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
   };
 
   const handleCancelDraftSale = async (saleId: string) => {
+    if (isBusy) return;
     setError(null);
     setIsBusy(true);
     try {
@@ -881,6 +960,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
   };
 
   const handleOpenReceipt = async (saleId: string) => {
+    if (isBusy) return;
     setError(null);
     setIsBusy(true);
     try {
@@ -1850,11 +1930,19 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
               </table>
             </div>
           )}
+          <PaginationBar
+            page={salesPage}
+            count={salesCount}
+            onPageChange={setSalesPage}
+            disabled={historyLoading}
+            label="sales"
+          />
         </div>
       )}
 
       {subTab === 'returns' && (
         <POSReturnsPanel
+          key={shop.id}
           shop={shop}
           currentBranch={currentBranch}
           completedSales={sales}
@@ -1872,7 +1960,12 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
 
       {/* Printable Sales Receipt Modal */}
       {receiptModal && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+        <div
+          className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={receiptModal.document_title}
+        >
           <div className="bg-white rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-start justify-between border-b border-gray-200 pb-3">
               <div>

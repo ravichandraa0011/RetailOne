@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { apiClient, logoutSession } from './services/api';
+import { apiClient, bootstrapAuthSession, logoutSession } from './services/api';
 import { User } from './features/auth/types';
 import { useAuthStore } from './features/auth/useAuthStore';
 import { LoginForm } from './features/auth/LoginForm';
@@ -39,6 +39,8 @@ export const App: React.FC = () => {
   const resetCart = useCartStore((s) => s.reset);
   const resetNotifications = useNotificationStore((s) => s.reset);
   const [isRegister, setIsRegister] = useState(false);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [hydratingAuth, setHydratingAuth] = useState(true);
   const [mode, setMode] = useState<AppMode>(() => resolveModeFromPathname(window.location.pathname));
   const [showAuthPrompt, setShowAuthPrompt] = useState(false);
   const [saasNavIntent, setSaasNavIntent] = useState<SaasNavIntent | null>(null);
@@ -53,11 +55,18 @@ export const App: React.FC = () => {
   const isPlatformOperator = Boolean(isAuthenticated && user?.is_platform_operator && user?.platform_role);
 
   useEffect(() => {
+    let active = true;
+    bootstrapAuthSession().finally(() => {
+      if (active) setHydratingAuth(false);
+    });
     const handlePopState = () => {
       setMode(resolveModeFromPathname(window.location.pathname));
     };
     window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
+    return () => {
+      active = false;
+      window.removeEventListener('popstate', handlePopState);
+    };
   }, []);
 
   const handleSwitchMode = (next: AppMode) => {
@@ -180,6 +189,12 @@ export const App: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-2 focus:bg-brand-600 focus:text-white focus:rounded-lg focus:text-xs focus:font-semibold"
+      >
+        Skip to main content
+      </a>
       {/* Top Navigation Bar */}
       <header className="bg-white border-b border-gray-200 px-6 py-3 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center space-x-3">
@@ -192,9 +207,10 @@ export const App: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center space-x-2">
+        <nav aria-label="Primary navigation" className="flex items-center space-x-2">
           <button
             type="button"
+            aria-current={mode === 'marketplace' ? 'page' : undefined}
             onClick={() => handleSwitchMode('marketplace')}
             className={`inline-flex items-center px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
               mode === 'marketplace'
@@ -207,6 +223,7 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
+            aria-current={mode === 'saas' ? 'page' : undefined}
             onClick={() => handleSwitchMode('saas')}
             className={`inline-flex items-center px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
               mode === 'saas'
@@ -219,6 +236,7 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
+            aria-current={mode === 'malls' ? 'page' : undefined}
             onClick={() => handleSwitchMode('malls')}
             className={`inline-flex items-center px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
               mode === 'malls'
@@ -232,6 +250,7 @@ export const App: React.FC = () => {
           {isPlatformOperator && (
             <button
               type="button"
+              aria-current={mode === 'platform' ? 'page' : undefined}
               onClick={() => handleSwitchMode('platform')}
               className={`inline-flex items-center px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
                 mode === 'platform'
@@ -243,7 +262,7 @@ export const App: React.FC = () => {
               Platform Admin
             </button>
           )}
-        </div>
+        </nav>
 
         {isAuthenticated && user ? (
           <div className="flex items-center space-x-3 sm:space-x-4">
@@ -271,6 +290,7 @@ export const App: React.FC = () => {
                 void handleLogout();
               }}
               title="Sign Out"
+              aria-label="Sign out"
               className="p-2 text-gray-500 hover:text-red-600 rounded-lg hover:bg-gray-100 transition-colors"
             >
               <LogOut className="w-4 h-4" />
@@ -288,8 +308,12 @@ export const App: React.FC = () => {
       </header>
 
       {/* Main Content Area */}
-      <main className="max-w-6xl mx-auto p-6">
-        {mode === 'marketplace' && (!showAuthPrompt || isAuthenticated) ? (
+      <main id="main-content" className="max-w-6xl mx-auto p-6">
+        {hydratingAuth && !isAuthenticated ? (
+          <div className="flex items-center justify-center py-16 text-sm text-gray-500">
+            Restoring session...
+          </div>
+        ) : mode === 'marketplace' && (!showAuthPrompt || isAuthenticated) ? (
           <MarketplaceStorefront
             onRequireAuth={() => setShowAuthPrompt(true)}
             navIntent={marketplaceNavIntent}
@@ -297,15 +321,26 @@ export const App: React.FC = () => {
           />
         ) : !isAuthenticated ? (
           <div className="flex flex-col items-center justify-center py-12">
+            {authNotice && !isRegister && (
+              <div className="w-full max-w-md mb-4 p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm rounded-lg">
+                {authNotice}
+              </div>
+            )}
             {isRegister ? (
               <RegisterForm
                 onSuccess={() => {
                   setIsRegister(false);
+                  setAuthNotice('Account created — please sign in.');
                 }}
                 onToggleLogin={() => setIsRegister(false)}
               />
             ) : (
-              <LoginForm onToggleRegister={() => setIsRegister(true)} />
+              <LoginForm
+                onToggleRegister={() => {
+                  setAuthNotice(null);
+                  setIsRegister(true);
+                }}
+              />
             )}
             {mode === 'marketplace' && (
               <button

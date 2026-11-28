@@ -219,8 +219,13 @@ export const MallWorkspace: React.FC<MallWorkspaceProps> = ({
   ]);
 
   const myMembership = members.find((m) => m.email === user?.email && m.status === 'ACTIVE');
-  const canManageMallConfig = isOrgAdminTier || myMembership?.role === 'MALL_ADMIN';
-  const canManageLeasing = canManageMallConfig || myMembership?.role === 'LEASING_MANAGER';
+  const canManageMallConfig =
+    activeMall?.status !== 'SUSPENDED' &&
+    (isOrgAdminTier || myMembership?.role === 'MALL_ADMIN');
+  const canManageLeasing =
+    activeMall?.status === 'ACTIVE' &&
+    (canManageMallConfig || myMembership?.role === 'LEASING_MANAGER');
+  const canMutateTopology = activeMall?.status === 'ACTIVE' && canManageMallConfig;
 
   const handleCreateMall = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -666,7 +671,7 @@ export const MallWorkspace: React.FC<MallWorkspaceProps> = ({
                 <h4 className="text-sm font-bold text-gray-900 flex items-center gap-1.5">
                   <Layers className="w-4 h-4 text-brand-600" /> Floors ({floors.length})
                 </h4>
-                {canManageMallConfig && (
+                {canMutateTopology && (
                   <form onSubmit={handleCreateFloor} className="grid grid-cols-4 gap-2 text-xs">
                     <input
                       type="text"
@@ -721,8 +726,8 @@ export const MallWorkspace: React.FC<MallWorkspaceProps> = ({
 
               <div className="space-y-3">
                 <h4 className="text-sm font-bold text-gray-900">Retail Units ({units.length})</h4>
-                {canManageLeasing && (
-                  <form onSubmit={handleCreateUnit} className="grid grid-cols-4 gap-2 text-xs">
+                {canMutateTopology && (
+                  <form onSubmit={handleCreateUnit} className="grid grid-cols-5 gap-2 text-xs">
                     <select
                       required
                       value={unitFloorId}
@@ -742,6 +747,13 @@ export const MallWorkspace: React.FC<MallWorkspaceProps> = ({
                       value={unitNumber}
                       onChange={(e) => setUnitNumber(e.target.value)}
                       placeholder="Unit # (G-101)"
+                      className="px-2 py-1.5 border border-gray-300 rounded"
+                    />
+                    <input
+                      type="text"
+                      value={unitZone}
+                      onChange={(e) => setUnitZone(e.target.value)}
+                      placeholder="Zone (Atrium)"
                       className="px-2 py-1.5 border border-gray-300 rounded"
                     />
                     <input

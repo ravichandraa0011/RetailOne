@@ -254,18 +254,16 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
       ]);
       setCategories(catRes.data);
       setProducts(prodRes.data);
-      if (prodRes.data.length > 0) {
-        const stillExists = prodRes.data.find((p) => p.id === selectedProductId);
-        if (!stillExists) setSelectedProductId(prodRes.data[0].id);
-      } else {
-        setSelectedProductId(null);
-      }
+      setSelectedProductId((prev) => {
+        if (prodRes.data.length === 0) return null;
+        return prodRes.data.some((p) => p.id === prev) ? prev : prodRes.data[0].id;
+      });
     } catch (err: any) {
       setError(extractErr(err, 'Failed to load shop catalog.'));
     } finally {
       setIsLoading(false);
     }
-  }, [shop.id, searchQuery, statusFilter, categoryFilter, canManageCatalog, selectedProductId]);
+  }, [shop.id, searchQuery, statusFilter, categoryFilter, canManageCatalog]);
 
   useEffect(() => {
     loadCatalog();
@@ -1549,10 +1547,10 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
                           className="px-2 py-1 text-xs border border-gray-300 rounded-lg bg-white"
                         >
                           <option value="">All Statuses</option>
+                          <option value="">All Statuses</option>
                           <option value="IN_STOCK">IN_STOCK</option>
                           <option value="RESERVED">RESERVED</option>
                           <option value="SOLD">SOLD</option>
-                          <option value="IN_TRANSIT">IN_TRANSIT</option>
                           <option value="RETURNED">RETURNED</option>
                           <option value="DAMAGED">DAMAGED</option>
                         </select>
@@ -1614,7 +1612,7 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
                                   {ser.variant_sku || '—'}
                                 </td>
                                 <td className="px-3 py-2 text-gray-600">
-                                  {ser.branch_code || (ser.status === 'IN_TRANSIT' ? 'IN TRANSIT' : '—')}
+                                  {ser.branch_code || (ser.reference_type === 'TRANSFER' ? 'IN TRANSIT' : '—')}
                                 </td>
                                 <td className="px-3 py-2">
                                   <span className="px-1.5 py-0.5 rounded text-[11px] bg-gray-100 text-gray-800 font-medium">

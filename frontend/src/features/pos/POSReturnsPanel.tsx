@@ -13,6 +13,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiClient } from '../../services/api';
+import { PaginationBar } from '../../components/PaginationBar';
 import { Branch, Shop } from '../shops/types';
 import {
   PaginatedResponse,
@@ -106,6 +107,8 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
   extractErr,
 }) => {
   const [returnsList, setReturnsList] = useState<POSReturn[]>([]);
+  const [returnsPage, setReturnsPage] = useState(1);
+  const [returnsCount, setReturnsCount] = useState(0);
   const [branchCompletedSales, setBranchCompletedSales] = useState<POSSale[]>([]);
   const [listLoading, setListLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -148,7 +151,8 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
   const loadReturns = useCallback(async () => {
     setListLoading(true);
     try {
-      const params: Record<string, string> = {};
+      const params: Record<string, string | number> = { page: returnsPage };
+      if (currentBranch) params.branch_id = currentBranch.id;
       if (searchQuery.trim()) params.search = searchQuery.trim();
       if (statusFilter) params.status = statusFilter;
       if (refundStatusFilter) params.refund_status = refundStatusFilter;
@@ -158,12 +162,27 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
         { params }
       );
       setReturnsList(res.data.results || []);
+      setReturnsCount(res.data.count || 0);
     } catch (err) {
       onError(extractErr(err, 'Failed to load POS returns.'));
     } finally {
       setListLoading(false);
     }
-  }, [shop.id, searchQuery, statusFilter, refundStatusFilter, onlyReconciliation, onError, extractErr]);
+  }, [
+    shop.id,
+    currentBranch,
+    returnsPage,
+    searchQuery,
+    statusFilter,
+    refundStatusFilter,
+    onlyReconciliation,
+    onError,
+    extractErr,
+  ]);
+
+  useEffect(() => {
+    setReturnsPage(1);
+  }, [shop.id, currentBranch?.id, searchQuery, statusFilter, refundStatusFilter, onlyReconciliation]);
 
   const loadBranchCompletedSales = useCallback(async () => {
     if (!currentBranch) {
@@ -627,6 +646,8 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
   };
 
   const handleOpenReturnReceipt = async (returnId: string) => {
+    if (isBusy) return;
+    setIsBusy(true);
     onError(null);
     try {
       const res = await apiClient.get<POSReturnReceipt>(
@@ -635,14 +656,20 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
       setReturnReceiptModal(res.data);
     } catch (err) {
       onError(extractErr(err, 'Unable to load Sales Return Receipt.'));
+    } finally {
+      setIsBusy(false);
     }
   };
 
-  const canEditInspection =
+  const canEditInspection = Boolean(
     selectedReturn &&
-    (selectedReturn.status === 'DRAFT' ||
-      selectedReturn.status === 'INSPECTED' ||
-      (selectedReturn.status === 'APPROVED' && selectedReturn.reconciliation_required));
+      (selectedReturn.status === 'DRAFT' ||
+        selectedReturn.status === 'INSPECTED' ||
+        (selectedReturn.status === 'APPROVED' && selectedReturn.reconciliation_required)) &&
+      (selectedReturn.status === 'APPROVED' && selectedReturn.reconciliation_required
+        ? isCurrentBranchManager
+        : canOperatePOS)
+  );
 
   return (
     <div className="space-y-4">
@@ -668,7 +695,7 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
               className="px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white min-w-[240px]"
             >
               <option value="">Select completed sale...</option>
-              {(branchCompletedSales.length > 0
+              {(currentBranch
                 ? branchCompletedSales
                 : completedSales.filter((s) => s.status === 'COMPLETED')
               ).map((s) => (
@@ -986,6 +1013,13 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
               ))}
             </div>
           )}
+          <PaginationBar
+            page={returnsPage}
+            count={returnsCount}
+            onPageChange={setReturnsPage}
+            disabled={listLoading}
+            label="returns"
+          />
         </div>
 
         {/* Right: Active Return Workflow Detail */}
@@ -1053,7 +1087,7 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
                     <ClipboardCheck className="w-3.5 h-3.5" />
                     Item Inspection &amp; Disposition Breakdown
                   </h5>
-                  {canEditInspection && canOperatePOS && (
+                  {canEditInspection && (canOperatePOS || isCurrentBranchManager) && (
                     <button
                       type="button"
                       disabled={isBusy}
@@ -1288,6 +1322,12 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
                 </div>
 
                 {['DRAFT', 'INSPECTED', 'APPROVED'].includes(selectedReturn.status) &&
+                  !(
+                    selectedReturn.status !== 'DRAFT' &&
+                    selectedReturn.items.some(
+                      (it) => it.track_serial_numbers && (it.serials?.length || 0) > 0
+                    )
+                  ) &&
                   (selectedReturn.status === 'DRAFT' ? canOperatePOS : isCurrentBranchManager) && (
                     <div className="flex items-center gap-1.5">
                       <input
@@ -1527,7 +1567,12 @@ export const POSReturnsPanel: React.FC<POSReturnsPanelProps> = ({
 
       {/* Printable Sales Return Receipt Modal */}
       {returnReceiptModal && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+        <div
+          className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={returnReceiptModal.document_title}
+        >
           <div className="bg-white rounded-xl max-w-md w-full p-5 space-y-4 shadow-xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-start justify-between border-b border-gray-200 pb-3">
               <div>

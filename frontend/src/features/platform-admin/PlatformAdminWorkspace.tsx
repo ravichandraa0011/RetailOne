@@ -522,7 +522,6 @@ export const PlatformAdminWorkspace: React.FC = () => {
           ? err.message
           : extractErr(err, 'Governance action failed.')
       );
-      setDialog(null);
     } finally {
       setBusy(false);
     }
@@ -1171,7 +1170,7 @@ export const PlatformAdminWorkspace: React.FC = () => {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-bold text-gray-900">SaaS Subscription Plans ({plansCount})</h3>
-              <p className="text-xs text-gray-500">Quotas use `Unlimited` (null) or integer &ge; 0 caps. No billing prices in Phase 12.</p>
+              <p className="text-xs text-gray-500">Quotas use `Unlimited` (null) or integer &ge; 0 caps. Automated SaaS billing is disabled in this release.</p>
             </div>
             {isPlatformAdmin && (
               <button
@@ -1386,7 +1385,7 @@ export const PlatformAdminWorkspace: React.FC = () => {
                   },
                 });
               }}
-              className="bg-white border border-gray-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-6 gap-3 items-end text-xs shadow-sm"
+              className="bg-white border border-gray-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-7 gap-3 items-end text-xs shadow-sm"
             >
               <div>
                 <label className="block font-semibold text-gray-700 mb-1">Organization</label>
@@ -1432,6 +1431,15 @@ export const PlatformAdminWorkspace: React.FC = () => {
                   <option value="ACTIVE">ACTIVE</option>
                   <option value="TRIALING">TRIALING</option>
                 </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">Start Date (Optional)</label>
+                <input
+                  type="date"
+                  value={assignStartDate}
+                  onChange={(e) => setAssignStartDate(e.target.value)}
+                  className="w-full px-2.5 py-1.5 border border-gray-300 rounded bg-white"
+                />
               </div>
               <div>
                 <label className="block font-semibold text-gray-700 mb-1">End Date (Optional)</label>

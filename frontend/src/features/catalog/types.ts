@@ -17,7 +17,6 @@ export type SerialStatus =
   | 'IN_STOCK'
   | 'RESERVED'
   | 'SOLD'
-  | 'IN_TRANSIT'
   | 'RETURNED'
   | 'DAMAGED';
 

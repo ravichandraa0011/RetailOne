@@ -33,6 +33,7 @@ import {
 } from './types';
 import { PublicMallDetail, PublicMallSummary } from '../mall/types';
 import { MarketplaceNavIntent } from '../notifications/types';
+import { PaginationBar } from '../../components/PaginationBar';
 import { useCartStore } from './useCartStore';
 
 interface MarketplaceStorefrontProps {
@@ -82,7 +83,11 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
   const [malls, setMalls] = useState<PublicMallSummary[]>([]);
   const [selectedMallDetail, setSelectedMallDetail] = useState<PublicMallDetail | null>(null);
   const [listings, setListings] = useState<MarketplaceListing[]>([]);
+  const [listingsPage, setListingsPage] = useState(1);
+  const [listingsCount, setListingsCount] = useState(0);
   const [orders, setOrders] = useState<MarketplaceOrder[]>([]);
+  const [ordersPage, setOrdersPage] = useState(1);
+  const [ordersCount, setOrdersCount] = useState(0);
   const [selectedListing, setSelectedListing] = useState<MarketplaceListing | null>(null);
   const [selectedVariantId, setSelectedVariantId] = useState<string>('');
   const [selectedModalImageId, setSelectedModalImageId] = useState<string>('');
@@ -131,7 +136,7 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const prodParams: Record<string, string> = {};
+      const prodParams: Record<string, string | number> = { page: listingsPage };
       if (search.trim()) prodParams.q = search.trim();
       if (selectedShopSlug) prodParams.shop_slug = selectedShopSlug;
       if (selectedMallSlug) prodParams.mall_slug = selectedMallSlug;
@@ -147,12 +152,17 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
       ]);
       setShops(shopsRes.data.results || []);
       setListings(prodRes.data.results || []);
+      setListingsCount(prodRes.data.count || 0);
       setMalls(mallsRes.data.results || []);
     } catch (err) {
       setError(extractErr(err, 'Failed to load marketplace catalog.'));
     } finally {
       setLoading(false);
     }
+  }, [search, selectedShopSlug, selectedMallSlug, inStockOnly, listingsPage]);
+
+  useEffect(() => {
+    setListingsPage(1);
   }, [search, selectedShopSlug, selectedMallSlug, inStockOnly]);
 
   const loadMallDirectoryDetail = async (mallSlug: string) => {
@@ -173,18 +183,27 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await apiClient.get<PaginatedResponse<MarketplaceOrder>>('/api/v1/marketplace/orders/');
+      const res = await apiClient.get<PaginatedResponse<MarketplaceOrder>>('/api/v1/marketplace/orders/', {
+        params: { page: ordersPage },
+      });
       setOrders(res.data.results || []);
+      setOrdersCount(res.data.count || 0);
     } catch (err) {
       setError(extractErr(err, 'Failed to load your orders.'));
     } finally {
       setLoading(false);
     }
-  }, [isAuthenticated]);
+  }, [isAuthenticated, ordersPage]);
 
   useEffect(() => {
     loadDiscovery();
   }, [loadDiscovery]);
+
+  useEffect(() => {
+    if (isAuthenticated && view === 'orders') {
+      void loadBuyerOrders();
+    }
+  }, [isAuthenticated, view, loadBuyerOrders]);
 
   useEffect(() => {
     if (isAuthenticated) {
@@ -352,6 +371,7 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
   };
 
   const handleOpenOnlinePayment = async (ord: MarketplaceOrder, retry = false) => {
+    if (busy) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -374,7 +394,7 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
   };
 
   const handleSandboxPaymentSimulate = async (outcome: 'SUCCESS' | 'FAILED') => {
-    if (!activePaymentOrder) return;
+    if (!activePaymentOrder || busy) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -399,6 +419,7 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
   };
 
   const handleCancelUnpaidPayment = async (mktOrderId: string) => {
+    if (busy) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -421,6 +442,7 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
   };
 
   const handleRequestRefund = async (mktOrderId: string, shopOrderId: string) => {
+    if (busy) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -440,6 +462,7 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
   };
 
   const handleBuyerCancelShopOrder = async (mktOrderId: string, shopOrderId?: string) => {
+    if (busy) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -602,7 +625,7 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
         <div>
           <h2 className="text-lg font-bold text-gray-900">RetailOne Marketplace</h2>
           <p className="text-xs text-gray-500">
-            Browse verified independent apparel shops · Multi-shop cart · COD & Store Pickup (Phase 9 Offline)
+            Browse verified independent apparel shops · Multi-shop cart · COD, Store Pickup &amp; Online Payment
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -789,6 +812,13 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
               ))}
             </div>
           )}
+          <PaginationBar
+            page={listingsPage}
+            count={listingsCount}
+            onPageChange={setListingsPage}
+            disabled={loading}
+            label="products"
+          />
         </div>
       )}
 
@@ -1438,12 +1468,24 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
               );
             })
           )}
+          <PaginationBar
+            page={ordersPage}
+            count={ordersCount}
+            onPageChange={setOrdersPage}
+            disabled={loading}
+            label="orders"
+          />
         </div>
       )}
 
       {/* BUYER RETURN REQUEST MODAL */}
       {returnTarget && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Order Return Request"
+        >
           <form
             onSubmit={handleSubmitBuyerReturn}
             className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl"
@@ -1594,7 +1636,12 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
 
       {/* SANDBOX ONLINE PAYMENT MODAL */}
       {activePaymentOrder && activePaymentSession && (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Payment for order ${activePaymentOrder.order_number}`}
+        >
           <div className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 shadow-xl">
             <div className="flex items-start justify-between">
               <div>
@@ -1665,7 +1712,12 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
           gallery[0] ||
           null;
         return (
-        <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={selectedListing.title}
+        >
           <div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl">
             <div className="flex items-start justify-between gap-3">
               <div>
@@ -1769,15 +1821,24 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
               </div>
             </div>
 
+            {(() => {
+              const selectedOffer =
+                selectedListing.variant_offers.find((v) => v.id === selectedVariantId) || null;
+              const maxAllowed = selectedOffer
+                ? Math.max(1, Math.min(selectedOffer.max_qty_per_order || 10, selectedOffer.available_qty || 10))
+                : 10;
+              return (
             <div className="flex items-center justify-between pt-2 border-t border-gray-100">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-semibold text-gray-700">Qty:</span>
                 <input
                   type="number"
                   min={1}
-                  max={10}
+                  max={maxAllowed}
                   value={addQty}
-                  onChange={(e) => setAddQty(Math.max(1, Number(e.target.value) || 1))}
+                  onChange={(e) =>
+                    setAddQty(Math.min(maxAllowed, Math.max(1, Number(e.target.value) || 1)))
+                  }
                   className="w-16 px-2 py-1 border border-gray-300 rounded text-sm"
                 />
               </div>
@@ -1791,6 +1852,8 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
                 {isAuthenticated ? 'Add to Cart' : 'Sign in to Purchase'}
               </button>
             </div>
+              );
+            })()}
           </div>
         </div>
         );

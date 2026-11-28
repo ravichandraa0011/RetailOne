@@ -104,6 +104,10 @@ export const MallAnalyticsDashboard: React.FC<MallAnalyticsDashboardProps> = ({ 
     setValidationError(null);
     setDraftDateFrom(from);
     setDraftDateTo(to);
+    if (from === appliedDateFrom && to === appliedDateTo) {
+      setReloadNonce((n) => n + 1);
+      return;
+    }
     setAppliedDateFrom(from);
     setAppliedDateTo(to);
   };
@@ -213,7 +217,7 @@ export const MallAnalyticsDashboard: React.FC<MallAnalyticsDashboardProps> = ({ 
         <div className="p-10 bg-gray-50 border border-gray-200 rounded-xl flex items-center justify-center text-sm text-gray-500">
           <Loader2 className="w-5 h-5 mr-2 animate-spin" /> Loading mall occupancy analytics...
         </div>
-      ) : !data ? (
+      ) : error ? null : !data ? (
         <div className="p-10 text-center bg-gray-50 border border-dashed border-gray-300 rounded-xl text-sm text-gray-500">
           No mall analytics available.
         </div>

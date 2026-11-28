@@ -37,25 +37,40 @@ export const useCartStore = create<CartState>((set) => ({
   },
 
   addItem: async (listingVariantId, quantity) => {
-    const res = await apiClient.post<MarketplaceCart>('/api/v1/marketplace/cart/items/', {
-      listing_variant_id: listingVariantId,
-      quantity,
-    });
-    set({ cart: res.data });
-    return res.data;
+    set({ isLoading: true });
+    try {
+      const res = await apiClient.post<MarketplaceCart>('/api/v1/marketplace/cart/items/', {
+        listing_variant_id: listingVariantId,
+        quantity,
+      });
+      set({ cart: res.data });
+      return res.data;
+    } finally {
+      set({ isLoading: false });
+    }
   },
 
   updateItemQuantity: async (itemId, quantity) => {
-    const res = await apiClient.patch<MarketplaceCart>(`/api/v1/marketplace/cart/items/${itemId}/`, {
-      quantity,
-    });
-    set({ cart: res.data });
-    return res.data;
+    set({ isLoading: true });
+    try {
+      const res = await apiClient.patch<MarketplaceCart>(`/api/v1/marketplace/cart/items/${itemId}/`, {
+        quantity,
+      });
+      set({ cart: res.data });
+      return res.data;
+    } finally {
+      set({ isLoading: false });
+    }
   },
 
   clearCart: async () => {
-    const res = await apiClient.delete<MarketplaceCart>('/api/v1/marketplace/cart/');
-    set({ cart: res.data });
+    set({ isLoading: true });
+    try {
+      const res = await apiClient.delete<MarketplaceCart>('/api/v1/marketplace/cart/');
+      set({ cart: res.data });
+    } finally {
+      set({ isLoading: false });
+    }
   },
 
   reset: () => {

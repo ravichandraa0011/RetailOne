@@ -109,6 +109,10 @@ export const PlatformAnalyticsDashboard: React.FC<PlatformAnalyticsDashboardProp
     setValidationError(null);
     setDraftDateFrom(from);
     setDraftDateTo(to);
+    if (from === appliedDateFrom && to === appliedDateTo) {
+      setReloadNonce((n) => n + 1);
+      return;
+    }
     setAppliedDateFrom(from);
     setAppliedDateTo(to);
   };
@@ -234,7 +238,7 @@ export const PlatformAnalyticsDashboard: React.FC<PlatformAnalyticsDashboardProp
         <div className="p-10 bg-white border border-gray-200 rounded-xl flex items-center justify-center text-sm text-gray-500">
           <Loader2 className="w-5 h-5 mr-2 animate-spin" /> Loading platform analytics...
         </div>
-      ) : !data ? (
+      ) : error ? null : !data ? (
         <div className="p-10 text-center bg-white border border-dashed border-gray-300 rounded-xl text-sm text-gray-500">
           No platform analytics available.
         </div>

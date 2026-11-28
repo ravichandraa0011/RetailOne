@@ -13,6 +13,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiClient } from '../../services/api';
+import { PaginationBar } from '../../components/PaginationBar';
 import { ItemSerialNumber } from '../catalog/types';
 import { Shop } from '../shops/types';
 import {
@@ -92,6 +93,10 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
   const [orderReturns, setOrderReturns] = useState<ShopOrderReturn[]>([]);
   const [selectedReturn, setSelectedReturn] = useState<ShopOrderReturn | null>(null);
   const [returnStatusFilter, setReturnStatusFilter] = useState('');
+  const [ordersPage, setOrdersPage] = useState(1);
+  const [ordersCount, setOrdersCount] = useState(0);
+  const [returnsPage, setReturnsPage] = useState(1);
+  const [returnsCount, setReturnsCount] = useState(0);
   const [returnSearch, setReturnSearch] = useState('');
   const [appliedReturnSearch, setAppliedReturnSearch] = useState('');
   const [returnsLoading, setReturnsLoading] = useState(false);
@@ -107,7 +112,7 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const params: Record<string, string> = {};
+      const params: Record<string, string | number> = { page: ordersPage };
       if (statusFilter) params.status = statusFilter;
       if (appliedSearch.trim()) params.search = appliedSearch.trim();
       const res = await apiClient.get<PaginatedResponse<ShopOrder>>(`/api/v1/shops/${shop.id}/orders/`, {
@@ -115,19 +120,20 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
       });
       const list = res.data.results || [];
       setOrders(list);
+      setOrdersCount(res.data.count || 0);
       setSelectedOrder((prev) => (prev ? list.find((o) => o.id === prev.id) || null : null));
     } catch (err) {
       setError(extractErr(err, 'Failed to load shop online orders.'));
     } finally {
       setLoading(false);
     }
-  }, [shop.id, statusFilter, appliedSearch]);
+  }, [shop.id, statusFilter, appliedSearch, ordersPage]);
 
   const loadOrderReturns = useCallback(async () => {
     setReturnsLoading(true);
     setError(null);
     try {
-      const params: Record<string, string> = {};
+      const params: Record<string, string | number> = { page: returnsPage };
       if (returnStatusFilter) params.status = returnStatusFilter;
       if (appliedReturnSearch.trim()) params.search = appliedReturnSearch.trim();
       const res = await apiClient.get<PaginatedResponse<ShopOrderReturn>>(
@@ -136,12 +142,21 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
       );
       const list = res.data.results || [];
       setOrderReturns(list);
+      setReturnsCount(res.data.count || 0);
       setSelectedReturn((prev) => (prev ? list.find((r) => r.id === prev.id) || null : null));
     } catch (err) {
       setError(extractErr(err, 'Failed to load marketplace order returns.'));
     } finally {
       setReturnsLoading(false);
     }
+  }, [shop.id, returnStatusFilter, appliedReturnSearch, returnsPage]);
+
+  useEffect(() => {
+    setOrdersPage(1);
+  }, [shop.id, statusFilter, appliedSearch]);
+
+  useEffect(() => {
+    setReturnsPage(1);
   }, [shop.id, returnStatusFilter, appliedReturnSearch]);
 
   useEffect(() => {
@@ -561,6 +576,13 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
                   </button>
                 ))
               )}
+              <PaginationBar
+                page={ordersPage}
+                count={ordersCount}
+                onPageChange={setOrdersPage}
+                disabled={loading}
+                label="orders"
+              />
             </div>
 
             {/* Order Detail & Actions */}
@@ -1010,6 +1032,13 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
                   </button>
                 ))
               )}
+              <PaginationBar
+                page={returnsPage}
+                count={returnsCount}
+                onPageChange={setReturnsPage}
+                disabled={returnsLoading}
+                label="returns"
+              />
             </div>
 
             {/* Return Inspection & Completion */}
