@@ -14,7 +14,7 @@ RetailOne enforces a strict business and data boundary across four core operatio
 
 2. **RetailOne Marketplace:**
    - Multi-vendor clothing marketplace for consumers.
-   - Handles customer cart checkout, split payouts, vendor orders, fulfillment, and reviews.
+   - Handles multi-shop cart checkout, split sandbox payment allocations/refunds/settlements, vendor fulfillment, and returns.
 
 3. **RetailOne Mall Ecosystem:**
    - Digital twin and operational directory for physical shopping malls and commercial retail centers.
@@ -124,27 +124,32 @@ Response:
 
 ---
 
-## 6. Phase 3: Accounts, Authentication & Organizations
+## 6. Authentication, Multi-Tenancy, Verification & Operations
 
-### API Endpoints
+### Key Auth & Multi-Tenancy Endpoints
 - `POST /api/v1/auth/register/` — User registration with UUID primary key.
-- `POST /api/v1/auth/login/` — User authentication returning JWT access & refresh tokens.
-- `POST /api/v1/auth/refresh/` — Refresh token rotation and outstanding token generation.
+- `POST /api/v1/auth/login/` — Returns short-lived in-memory JWT access token plus rotated `HttpOnly` refresh cookie (`Path=/api/v1/auth/`) and CSRF double-submit token.
+- `POST /api/v1/auth/refresh/` — Cookie-only refresh token rotation and session re-hydration on browser reload.
 - `GET, PATCH /api/v1/auth/me/` — Current user profile and memberships; safe profile updates.
-- `POST /api/v1/auth/password/change/` — Secure authenticated password change.
-- `POST /api/v1/auth/logout/` — Refresh token blacklisting.
+- `POST /api/v1/auth/password/change/` — Secure authenticated password change (invalidates & clears refresh cookie).
+- `POST /api/v1/auth/logout/` — Refresh token blacklisting and cookie clearing.
 - `GET, POST /api/v1/organizations/` — Tenant listing and creation (creator becomes atomic `OWNER`).
-- `GET, PATCH, DELETE /api/v1/organizations/<id>/` — Tenant management with role enforcement.
+- `GET, PATCH, DELETE /api/v1/organizations/<id>/` — Tenant management with role enforcement and header/URL consistency checks.
 - `GET, POST /api/v1/organizations/<id>/members/` — Member roster and onboarding.
-- `PATCH, DELETE /api/v1/organizations/<id>/members/<member_id>/` — Role updates and removals with last-owner protection.
+- `PATCH, DELETE /api/v1/organizations/<id>/members/<member_id>/` — Role updates and removals with transactional PostgreSQL last-owner protection.
 
 ### Running Automated Tests
 ```bash
-cd backend
-.\.venv\Scripts\python.exe manage.py test tests
+# Backend checks & tests
+.\backend\.venv\Scripts\python.exe backend\manage.py check --settings=config.settings.local
+.\backend\.venv\Scripts\python.exe backend\manage.py makemigrations --check --dry-run --settings=config.settings.local
+.\backend\.venv\Scripts\python.exe backend\manage.py test tests --settings=config.settings.local --noinput -v 2
+
+# Frontend checks & tests
+cd frontend && npm run lint && npx tsc --noEmit && npm test && npm run build
 ```
 
-### Known Architecture Limitations (Phase 3)
-1. **Frontend Token Storage:** JWT access and refresh tokens are currently stored in in-memory Zustand state and remain accessible to JavaScript. Secure HttpOnly refresh-token cookies with CSRF protection must be evaluated and implemented before production deployment.
-2. **Last-Owner Concurrency:** PostgreSQL row locking (`select_for_update`) is implemented for last-owner protection. A dedicated concurrent-request integration test remains to be verified under load.
+### Production Deployment, Backups & Compliance Boundaries
+- Production Docker/Nginx/PostgreSQL/Redis/Celery runbook: [docs/operations/deployment-and-backup.md](docs/operations/deployment-and-backup.md).
+- Live payment gateway routing (`RAZORPAY_ROUTE`), statutory GST/TCS invoicing, automated SaaS billing, and SMTP email invitations remain intentionally disabled pending compliance sign-off per [docs/architecture/05-payments-gst-and-compliance-boundaries.md](docs/architecture/05-payments-gst-and-compliance-boundaries.md).
 

@@ -49,3 +49,12 @@ class HealthCheckTests(TestCase):
             self.assertNotIn("password", response_content.lower())
             self.assertNotIn("retailone_user", response_content)
             self.assertNotIn("retailone_db", response_content)
+
+    def test_health_check_with_optional_cache_probe(self):
+        """Verify optional ?check_cache=1 query parameter adds cache status without altering default response."""
+        response = self.client.get(f"{self.health_url}?check_cache=1")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(data["status"], "healthy")
+        self.assertEqual(data["components"]["database"], "connected")
+        self.assertEqual(data["components"]["cache"], "connected")

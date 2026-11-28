@@ -1,5 +1,6 @@
 -r base.txt
 
-# Production WSGI / ASGI Servers
+# Production WSGI / ASGI Servers & Static Files
 gunicorn>=22.0.0
 uvicorn[standard]>=0.30.0
+whitenoise>=6.7.0
