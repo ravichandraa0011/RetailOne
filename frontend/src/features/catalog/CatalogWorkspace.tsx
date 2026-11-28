@@ -5,6 +5,7 @@ import {
   Barcode,
   CheckCircle2,
   FolderTree,
+  Hash,
   ImagePlus,
   Loader2,
   Package,
@@ -26,11 +27,13 @@ import { CodePreviewModal, CodePreviewTarget } from './CodePreviewModal';
 import {
   BarcodeType,
   GenderAudience,
+  ItemSerialNumber,
   Product,
   ProductCategory,
   ProductImage,
   ProductPhotoType,
   ProductVariant,
+  SerialStatus,
 } from './types';
 
 interface PendingImageUpload {
@@ -154,6 +157,16 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
   const [prodBasePrice, setProdBasePrice] = useState('');
   const [prodDescription, setProdDescription] = useState('');
   const [prodCare, setProdCare] = useState('');
+  const [prodTrackSerials, setProdTrackSerials] = useState(false);
+
+  // Serial tracking panel state
+  const [productSerials, setProductSerials] = useState<ItemSerialNumber[]>([]);
+  const [serialsLoading, setSerialsLoading] = useState(false);
+  const [serialStatusFilter, setSerialStatusFilter] = useState<SerialStatus | ''>('');
+  const [serialVariantFilter, setSerialVariantFilter] = useState('');
+  const [serialSearch, setSerialSearch] = useState('');
+  const [editingSerialId, setEditingSerialId] = useState<string | null>(null);
+  const [editingSerialNotes, setEditingSerialNotes] = useState('');
 
   // Variant form state
   const [showNewVariant, setShowNewVariant] = useState(false);
@@ -219,6 +232,9 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
   useEffect(() => {
     clearPendingImageState();
     setCodePreviewTarget(null);
+    setSerialVariantFilter('');
+    setEditingSerialId(null);
+    setEditingSerialNotes('');
   }, [selectedProductId, shop.id, clearPendingImageState]);
 
   const shopWritable = shop.status !== 'INACTIVE' && shop.status !== 'SUSPENDED';
@@ -257,6 +273,53 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
 
   const selectedProduct = products.find((p) => p.id === selectedProductId) || null;
 
+  const loadProductSerials = useCallback(async () => {
+    if (!selectedProduct || !selectedProduct.track_serial_numbers) {
+      setProductSerials([]);
+      return;
+    }
+    setSerialsLoading(true);
+    try {
+      const params: Record<string, string> = {};
+      if (serialStatusFilter) params.status = serialStatusFilter;
+      if (serialVariantFilter) params.variant_id = serialVariantFilter;
+      if (serialSearch.trim()) params.search = serialSearch.trim();
+      const res = await apiClient.get<ItemSerialNumber[]>(
+        `/api/v1/shops/${shop.id}/products/${selectedProduct.id}/serials/`,
+        { params }
+      );
+      setProductSerials(res.data);
+    } catch (err: any) {
+      setError(extractErr(err, 'Failed to load product serial numbers.'));
+    } finally {
+      setSerialsLoading(false);
+    }
+  }, [shop.id, selectedProduct, serialStatusFilter, serialVariantFilter, serialSearch]);
+
+  useEffect(() => {
+    loadProductSerials();
+  }, [loadProductSerials]);
+
+  const handleSaveSerialNotes = async (serialId: string) => {
+    if (!canManageCatalog || !shopWritable || isSubmitting) return;
+    setError(null);
+    setNotice(null);
+    setIsSubmitting(true);
+    try {
+      await apiClient.patch<ItemSerialNumber>(
+        `/api/v1/shops/${shop.id}/serials/${serialId}/`,
+        { notes: editingSerialNotes }
+      );
+      setEditingSerialId(null);
+      await loadProductSerials();
+      setNotice('Serial notes updated.');
+    } catch (err: any) {
+      setError(extractErr(err, 'Unable to update serial notes.'));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const canManageSelectedImages =
     Boolean(selectedProduct) &&
     shopWritable &&
@@ -276,6 +339,7 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
     setProdBasePrice('');
     setProdDescription('');
     setProdCare('');
+    setProdTrackSerials(false);
     setShowProductForm(false);
   };
 
@@ -292,6 +356,7 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
     setProdBasePrice(product.base_price ?? '');
     setProdDescription(product.description || '');
     setProdCare(product.care_instructions || '');
+    setProdTrackSerials(Boolean(product.track_serial_numbers));
     setShowProductForm(true);
   };
 
@@ -352,6 +417,7 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
         base_price: prodBasePrice.trim() ? prodBasePrice.trim() : null,
         description: prodDescription,
         care_instructions: prodCare,
+        track_serial_numbers: prodTrackSerials,
       };
       if (editingProductId) {
         const res = await apiClient.patch<Product>(
@@ -1037,6 +1103,24 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
             </div>
           </div>
 
+          <div className="flex items-start gap-2.5 bg-white border border-gray-200 rounded-lg p-3">
+            <input
+              id="prod-track-serials"
+              type="checkbox"
+              checked={prodTrackSerials}
+              onChange={(e) => setProdTrackSerials(e.target.checked)}
+              className="mt-0.5 rounded border-gray-300 text-brand-600 focus:ring-brand-500"
+            />
+            <label htmlFor="prod-track-serials" className="text-xs text-gray-700 cursor-pointer">
+              <span className="font-medium text-gray-900 block">
+                Track Individual Item Serial Numbers (ITEM-000001)
+              </span>
+              <span className="text-gray-500">
+                Enable optional per-unit serial tracking across branch receipts, transfers, counter POS sales, and returns.
+              </span>
+            </label>
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-gray-600 mb-1">Description</label>
@@ -1157,6 +1241,11 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
                       >
                         {selectedProduct.status}
                       </span>
+                      {selectedProduct.track_serial_numbers && (
+                        <span className="text-[11px] font-medium px-2 py-0.5 rounded-full border bg-indigo-50 text-indigo-700 border-indigo-200">
+                          Serialized
+                        </span>
+                      )}
                     </div>
                     <p className="text-xs text-gray-500 mt-1">
                       Code: <span className="font-mono">{selectedProduct.product_code}</span> · Slug:{' '}
@@ -1444,6 +1533,194 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
                     </div>
                   )}
                 </div>
+
+                {/* Product Serial Numbers Section */}
+                {selectedProduct.track_serial_numbers && (
+                  <div className="space-y-3 border-t border-gray-100 pt-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="text-sm font-semibold text-gray-900 flex items-center space-x-1.5">
+                        <Hash className="w-4 h-4 text-indigo-600" />
+                        <span>Tracked Item Serial Numbers ({productSerials.length})</span>
+                      </h4>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={serialStatusFilter}
+                          onChange={(e) => setSerialStatusFilter(e.target.value as SerialStatus | '')}
+                          className="px-2 py-1 text-xs border border-gray-300 rounded-lg bg-white"
+                        >
+                          <option value="">All Statuses</option>
+                          <option value="IN_STOCK">IN_STOCK</option>
+                          <option value="RESERVED">RESERVED</option>
+                          <option value="SOLD">SOLD</option>
+                          <option value="IN_TRANSIT">IN_TRANSIT</option>
+                          <option value="RETURNED">RETURNED</option>
+                          <option value="DAMAGED">DAMAGED</option>
+                        </select>
+                        <select
+                          value={serialVariantFilter}
+                          onChange={(e) => setSerialVariantFilter(e.target.value)}
+                          className="px-2 py-1 text-xs border border-gray-300 rounded-lg bg-white"
+                        >
+                          <option value="">All SKUs</option>
+                          {selectedProduct.variants.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {v.sku}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={serialSearch}
+                          onChange={(e) => setSerialSearch(e.target.value)}
+                          placeholder="Search serial..."
+                          className="px-2 py-1 text-xs border border-gray-300 rounded-lg bg-white w-32"
+                        />
+                        <button
+                          type="button"
+                          onClick={loadProductSerials}
+                          className="px-2 py-1 text-xs border border-gray-300 rounded-lg hover:bg-gray-50"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${serialsLoading ? 'animate-spin' : ''}`} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {serialsLoading && productSerials.length === 0 ? (
+                      <div className="text-xs text-gray-500 py-3">Loading serial numbers...</div>
+                    ) : productSerials.length === 0 ? (
+                      <div className="text-xs text-gray-500 bg-gray-50 border border-gray-200 rounded-lg p-3">
+                        No serial numbers registered for this filter yet. Receive stock or register serials in the Inventory tab.
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto border border-gray-200 rounded-lg max-h-64 overflow-y-auto">
+                        <table className="min-w-full text-xs">
+                          <thead className="bg-gray-50 text-gray-600 sticky top-0">
+                            <tr>
+                              <th className="text-left px-3 py-2 font-medium">Serial #</th>
+                              <th className="text-left px-3 py-2 font-medium">SKU</th>
+                              <th className="text-left px-3 py-2 font-medium">Branch</th>
+                              <th className="text-left px-3 py-2 font-medium">Status</th>
+                              <th className="text-left px-3 py-2 font-medium">Notes</th>
+                              <th className="text-right px-3 py-2 font-medium">Codes</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-100">
+                            {productSerials.map((ser) => (
+                              <tr key={ser.id}>
+                                <td className="px-3 py-2 font-mono font-semibold text-gray-900">
+                                  {ser.serial_number}
+                                </td>
+                                <td className="px-3 py-2 font-mono text-gray-700">
+                                  {ser.variant_sku || '—'}
+                                </td>
+                                <td className="px-3 py-2 text-gray-600">
+                                  {ser.branch_code || (ser.status === 'IN_TRANSIT' ? 'IN TRANSIT' : '—')}
+                                </td>
+                                <td className="px-3 py-2">
+                                  <span className="px-1.5 py-0.5 rounded text-[11px] bg-gray-100 text-gray-800 font-medium">
+                                    {ser.status}
+                                  </span>
+                                </td>
+                                <td className="px-3 py-2 text-gray-600">
+                                  {editingSerialId === ser.id ? (
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="text"
+                                        value={editingSerialNotes}
+                                        onChange={(e) => setEditingSerialNotes(e.target.value)}
+                                        className="px-1.5 py-0.5 text-xs border border-gray-300 rounded w-32"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={isSubmitting}
+                                        onClick={() => handleSaveSerialNotes(ser.id)}
+                                        className="text-xs text-brand-600 hover:underline"
+                                      >
+                                        Save
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingSerialId(null)}
+                                        className="text-xs text-gray-500 hover:underline"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="truncate max-w-[140px]" title={ser.notes}>
+                                        {ser.notes || '—'}
+                                      </span>
+                                      {canManageCatalog && shopWritable && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingSerialId(ser.id);
+                                            setEditingSerialNotes(ser.notes || '');
+                                          }}
+                                          className="text-gray-400 hover:text-brand-600"
+                                          title="Edit Serial Notes"
+                                        >
+                                          <Edit3 className="w-3 h-3" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2 text-right">
+                                  <div className="inline-flex items-center justify-end gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setCodePreviewTarget({
+                                          kind: 'BARCODE',
+                                          shopId: shop.id,
+                                          productId: selectedProduct.id,
+                                          variantId: ser.variant || undefined,
+                                          serialId: ser.id,
+                                          title: selectedProduct.name,
+                                          subtitle: `Serial ${ser.serial_number}${ser.variant_sku ? ` · ${ser.variant_sku}` : ''}`,
+                                          codeText: ser.serial_number,
+                                          shopName: shop.name,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 text-xs text-gray-700 hover:text-brand-700 hover:underline"
+                                      title="Preview / Print Serial Code-128 Barcode"
+                                    >
+                                      <Barcode className="w-3.5 h-3.5" />
+                                      <span>Barcode</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setCodePreviewTarget({
+                                          kind: 'QR',
+                                          shopId: shop.id,
+                                          productId: selectedProduct.id,
+                                          variantId: ser.variant || undefined,
+                                          serialId: ser.id,
+                                          title: selectedProduct.name,
+                                          subtitle: `Serial ${ser.serial_number}${ser.variant_sku ? ` · ${ser.variant_sku}` : ''}`,
+                                          codeText: ser.serial_number,
+                                          shopName: shop.name,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 text-xs text-gray-700 hover:text-brand-700 hover:underline"
+                                      title="Preview / Verify Serial Dynamic QR Tag"
+                                    >
+                                      <QrCode className="w-3.5 h-3.5" />
+                                      <span>QR</span>
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Product Images Section */}
                 <div className="space-y-3 border-t border-gray-100 pt-4">

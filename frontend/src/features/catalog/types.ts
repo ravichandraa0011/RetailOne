@@ -13,6 +13,59 @@ export type BarcodeType = 'INTERNAL_CODE128' | 'NONE';
 
 export type ProductPhotoType = 'FRONT' | 'BACK' | 'SIDE' | 'DETAIL' | 'OTHER';
 
+export type SerialStatus =
+  | 'IN_STOCK'
+  | 'RESERVED'
+  | 'SOLD'
+  | 'IN_TRANSIT'
+  | 'RETURNED'
+  | 'DAMAGED';
+
+export interface ItemSerialEvent {
+  id: string;
+  shop: string;
+  serial_item: string;
+  from_status: string;
+  to_status: string;
+  from_branch: string | null;
+  from_branch_code: string | null;
+  branch: string | null;
+  branch_code: string | null;
+  reference_type: string;
+  reference_id: string | null;
+  reference_code: string;
+  reason: string;
+  notes: string;
+  actor: string | null;
+  actor_email: string | null;
+  created_at: string;
+}
+
+export interface ItemSerialNumber {
+  id: string;
+  shop: string;
+  product: string;
+  product_code: string;
+  product_name: string;
+  variant: string | null;
+  variant_sku: string | null;
+  branch: string | null;
+  branch_code: string | null;
+  branch_name: string | null;
+  serial_number: string;
+  status: SerialStatus;
+  reference_type: string;
+  reference_id: string | null;
+  reference_code: string;
+  notes: string;
+  created_by: string | null;
+  updated_by: string | null;
+  status_changed_at: string;
+  created_at: string;
+  updated_at: string;
+  events?: ItemSerialEvent[];
+}
+
 export interface ProductCategory {
   id: string;
   shop: string;
@@ -74,6 +127,7 @@ export interface Product {
   care_instructions: string;
   base_price: string | null;
   status: ProductStatus;
+  track_serial_numbers: boolean;
   variants: ProductVariant[];
   images: ProductImage[];
   created_at: string;
@@ -81,7 +135,7 @@ export interface Product {
 }
 
 export interface CatalogQRResolution {
-  entity_type: 'PRODUCT' | 'VARIANT';
+  entity_type: 'PRODUCT' | 'VARIANT' | 'SERIAL';
   is_public_verification: boolean;
   qr_url: string;
   shop: {
@@ -100,6 +154,7 @@ export interface CatalogQRResolution {
     status: ProductStatus;
     category_name: string | null;
     gender_audience: GenderAudience;
+    track_serial_numbers?: boolean;
     base_price: string | null;
   };
   variant: {
@@ -112,5 +167,15 @@ export interface CatalogQRResolution {
     price_override: string | null;
     effective_price: string | null;
     is_active: boolean;
+  } | null;
+  serial?: {
+    id: string;
+    serial_number: string;
+    status: SerialStatus;
+    branch_id: string | null;
+    branch_code: string | null;
+    branch_name: string | null;
+    variant_id: string | null;
+    product_id: string;
   } | null;
 }

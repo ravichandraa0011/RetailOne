@@ -16,12 +16,39 @@ export interface StockSummaryItem {
   product_name: string;
   product_code: string;
   product_status: 'DRAFT' | 'ACTIVE' | 'ARCHIVED';
+  track_serial_numbers: boolean;
   category_id: string | null;
   category_name: string | null;
   on_hand: number;
   reserved: number;
   available: number;
   incoming: number;
+}
+
+export interface BranchSerialReconciliationRow {
+  branch_id: string;
+  branch_code: string;
+  variant_id: string;
+  sku: string;
+  product_id: string;
+  product_code: string;
+  product_name: string;
+  track_serial_numbers: boolean;
+  on_hand: number;
+  reserved: number;
+  available: number;
+  in_stock_serials: number;
+  reserved_serials: number;
+  returned_serials: number;
+  damaged_serials: number;
+  sold_serials: number;
+  unserialized_on_hand_gap: number;
+  is_reconciled: boolean;
+}
+
+export interface BranchSerialReconciliationResponse {
+  branch: string;
+  results: BranchSerialReconciliationRow[];
 }
 
 export type TransferStatus = 'DRAFT' | 'DISPATCHED' | 'RECEIVED' | 'RETURNED' | 'CANCELLED';
@@ -31,9 +58,11 @@ export interface BranchTransferItem {
   variant: string;
   sku: string;
   product_name: string;
+  track_serial_numbers?: boolean;
   size: string;
   color: string;
   quantity: number;
+  serial_numbers?: string[];
 }
 
 export interface BranchTransfer {
@@ -104,5 +133,6 @@ export interface StockMovement {
   reference_code: string;
   actor: string;
   actor_email: string;
+  serial_numbers?: string[];
   created_at: string;
 }

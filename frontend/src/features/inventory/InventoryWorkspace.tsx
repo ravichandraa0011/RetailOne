@@ -1,12 +1,16 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeftRight,
+  Barcode,
   Boxes,
   CheckCircle2,
   CornerUpLeft,
+  Hash,
   History,
   Loader2,
   PackagePlus,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Search,
@@ -15,8 +19,17 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiClient } from '../../services/api';
+import { CodePreviewModal, CodePreviewTarget } from '../catalog/CodePreviewModal';
+import { ItemSerialNumber, SerialStatus } from '../catalog/types';
 import { Branch, Shop } from '../shops/types';
-import { BranchTransfer, PaginatedResponse, StockMovement, StockSummaryItem } from './types';
+import {
+  BranchSerialReconciliationResponse,
+  BranchSerialReconciliationRow,
+  BranchTransfer,
+  PaginatedResponse,
+  StockMovement,
+  StockSummaryItem,
+} from './types';
 
 interface InventoryWorkspaceProps {
   shop: Shop;
@@ -42,6 +55,12 @@ const makeIdempotencyKey = (): string => {
   return `inv-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 };
 
+const parseSerialInput = (raw: string): string[] =>
+  raw
+    .split(/[\s,;]+/)
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean);
+
 const extractErr = (err: any, fallback: string) => {
   const data = err?.response?.data;
   if (!data) return fallback;
@@ -66,7 +85,7 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
   onSelectBranch,
 }) => {
   const [prevShopId, setPrevShopId] = useState(shop.id);
-  const [subTab, setSubTab] = useState<'stock' | 'transfers' | 'movements'>('stock');
+  const [subTab, setSubTab] = useState<'stock' | 'transfers' | 'movements' | 'serials'>('stock');
   const [stockItems, setStockItems] = useState<StockSummaryItem[]>([]);
   const [stockCount, setStockCount] = useState(0);
   const [stockPage, setStockPage] = useState(1);
@@ -76,12 +95,27 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
   const [movements, setMovements] = useState<StockMovement[]>([]);
   const [movementsCount, setMovementsCount] = useState(0);
   const [movementsPage, setMovementsPage] = useState(1);
+  const [reconciliationRows, setReconciliationRows] = useState<BranchSerialReconciliationRow[]>([]);
+  const [branchSerials, setBranchSerials] = useState<ItemSerialNumber[]>([]);
+  const [serialStatusFilter, setSerialStatusFilter] = useState<SerialStatus | ''>('');
+  const [serialVariantFilter, setSerialVariantFilter] = useState('');
+  const [selectedSerialIds, setSelectedSerialIds] = useState<string[]>([]);
+  const [serialActionReason, setSerialActionReason] = useState('');
+  const [serialActionRef, setSerialActionRef] = useState('');
+  const [regVariantId, setRegVariantId] = useState('');
+  const [regQty, setRegQty] = useState('1');
+  const [regSerialText, setRegSerialText] = useState('');
+  const [regNotes, setRegNotes] = useState('');
+  const [regReason, setRegReason] = useState('');
+  const [codePreviewTarget, setCodePreviewTarget] = useState<CodePreviewTarget | null>(null);
 
   if (shop.id !== prevShopId) {
     setPrevShopId(shop.id);
     setStockPage(1);
     setTransfersPage(1);
     setMovementsPage(1);
+    setSelectedSerialIds([]);
+    setCodePreviewTarget(null);
   }
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -100,6 +134,11 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
   const [receiptQty, setReceiptQty] = useState('1');
   const [receiptRef, setReceiptRef] = useState('');
   const [receiptReason, setReceiptReason] = useState('');
+  const [receiptSerialText, setReceiptSerialText] = useState('');
+  const [adjSerialText, setAdjSerialText] = useState('');
+  const [trfSerialText, setTrfSerialText] = useState('');
+  const [dispatchingTransferId, setDispatchingTransferId] = useState<string | null>(null);
+  const [dispatchSerialTextByVariant, setDispatchSerialTextByVariant] = useState<Record<string, string>>({});
 
   // Adjustment form state
   const [showAdjustForm, setShowAdjustForm] = useState(false);
@@ -168,12 +207,43 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
       setTransfersCount(trfRes.data.count);
       setMovements(movRes.data.results);
       setMovementsCount(movRes.data.count);
+
+      if (activeBranch) {
+        const serialParams: Record<string, string> = { branch_id: activeBranch.id };
+        if (serialStatusFilter) serialParams.status = serialStatusFilter;
+        if (serialVariantFilter) serialParams.variant_id = serialVariantFilter;
+        if (searchQuery.trim()) serialParams.search = searchQuery.trim();
+        const [recRes, serRes] = await Promise.all([
+          apiClient.get<BranchSerialReconciliationResponse>(
+            `/api/v1/shops/${shop.id}/branches/${activeBranch.id}/inventory/serial-reconciliation/`
+          ),
+          apiClient.get<ItemSerialNumber[]>(`/api/v1/shops/${shop.id}/serials/`, {
+            params: serialParams,
+          }),
+        ]);
+        setReconciliationRows(recRes.data.results || []);
+        setBranchSerials(serRes.data || []);
+      } else {
+        setReconciliationRows([]);
+        setBranchSerials([]);
+      }
+      setSelectedSerialIds([]);
     } catch (err: any) {
       setError(extractErr(err, 'Failed to load inventory data.'));
     } finally {
       setIsLoading(false);
     }
-  }, [shop.id, activeBranch, searchQuery, inStockOnly, stockPage, transfersPage, movementsPage]);
+  }, [
+    shop.id,
+    activeBranch,
+    searchQuery,
+    inStockOnly,
+    stockPage,
+    transfersPage,
+    movementsPage,
+    serialStatusFilter,
+    serialVariantFilter,
+  ]);
 
   useEffect(() => {
     loadInventory();
@@ -186,22 +256,36 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
     setNotice(null);
     setIsSubmitting(true);
     try {
-      await apiClient.post(
+      const parsedSerials = parseSerialInput(receiptSerialText);
+      const itemPayload: Record<string, any> = {
+        variant_id: receiptVariantId,
+        quantity: Number(receiptQty),
+      };
+      if (parsedSerials.length > 0) {
+        itemPayload.serial_numbers = parsedSerials;
+      }
+      const res = await apiClient.post(
         `/api/v1/shops/${shop.id}/branches/${activeBranch.id}/inventory/receipts/`,
         {
           receipt_type: shop.status === 'PENDING_SETUP' ? 'OPENING_STOCK' : receiptType,
           reference_code: receiptRef,
           reason: receiptReason,
-          items: [{ variant_id: receiptVariantId, quantity: Number(receiptQty) }],
+          items: [itemPayload],
         },
         { headers: { 'Idempotency-Key': makeIdempotencyKey() } }
       );
+      const mintedSerials: string[] = res.data?.movements?.[0]?.serial_numbers || [];
       setShowReceiptForm(false);
       setReceiptQty('1');
       setReceiptRef('');
       setReceiptReason('');
+      setReceiptSerialText('');
       await loadInventory();
-      setNotice('Stock receipt recorded cleanly.');
+      setNotice(
+        mintedSerials.length > 0
+          ? `Stock receipt recorded (${mintedSerials.length} serials: ${mintedSerials.slice(0, 4).join(', ')}${mintedSerials.length > 4 ? '...' : ''}).`
+          : 'Stock receipt recorded cleanly.'
+      );
     } catch (err: any) {
       setError(extractErr(err, 'Unable to record stock receipt.'));
     } finally {
@@ -216,6 +300,7 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
     setNotice(null);
     setIsSubmitting(true);
     try {
+      const parsedSerials = parseSerialInput(adjSerialText);
       const payload: Record<string, any> = {
         adjustment_type: adjType,
         variant_id: adjVariantId,
@@ -227,16 +312,25 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
       } else {
         payload.quantity = Number(adjQty);
       }
-      await apiClient.post(
+      if (parsedSerials.length > 0) {
+        payload.serial_numbers = parsedSerials;
+      }
+      const res = await apiClient.post(
         `/api/v1/shops/${shop.id}/branches/${activeBranch.id}/inventory/adjustments/`,
         payload,
         { headers: { 'Idempotency-Key': makeIdempotencyKey() } }
       );
+      const affectedSerials: string[] = res.data?.movements?.[0]?.serial_numbers || [];
       setShowAdjustForm(false);
       setAdjReason('');
       setAdjRef('');
+      setAdjSerialText('');
       await loadInventory();
-      setNotice('Stock adjustment recorded in immutable ledger.');
+      setNotice(
+        affectedSerials.length > 0
+          ? `Stock adjustment recorded (${affectedSerials.length} serials affected).`
+          : 'Stock adjustment recorded in immutable ledger.'
+      );
     } catch (err: any) {
       setError(extractErr(err, 'Unable to record stock adjustment.'));
     } finally {
@@ -251,23 +345,98 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
     setNotice(null);
     setIsSubmitting(true);
     try {
+      const parsedSerials = parseSerialInput(trfSerialText);
+      const itemPayload: Record<string, any> = {
+        variant_id: trfVariantId,
+        quantity: Number(trfQty),
+      };
+      if (parsedSerials.length > 0) {
+        itemPayload.serial_numbers = parsedSerials;
+      }
       await apiClient.post(
         `/api/v1/shops/${shop.id}/inventory/transfers/`,
         {
           source_branch_id: trfSourceId,
           destination_branch_id: trfDestId,
           notes: trfNotes,
-          items: [{ variant_id: trfVariantId, quantity: Number(trfQty) }],
+          items: [itemPayload],
         },
         { headers: { 'Idempotency-Key': makeIdempotencyKey() } }
       );
       setShowTransferForm(false);
       setTrfQty('1');
       setTrfNotes('');
+      setTrfSerialText('');
       await loadInventory();
       setNotice('Draft branch transfer created.');
     } catch (err: any) {
       setError(extractErr(err, 'Unable to create branch transfer.'));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleRegisterBranchSerials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeBranch || !canWriteBranch || isSubmitting) return;
+    setError(null);
+    setNotice(null);
+    setIsSubmitting(true);
+    try {
+      const parsed = parseSerialInput(regSerialText);
+      const payload: Record<string, any> = {
+        variant_id: regVariantId,
+        notes: regNotes.trim(),
+        reason: regReason.trim() || 'Branch serial registration',
+      };
+      if (parsed.length > 0) {
+        payload.serial_numbers = parsed;
+      } else {
+        payload.quantity = Number(regQty);
+      }
+      const res = await apiClient.post(
+        `/api/v1/shops/${shop.id}/branches/${activeBranch.id}/inventory/serials/register/`,
+        payload,
+        { headers: { 'Idempotency-Key': makeIdempotencyKey() } }
+      );
+      setRegSerialText('');
+      setRegNotes('');
+      setRegReason('');
+      await loadInventory();
+      setNotice(`Registered ${res.data?.registered_count ?? 0} serial(s) at ${activeBranch.code}.`);
+    } catch (err: any) {
+      setError(extractErr(err, 'Unable to register branch serials.'));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleBulkSerialLifecycle = async (
+    action: 'reserve' | 'release' | 'mark-damaged' | 'restock-returned'
+  ) => {
+    if (!activeBranch || !canWriteBranch || selectedSerialIds.length === 0 || isSubmitting) return;
+    setError(null);
+    setNotice(null);
+    setIsSubmitting(true);
+    try {
+      const payload: Record<string, any> = {
+        serial_ids: selectedSerialIds,
+        reason: serialActionReason.trim(),
+        reference_code: serialActionRef.trim(),
+      };
+      if (action === 'reserve') payload.reference_type = 'MANUAL_HOLD';
+      await apiClient.post(
+        `/api/v1/shops/${shop.id}/branches/${activeBranch.id}/inventory/serials/${action}/`,
+        payload,
+        { headers: { 'Idempotency-Key': makeIdempotencyKey() } }
+      );
+      setSelectedSerialIds([]);
+      setSerialActionReason('');
+      setSerialActionRef('');
+      await loadInventory();
+      setNotice(`Completed ${action} for selected serial(s).`);
+    } catch (err: any) {
+      setError(extractErr(err, `Unable to ${action} selected serials.`));
     } finally {
       setIsSubmitting(false);
     }
@@ -347,6 +516,10 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
   };
 
   const eligibleActiveSkus = stockItems.filter((s) => s.is_active && s.product_status === 'ACTIVE');
+  const unserializedGapRows = reconciliationRows.filter((r) => r.unserialized_on_hand_gap > 0);
+  const selectedReceiptSku = eligibleActiveSkus.find((s) => s.variant_id === receiptVariantId) || null;
+  const selectedAdjSku = stockItems.find((s) => s.variant_id === adjVariantId) || null;
+  const selectedTrfSku = eligibleActiveSkus.find((s) => s.variant_id === trfVariantId) || null;
 
   return (
     <div className="space-y-5">
@@ -399,6 +572,21 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
           >
             <History className="w-3.5 h-3.5" />
             <span>Movement Ledger ({movementsCount})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('serials')}
+            className={`inline-flex items-center space-x-1.5 px-3 py-1.5 text-xs font-medium rounded-lg ${
+              subTab === 'serials'
+                ? 'bg-brand-600 text-white'
+                : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+            }`}
+          >
+            <Hash className="w-3.5 h-3.5" />
+            <span>
+              Serials &amp; Reconciliation
+              {unserializedGapRows.length > 0 ? ` (${unserializedGapRows.length} gap)` : ''}
+            </span>
           </button>
         </div>
 
@@ -563,6 +751,20 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
               >
                 Post Receipt ({activeBranch.code})
               </button>
+              {selectedReceiptSku?.track_serial_numbers && (
+                <div className="md:col-span-5">
+                  <label className="block text-xs font-medium text-indigo-800 mb-1">
+                    Serial Numbers for {selectedReceiptSku.sku} (optional — leave blank to auto-mint ITEM-######)
+                  </label>
+                  <textarea
+                    rows={2}
+                    placeholder="ITEM-000101, ITEM-000102 (or leave empty to auto-generate)"
+                    value={receiptSerialText}
+                    onChange={(e) => setReceiptSerialText(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-indigo-200 rounded-lg bg-white"
+                  />
+                </div>
+              )}
             </form>
           )}
 
@@ -633,7 +835,43 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
               >
                 Post Adjustment
               </button>
+              {selectedAdjSku?.track_serial_numbers && (
+                <div className="md:col-span-5">
+                  <label className="block text-xs font-medium text-indigo-800 mb-1">
+                    Serial Numbers for {selectedAdjSku.sku} (required when decreasing / optional auto-mint on increase)
+                  </label>
+                  <textarea
+                    rows={2}
+                    placeholder="ITEM-000101, ITEM-000102..."
+                    value={adjSerialText}
+                    onChange={(e) => setAdjSerialText(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-indigo-200 rounded-lg bg-white"
+                  />
+                </div>
+              )}
             </form>
+          )}
+
+          {activeBranch && unserializedGapRows.length > 0 && (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  {unserializedGapRows.length} serialized SKU(s) at {activeBranch.code} have on-hand stock missing registered serial numbers.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setRegVariantId(unserializedGapRows[0].variant_id);
+                  setRegQty(String(unserializedGapRows[0].unserialized_on_hand_gap));
+                  setSubTab('serials');
+                }}
+                className="px-2.5 py-1 bg-amber-600 text-white rounded-lg font-medium hover:bg-amber-700"
+              >
+                Reconcile Serials
+              </button>
+            </div>
           )}
 
           {/* Stock Table */}
@@ -663,7 +901,16 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
                 <tbody className="divide-y divide-gray-100">
                   {stockItems.map((item) => (
                     <tr key={item.variant_id}>
-                      <td className="px-3 py-2 font-mono text-gray-900">{item.sku}</td>
+                      <td className="px-3 py-2 font-mono text-gray-900">
+                        <div className="flex items-center gap-1.5">
+                          <span>{item.sku}</span>
+                          {item.track_serial_numbers && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-sans rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                              Serial
+                            </span>
+                          )}
+                        </div>
+                      </td>
                       <td className="px-3 py-2 text-gray-800">{item.product_name}</td>
                       <td className="px-3 py-2 text-gray-600">
                         {item.size} / {item.color}
@@ -807,6 +1054,20 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
               >
                 Create Draft
               </button>
+              {selectedTrfSku?.track_serial_numbers && (
+                <div className="md:col-span-5">
+                  <label className="block text-xs font-medium text-indigo-800 mb-1">
+                    Serial Numbers to Reserve for {selectedTrfSku.sku} (optional — or select/auto-FIFO at dispatch)
+                  </label>
+                  <textarea
+                    rows={2}
+                    placeholder="ITEM-000101, ITEM-000102..."
+                    value={trfSerialText}
+                    onChange={(e) => setTrfSerialText(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-indigo-200 rounded-lg bg-white"
+                  />
+                </div>
+              )}
             </form>
           )}
 
@@ -871,102 +1132,192 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
             </div>
           ) : (
             <div className="space-y-2.5">
-              {transfers.map((trf) => (
-                <div
-                  key={trf.id}
-                  className="border border-gray-200 rounded-xl p-4 bg-white flex flex-wrap items-center justify-between gap-3"
-                >
-                  <div>
-                    <div className="flex items-center space-x-2">
-                      <span className="font-mono text-xs font-bold text-gray-900">
-                        {trf.transfer_number}
-                      </span>
-                      <span
-                        className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
-                          TRANSFER_BADGE[trf.status] || ''
-                        }`}
-                      >
-                        {trf.status}
-                      </span>
-                    </div>
-                    <p className="text-xs text-gray-700 mt-1">
-                      {trf.source_branch_name} ({trf.source_branch_code}) →{' '}
-                      {trf.destination_branch_name} ({trf.destination_branch_code})
-                      {trf.received_branch_code &&
-                        trf.received_branch !== trf.destination_branch &&
-                        ` · Landed at ${trf.received_branch_code}`}
-                    </p>
-                    <p className="text-[11px] text-gray-500 mt-0.5">
-                      Items: {trf.items.map((it) => `${it.sku} × ${it.quantity}`).join(', ')}
-                    </p>
-                  </div>
+              {transfers.map((trf) => {
+                const hasSerializedLine = trf.items.some((it) => it.track_serial_numbers);
+                const isPickingDispatch = dispatchingTransferId === trf.id;
+                return (
+                  <div
+                    key={trf.id}
+                    className="border border-gray-200 rounded-xl p-4 bg-white space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="flex items-center space-x-2">
+                          <span className="font-mono text-xs font-bold text-gray-900">
+                            {trf.transfer_number}
+                          </span>
+                          <span
+                            className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+                              TRANSFER_BADGE[trf.status] || ''
+                            }`}
+                          >
+                            {trf.status}
+                          </span>
+                        </div>
+                        <p className="text-xs text-gray-700 mt-1">
+                          {trf.source_branch_name} ({trf.source_branch_code}) →{' '}
+                          {trf.destination_branch_name} ({trf.destination_branch_code})
+                          {trf.received_branch_code &&
+                            trf.received_branch !== trf.destination_branch &&
+                            ` · Landed at ${trf.received_branch_code}`}
+                        </p>
+                        <p className="text-[11px] text-gray-500 mt-0.5">
+                          Items:{' '}
+                          {trf.items
+                            .map((it) =>
+                              it.serial_numbers && it.serial_numbers.length > 0
+                                ? `${it.sku} × ${it.quantity} [${it.serial_numbers.join(', ')}]`
+                                : `${it.sku} × ${it.quantity}`
+                            )
+                            .join('; ')}
+                        </p>
+                      </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    {trf.status === 'DRAFT' && canCreateTransfers && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={isSubmitting}
-                          onClick={() => handleTransferAction(trf.id, 'dispatch')}
-                          className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700"
-                        >
-                          <Truck className="w-3.5 h-3.5" />
-                          <span>Dispatch</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isSubmitting}
-                          onClick={() =>
-                            handleTransferAction(trf.id, 'cancel', { reason: 'Cancelled via UI' })
-                          }
-                          className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs border border-red-200 text-red-700 rounded-lg hover:bg-red-50"
-                        >
-                          <XCircle className="w-3.5 h-3.5" />
-                          <span>Cancel</span>
-                        </button>
-                      </>
-                    )}
-                    {trf.status === 'DISPATCHED' && canCreateTransfers && (
-                      <button
-                        type="button"
-                        disabled={isSubmitting}
-                        onClick={() => handleTransferAction(trf.id, 'receive')}
-                        className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs font-medium bg-green-600 text-white rounded-lg hover:bg-green-700"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Receive</span>
-                      </button>
-                    )}
-                    {trf.status === 'DISPATCHED' && canRecoverTransfers && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={isSubmitting}
-                          onClick={() => {
-                            const rsn = window.prompt('Return-to-source reason:');
-                            if (rsn && rsn.trim()) {
-                              handleTransferAction(trf.id, 'return', { reason: rsn.trim() });
-                            }
-                          }}
-                          className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs border border-purple-200 text-purple-700 rounded-lg hover:bg-purple-50"
-                        >
-                          <CornerUpLeft className="w-3.5 h-3.5" />
-                          <span>Return</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isSubmitting}
-                          onClick={() => setRedirectTransferId(trf.id)}
-                          className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs border border-amber-300 text-amber-800 rounded-lg hover:bg-amber-50"
-                        >
-                          <ArrowLeftRight className="w-3.5 h-3.5" />
-                          <span>Redirect</span>
-                        </button>
-                      </>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {trf.status === 'DRAFT' && canCreateTransfers && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isSubmitting}
+                              onClick={() => handleTransferAction(trf.id, 'dispatch')}
+                              className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700"
+                            >
+                              <Truck className="w-3.5 h-3.5" />
+                              <span>Dispatch</span>
+                            </button>
+                            {hasSerializedLine && (
+                              <button
+                                type="button"
+                                disabled={isSubmitting}
+                                onClick={() => {
+                                  if (isPickingDispatch) {
+                                    setDispatchingTransferId(null);
+                                  } else {
+                                    const init: Record<string, string> = {};
+                                    trf.items.forEach((it) => {
+                                      if (it.track_serial_numbers) {
+                                        init[it.variant] = (it.serial_numbers || []).join(', ');
+                                      }
+                                    });
+                                    setDispatchSerialTextByVariant(init);
+                                    setDispatchingTransferId(trf.id);
+                                  }
+                                }}
+                                className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs border border-indigo-200 text-indigo-700 rounded-lg hover:bg-indigo-50"
+                              >
+                                <Hash className="w-3.5 h-3.5" />
+                                <span>{isPickingDispatch ? 'Close Serials' : 'Pick Dispatch Serials'}</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={isSubmitting}
+                              onClick={() =>
+                                handleTransferAction(trf.id, 'cancel', { reason: 'Cancelled via UI' })
+                              }
+                              className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs border border-red-200 text-red-700 rounded-lg hover:bg-red-50"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              <span>Cancel</span>
+                            </button>
+                          </>
+                        )}
+                        {trf.status === 'DISPATCHED' && canCreateTransfers && (
+                          <button
+                            type="button"
+                            disabled={isSubmitting}
+                            onClick={() => handleTransferAction(trf.id, 'receive')}
+                            className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs font-medium bg-green-600 text-white rounded-lg hover:bg-green-700"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Receive</span>
+                          </button>
+                        )}
+                        {trf.status === 'DISPATCHED' && canRecoverTransfers && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isSubmitting}
+                              onClick={() => {
+                                const rsn = window.prompt('Return-to-source reason:');
+                                if (rsn && rsn.trim()) {
+                                  handleTransferAction(trf.id, 'return', { reason: rsn.trim() });
+                                }
+                              }}
+                              className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs border border-purple-200 text-purple-700 rounded-lg hover:bg-purple-50"
+                            >
+                              <CornerUpLeft className="w-3.5 h-3.5" />
+                              <span>Return</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSubmitting}
+                              onClick={() => setRedirectTransferId(trf.id)}
+                              className="inline-flex items-center space-x-1 px-2.5 py-1 text-xs border border-amber-300 text-amber-800 rounded-lg hover:bg-amber-50"
+                            >
+                              <ArrowLeftRight className="w-3.5 h-3.5" />
+                              <span>Redirect</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {trf.status === 'DRAFT' && isPickingDispatch && (
+                      <div className="border-t border-gray-100 pt-3 bg-indigo-50/40 rounded-lg p-3 space-y-2">
+                        <div className="text-xs font-medium text-indigo-900">
+                          Specify dispatch serial numbers per serialized line (leave blank to auto-pick IN_STOCK serials):
+                        </div>
+                        {trf.items
+                          .filter((it) => it.track_serial_numbers)
+                          .map((it) => (
+                            <div key={it.id} className="grid grid-cols-1 md:grid-cols-4 gap-2 items-center text-xs">
+                              <span className="font-mono text-gray-800">
+                                {it.sku} (Need {it.quantity})
+                              </span>
+                              <input
+                                type="text"
+                                placeholder="ITEM-000101, ITEM-000102..."
+                                value={dispatchSerialTextByVariant[it.variant] || ''}
+                                onChange={(e) =>
+                                  setDispatchSerialTextByVariant((prev) => ({
+                                    ...prev,
+                                    [it.variant]: e.target.value,
+                                  }))
+                                }
+                                className="md:col-span-3 px-2.5 py-1 text-xs font-mono border border-indigo-200 rounded bg-white"
+                              />
+                            </div>
+                          ))}
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={isSubmitting}
+                            onClick={async () => {
+                              const itemsPayload = trf.items
+                                .filter((it) => it.track_serial_numbers)
+                                .map((it) => {
+                                  const snums = parseSerialInput(dispatchSerialTextByVariant[it.variant] || '');
+                                  return snums.length > 0 ? { variant_id: it.variant, serial_numbers: snums } : null;
+                                })
+                                .filter(Boolean);
+                              await handleTransferAction(
+                                trf.id,
+                                'dispatch',
+                                itemsPayload.length > 0 ? { items: itemsPayload } : {}
+                              );
+                              setDispatchingTransferId(null);
+                            }}
+                            className="px-3 py-1 text-xs font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700"
+                          >
+                            Confirm Dispatch
+                          </button>
+                        </div>
+                      </div>
                     )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -1103,6 +1454,360 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
           )}
         </div>
       )}
+
+      {/* SERIALS & RECONCILIATION TAB */}
+      {subTab === 'serials' && (
+        <div className="space-y-4">
+          {!activeBranch ? (
+            <div className="p-8 text-center border border-dashed border-gray-300 rounded-xl text-xs text-gray-500">
+              Select a specific branch in the top selector to view serial reconciliation, register unserialized on-hand units, or manage branch serial states.
+            </div>
+          ) : (
+            <>
+              {/* Serial Reconciliation Summary */}
+              <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-3">
+                <h4 className="text-xs font-semibold text-gray-900 uppercase tracking-wide">
+                  Branch Serial Reconciliation — {activeBranch.name} ({activeBranch.code})
+                </h4>
+                {reconciliationRows.length === 0 ? (
+                  <div className="text-xs text-gray-500">
+                    No serialized SKUs (products with Track Item Serial Numbers enabled) found.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto border border-gray-200 rounded-lg">
+                    <table className="min-w-full text-xs">
+                      <thead className="bg-gray-50 text-gray-600">
+                        <tr>
+                          <th className="text-left px-3 py-2 font-medium">SKU / Product</th>
+                          <th className="text-right px-3 py-2 font-medium">On Hand</th>
+                          <th className="text-right px-3 py-2 font-medium">In Stock Serials</th>
+                          <th className="text-right px-3 py-2 font-medium">Reserved</th>
+                          <th className="text-right px-3 py-2 font-medium">Returned / Damaged / Sold</th>
+                          <th className="text-right px-3 py-2 font-medium">Unserialized Gap</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {reconciliationRows.map((row) => (
+                          <tr key={row.variant_id}>
+                            <td className="px-3 py-2">
+                              <div className="font-mono text-gray-900">{row.sku}</div>
+                              <div className="text-[11px] text-gray-500">{row.product_name}</div>
+                            </td>
+                            <td className="px-3 py-2 text-right font-semibold">{row.on_hand}</td>
+                            <td className="px-3 py-2 text-right">{row.in_stock_serials}</td>
+                            <td className="px-3 py-2 text-right">
+                              {row.reserved_serials} (Res: {row.reserved})
+                            </td>
+                            <td className="px-3 py-2 text-right text-gray-600">
+                              {row.returned_serials} / {row.damaged_serials} / {row.sold_serials}
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              {row.is_reconciled ? (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[11px] font-medium">
+                                  Reconciled
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRegVariantId(row.variant_id);
+                                    if (row.unserialized_on_hand_gap > 0) {
+                                      setRegQty(String(row.unserialized_on_hand_gap));
+                                    }
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-semibold hover:bg-amber-200"
+                                >
+                                  Gap: {row.unserialized_on_hand_gap} (Register)
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Register Missing Serials for Unserialized On-Hand Stock */}
+              {canWriteBranch && reconciliationRows.length > 0 && (
+                <form
+                  onSubmit={handleRegisterBranchSerials}
+                  className="bg-gray-50 border border-gray-200 rounded-xl p-4 grid grid-cols-1 md:grid-cols-5 gap-3 items-end"
+                >
+                  <div>
+                    <label className="block text-xs font-medium text-gray-600 mb-1">Serialized SKU *</label>
+                    <select
+                      required
+                      value={regVariantId}
+                      onChange={(e) => setRegVariantId(e.target.value)}
+                      className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white"
+                    >
+                      <option value="">Select serialized SKU...</option>
+                      {reconciliationRows.map((r) => (
+                        <option key={r.variant_id} value={r.variant_id}>
+                          {r.sku} (Gap: {r.unserialized_on_hand_gap})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-gray-600 mb-1">
+                      Quantity (or enter serials)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      disabled={parseSerialInput(regSerialText).length > 0}
+                      value={regQty}
+                      onChange={(e) => setRegQty(e.target.value)}
+                      className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white disabled:bg-gray-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-gray-600 mb-1">Notes</label>
+                    <input
+                      type="text"
+                      value={regNotes}
+                      onChange={(e) => setRegNotes(e.target.value)}
+                      placeholder="Optional note"
+                      className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-gray-600 mb-1">Reason</label>
+                    <input
+                      type="text"
+                      value={regReason}
+                      onChange={(e) => setRegReason(e.target.value)}
+                      placeholder="Initial serial tagging"
+                      className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={isSubmitting || !regVariantId}
+                    className="px-3 py-1.5 text-xs font-medium bg-brand-600 text-white rounded-lg hover:bg-brand-700 disabled:opacity-50"
+                  >
+                    Register Serials
+                  </button>
+                  <div className="md:col-span-5">
+                    <label className="block text-xs font-medium text-gray-600 mb-1">
+                      Manual Serial Numbers (optional — leave blank to auto-generate ITEM-000001)
+                    </label>
+                    <input
+                      type="text"
+                      value={regSerialText}
+                      onChange={(e) => setRegSerialText(e.target.value)}
+                      placeholder="ITEM-000501, ITEM-000502..."
+                      className="w-full px-2.5 py-1.5 text-xs font-mono border border-gray-300 rounded-lg bg-white"
+                    />
+                  </div>
+                </form>
+              )}
+
+              {/* Branch Serials Ledger & Bulk Actions */}
+              <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-xs font-semibold text-gray-900 uppercase tracking-wide">
+                    Branch Serial Ledger ({branchSerials.length})
+                  </h4>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={serialStatusFilter}
+                      onChange={(e) => setSerialStatusFilter(e.target.value as SerialStatus | '')}
+                      className="px-2 py-1 text-xs border border-gray-300 rounded-lg bg-white"
+                    >
+                      <option value="">All Statuses</option>
+                      <option value="IN_STOCK">IN_STOCK</option>
+                      <option value="RESERVED">RESERVED</option>
+                      <option value="RETURNED">RETURNED</option>
+                      <option value="DAMAGED">DAMAGED</option>
+                      <option value="SOLD">SOLD</option>
+                    </select>
+                    <select
+                      value={serialVariantFilter}
+                      onChange={(e) => setSerialVariantFilter(e.target.value)}
+                      className="px-2 py-1 text-xs border border-gray-300 rounded-lg bg-white"
+                    >
+                      <option value="">All SKUs</option>
+                      {reconciliationRows.map((r) => (
+                        <option key={r.variant_id} value={r.variant_id}>
+                          {r.sku}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {canWriteBranch && selectedSerialIds.length > 0 && (
+                  <div className="bg-indigo-50 border border-indigo-200 rounded-lg p-3 flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-semibold text-indigo-900">
+                      {selectedSerialIds.length} selected:
+                    </span>
+                    <input
+                      type="text"
+                      value={serialActionRef}
+                      onChange={(e) => setSerialActionRef(e.target.value)}
+                      placeholder="Ref code (optional)"
+                      className="px-2 py-1 border border-indigo-200 rounded bg-white w-32"
+                    />
+                    <input
+                      type="text"
+                      value={serialActionReason}
+                      onChange={(e) => setSerialActionReason(e.target.value)}
+                      placeholder="Reason (required for Damaged)"
+                      className="px-2 py-1 border border-indigo-200 rounded bg-white flex-1 min-w-[160px]"
+                    />
+                    <button
+                      type="button"
+                      disabled={isSubmitting || shop.status !== 'ACTIVE'}
+                      onClick={() => handleBulkSerialLifecycle('reserve')}
+                      className="px-2.5 py-1 bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-40"
+                    >
+                      Reserve
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSubmitting || shop.status !== 'ACTIVE'}
+                      onClick={() => handleBulkSerialLifecycle('release')}
+                      className="px-2.5 py-1 border border-blue-300 bg-white text-blue-700 rounded hover:bg-blue-50 disabled:opacity-40"
+                    >
+                      Release
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSubmitting || shop.status !== 'ACTIVE'}
+                      onClick={() => handleBulkSerialLifecycle('restock-returned')}
+                      className="px-2.5 py-1 bg-emerald-600 text-white rounded hover:bg-emerald-700 disabled:opacity-40"
+                    >
+                      Restock Returned
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSubmitting || !serialActionReason.trim()}
+                      onClick={() => handleBulkSerialLifecycle('mark-damaged')}
+                      className="px-2.5 py-1 bg-red-600 text-white rounded hover:bg-red-700 disabled:opacity-40"
+                    >
+                      Mark Damaged
+                    </button>
+                  </div>
+                )}
+
+                {branchSerials.length === 0 ? (
+                  <div className="text-xs text-gray-500 py-4 text-center">
+                    No serial numbers match the current branch/filter.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto border border-gray-200 rounded-lg max-h-80 overflow-y-auto">
+                    <table className="min-w-full text-xs">
+                      <thead className="bg-gray-50 text-gray-600 sticky top-0">
+                        <tr>
+                          {canWriteBranch && <th className="px-3 py-2 w-8">Sel</th>}
+                          <th className="text-left px-3 py-2 font-medium">Serial #</th>
+                          <th className="text-left px-3 py-2 font-medium">SKU</th>
+                          <th className="text-left px-3 py-2 font-medium">Product</th>
+                          <th className="text-left px-3 py-2 font-medium">Status</th>
+                          <th className="text-left px-3 py-2 font-medium">Ref</th>
+                          <th className="text-right px-3 py-2 font-medium">Codes</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {branchSerials.map((ser) => {
+                          const checked = selectedSerialIds.includes(ser.id);
+                          return (
+                            <tr key={ser.id}>
+                              {canWriteBranch && (
+                                <td className="px-3 py-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) =>
+                                      setSelectedSerialIds((prev) =>
+                                        e.target.checked
+                                          ? [...prev, ser.id]
+                                          : prev.filter((id) => id !== ser.id)
+                                      )
+                                    }
+                                  />
+                                </td>
+                              )}
+                              <td className="px-3 py-2 font-mono font-semibold text-gray-900">
+                                {ser.serial_number}
+                              </td>
+                              <td className="px-3 py-2 font-mono text-gray-700">
+                                {ser.variant_sku || '—'}
+                              </td>
+                              <td className="px-3 py-2 text-gray-700">{ser.product_name}</td>
+                              <td className="px-3 py-2">
+                                <span className="px-1.5 py-0.5 rounded bg-gray-100 text-gray-800 text-[11px] font-medium">
+                                  {ser.status}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2 text-gray-500">
+                                {ser.reference_code || ser.reference_type || '—'}
+                              </td>
+                              <td className="px-3 py-2 text-right">
+                                <div className="inline-flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCodePreviewTarget({
+                                        kind: 'BARCODE',
+                                        shopId: shop.id,
+                                        productId: ser.product,
+                                        variantId: ser.variant || undefined,
+                                        serialId: ser.id,
+                                        title: ser.product_name,
+                                        subtitle: `Serial ${ser.serial_number}${ser.variant_sku ? ` · ${ser.variant_sku}` : ''}`,
+                                        codeText: ser.serial_number,
+                                        shopName: shop.name,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 text-xs text-gray-700 hover:text-brand-700 hover:underline"
+                                  >
+                                    <Barcode className="w-3.5 h-3.5" />
+                                    <span>Barcode</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCodePreviewTarget({
+                                        kind: 'QR',
+                                        shopId: shop.id,
+                                        productId: ser.product,
+                                        variantId: ser.variant || undefined,
+                                        serialId: ser.id,
+                                        title: ser.product_name,
+                                        subtitle: `Serial ${ser.serial_number}${ser.variant_sku ? ` · ${ser.variant_sku}` : ''}`,
+                                        codeText: ser.serial_number,
+                                        shopName: shop.name,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 text-xs text-gray-700 hover:text-brand-700 hover:underline"
+                                  >
+                                    <QrCode className="w-3.5 h-3.5" />
+                                    <span>QR</span>
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      <CodePreviewModal
+        target={codePreviewTarget}
+        onClose={() => setCodePreviewTarget(null)}
+      />
     </div>
   );
 };

@@ -6,8 +6,9 @@ import { CatalogQRResolution } from './types';
 export interface CodePreviewTarget {
   kind: 'BARCODE' | 'QR';
   shopId: string;
-  productId: string;
+  productId?: string;
   variantId?: string;
+  serialId?: string;
   title: string;
   subtitle: string;
   codeText: string;
@@ -20,10 +21,15 @@ interface CodePreviewModalProps {
 }
 
 const buildEndpoint = (target: CodePreviewTarget): string => {
-  if (target.kind === 'BARCODE' && target.variantId) {
+  if (target.serialId) {
+    return target.kind === 'BARCODE'
+      ? `/api/v1/shops/${target.shopId}/serials/${target.serialId}/barcode/`
+      : `/api/v1/shops/${target.shopId}/serials/${target.serialId}/qr/`;
+  }
+  if (target.kind === 'BARCODE' && target.variantId && target.productId) {
     return `/api/v1/shops/${target.shopId}/products/${target.productId}/variants/${target.variantId}/barcode/`;
   }
-  if (target.variantId) {
+  if (target.variantId && target.productId) {
     return `/api/v1/shops/${target.shopId}/products/${target.productId}/variants/${target.variantId}/qr/`;
   }
   return `/api/v1/shops/${target.shopId}/products/${target.productId}/qr/`;
@@ -198,8 +204,10 @@ export const CodePreviewModal: React.FC<CodePreviewModalProps> = ({ target, onCl
     setIsResolving(true);
     setError(null);
     try {
-      const params: Record<string, string> = { product_id: target.productId };
+      const params: Record<string, string> = {};
+      if (target.productId) params.product_id = target.productId;
       if (target.variantId) params.variant_id = target.variantId;
+      if (target.serialId) params.serial_id = target.serialId;
       const res = await apiClient.get<CatalogQRResolution>(
         `/api/v1/shops/${target.shopId}/catalog/qr/resolve/`,
         { params }
@@ -308,6 +316,7 @@ export const CodePreviewModal: React.FC<CodePreviewModalProps> = ({ target, onCl
             <div className="text-emerald-900">
               {resolved.product.name} ({resolved.product.product_code})
               {resolved.variant ? ` · SKU ${resolved.variant.sku}` : ''}
+              {resolved.serial ? ` · Serial ${resolved.serial.serial_number} (${resolved.serial.status})` : ''}
               {resolved.variant?.effective_price
                 ? ` · ${resolved.shop.currency} ${resolved.variant.effective_price}`
                 : ''}
