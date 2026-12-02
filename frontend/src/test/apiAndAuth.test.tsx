@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import axios from 'axios';
-import { apiClient, bootstrapAuthSession } from '../services/api';
+import { API_BASE_URL, apiClient, bootstrapAuthSession, resolveApiBaseUrl } from '../services/api';
 import { useAuthStore } from '../features/auth/useAuthStore';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { App } from '../App';
@@ -118,5 +118,14 @@ describe('Auth Session Hydration & ErrorBoundary', () => {
     await waitFor(() => {
       expect(screen.getByText('owner@r1.test')).toBeInTheDocument();
     });
+  });
+
+  it('resolveApiBaseUrl honors empty same-origin string in production and defaults safely in dev', () => {
+    expect(resolveApiBaseUrl('', true)).toBe('');
+    expect(resolveApiBaseUrl('', false)).toBe('');
+    expect(resolveApiBaseUrl('https://api.retailone.in/', true)).toBe('https://api.retailone.in');
+    expect(resolveApiBaseUrl(undefined, true)).toBe('');
+    expect(resolveApiBaseUrl(undefined, false)).toBe('http://localhost:8000');
+    expect(typeof API_BASE_URL).toBe('string');
   });
 });

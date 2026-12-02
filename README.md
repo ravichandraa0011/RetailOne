@@ -151,5 +151,5 @@ cd frontend && npm run lint && npx tsc --noEmit && npm test && npm run build
 
 ### Production Deployment, Backups & Compliance Boundaries
 - Production Docker/Nginx/PostgreSQL/Redis/Celery runbook: [docs/operations/deployment-and-backup.md](docs/operations/deployment-and-backup.md).
-- Live payment gateway routing (`RAZORPAY_ROUTE`), statutory GST/TCS invoicing, automated SaaS billing, and SMTP email invitations remain intentionally disabled pending compliance sign-off per [docs/architecture/05-payments-gst-and-compliance-boundaries.md](docs/architecture/05-payments-gst-and-compliance-boundaries.md).
+- Live payment gateway routing (`RAZORPAY_ROUTE`), statutory GST/TCS invoicing, automated SaaS billing, and SMTP email invitations remain intentionally disabled pending compliance sign-off per [docs/architecture/05-payments-and-compliance.md](docs/architecture/05-payments-and-compliance.md).
 

@@ -2,7 +2,17 @@ import axios from 'axios';
 import { useAuthStore } from '../features/auth/useAuthStore';
 import { useShopStore } from '../features/shops/useShopStore';
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+export function resolveApiBaseUrl(
+  rawUrl: string | undefined = import.meta.env.VITE_API_URL ?? import.meta.env.VITE_API_BASE_URL,
+  isProd: boolean = import.meta.env.PROD
+): string {
+  if (rawUrl !== undefined) {
+    return rawUrl.replace(/\/+$/, '');
+  }
+  return isProd ? '' : 'http://localhost:8000';
+}
+
+export const API_BASE_URL = resolveApiBaseUrl();
 const AUTH_NO_REFRESH_PATHS = ['/api/v1/auth/login/', '/api/v1/auth/refresh/', '/api/v1/auth/csrf/'];
 
 export const apiClient = axios.create({

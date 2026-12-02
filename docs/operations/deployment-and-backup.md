@@ -56,7 +56,7 @@ docker compose -f docker-compose.prod.yml exec -T postgres \
 
 ## 5. Documented Deferred Compliance & Integration Boundaries (ADR 05)
 
-Per `docs/architecture/05-payments-gst-and-compliance-boundaries.md`, the following remain **intentionally disabled / deferred** pending legal, RBI Payment Aggregator, and GST compliance sign-off:
+Per `docs/architecture/05-payments-and-compliance.md`, the following remain **intentionally disabled / deferred** pending legal, RBI Payment Aggregator, and GST compliance sign-off:
 
 1. **Live Razorpay Route Payouts & Transfers**: `SANDBOX_MOCK` executes local double-entry allocations/refunds/settlements; selecting `RAZORPAY_ROUTE` cleanly returns HTTP `400` validation errors without charging cards, moving escrow, or stranding refund state.
 2. **Statutory GST / HSN / CGST / SGST / IGST / TCS Invoicing**: All POS receipts, sales return receipts, and marketplace allocations force `tax_configured=False`, `tax_amount=0.00`, and `tcs_amount=0.00` with explicit non-taxable disclaimers.

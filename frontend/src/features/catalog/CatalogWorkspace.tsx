@@ -21,7 +21,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { apiClient } from '../../services/api';
+import { API_BASE_URL, apiClient } from '../../services/api';
 import { Shop } from '../shops/types';
 import { CodePreviewModal, CodePreviewTarget } from './CodePreviewModal';
 import {
@@ -98,8 +98,6 @@ const PRODUCT_STATUS_BADGE: Record<string, string> = {
   ACTIVE: 'bg-green-50 text-green-700 border-green-200',
   ARCHIVED: 'bg-gray-100 text-gray-600 border-gray-300',
 };
-
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
 const resolveImageUrl = (url: string | null) => {
   if (!url) return '';
