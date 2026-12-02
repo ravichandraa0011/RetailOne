@@ -68,12 +68,12 @@ export const GovernanceConfirmDialog: React.FC<GovernanceConfirmDialogProps> = (
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-rail/60 backdrop-blur-[2px] p-4 r1-fade-in"
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
     >
-      <div className="bg-white border border-gray-200 rounded-xl shadow-xl max-w-lg w-full p-5 space-y-4">
+      <div className="r1-modal-in bg-white border border-stone-200 rounded-2xl shadow-popover max-w-lg w-full p-5 space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-start gap-2.5">
             <AlertTriangle

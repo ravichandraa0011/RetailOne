@@ -1,3 +1,169 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+@layer base {
+  html {
+    font-family: theme('fontFamily.sans');
+    color: theme('colors.ink.900');
+    background-color: theme('colors.canvas.DEFAULT');
+  }
+
+  /* Crisp keyboard focus indicators across controls */
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid theme('colors.brand.500');
+    outline-offset: 2px;
+  }
+
+  /* Refined scrollbars for dense operational tables and sidebars */
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgba(91, 104, 98, 0.28);
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(91, 104, 98, 0.45);
+  }
+}
+
+@layer components {
+  .r1-surface {
+    @apply bg-white border border-stone-200/90 rounded-xl shadow-card;
+  }
+
+  .r1-surface-interactive {
+    @apply bg-white border border-stone-200/90 rounded-xl shadow-card transition-all duration-200 hover:shadow-card-hover hover:border-stone-300;
+  }
+
+  .r1-input {
+    @apply w-full px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg text-ink-900 placeholder:text-ink-400 transition-colors duration-150 focus:border-brand-600 focus:ring-2 focus:ring-brand-500/20 focus:outline-none disabled:bg-stone-100 disabled:text-ink-400;
+  }
+
+  .r1-btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-sm font-semibold text-white bg-brand-600 hover:bg-brand-700 active:scale-[0.98] rounded-lg shadow-sm transition-all duration-150 disabled:opacity-50 disabled:pointer-events-none;
+  }
+
+  .r1-btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-sm font-medium text-ink-700 bg-white border border-stone-300 hover:bg-stone-50 hover:border-stone-400 active:scale-[0.98] rounded-lg transition-all duration-150 disabled:opacity-50 disabled:pointer-events-none;
+  }
+
+  .r1-btn-ghost {
+    @apply inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-sm font-medium text-ink-500 hover:text-ink-900 hover:bg-stone-100 rounded-lg transition-colors duration-150 disabled:opacity-50;
+  }
+
+  .r1-tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Purposeful SaaS Motion System */
+@keyframes r1FadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes r1FadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes r1ScaleIn {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes r1SlideInLeft {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes r1ToastIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes r1Shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.r1-enter {
+  animation: r1FadeUp 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.r1-fade-in {
+  animation: r1FadeIn 160ms ease-out both;
+}
+
+.r1-modal-in {
+  animation: r1ScaleIn 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.r1-drawer-in {
+  animation: r1SlideInLeft 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.r1-toast-in {
+  animation: r1ToastIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.r1-skeleton {
+  background: linear-gradient(90deg, #eceee9 25%, #f5f6f3 50%, #eceee9 75%);
+  background-size: 200% 100%;
+  animation: r1Shimmer 1.4s ease-in-out infinite;
+}
+
+/* Respect accessibility motion preferences globally */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

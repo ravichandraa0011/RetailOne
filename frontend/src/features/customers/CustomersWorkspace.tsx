@@ -240,13 +240,13 @@ export const CustomersWorkspace: React.FC<CustomersWorkspaceProps> = ({
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-1">
         <div>
-          <h3 className="text-base font-bold text-gray-900 flex items-center gap-2">
+          <h3 className="text-base font-bold text-ink-900 flex items-center gap-2">
             <Users className="w-4 h-4 text-brand-600" />
             Customers &amp; CRM Directory — {shop.name}
           </h3>
-          <p className="text-xs text-gray-500">
+          <p className="text-xs text-ink-500 mt-0.5">
             Shop-scoped customer directory and branch-authorized POS purchase/return history. Walk-in POS sales never require a profile.
           </p>
         </div>
@@ -254,7 +254,7 @@ export const CustomersWorkspace: React.FC<CustomersWorkspaceProps> = ({
           <button
             type="button"
             onClick={openCreateForm}
-            className="px-3 py-1.5 bg-brand-600 hover:bg-brand-700 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5"
+            className="r1-btn-primary text-xs py-1.5"
           >
             <Plus className="w-3.5 h-3.5" />
             New Customer

@@ -1089,9 +1089,9 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
       )}
 
       {subTab === 'register' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {/* Left: Product Lookup */}
-          <div className="lg:col-span-7 bg-white border border-gray-200 rounded-xl p-4 space-y-3">
+          <div className="lg:col-span-7 r1-surface p-4 sm:p-5 space-y-3.5">
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1158,11 +1158,11 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
                 No matching active products found for this branch.
               </div>
             ) : (
-              <div className="divide-y divide-gray-200 border border-gray-200 rounded-lg max-h-[540px] overflow-y-auto">
+                <div className="divide-y divide-stone-200 border border-stone-200 rounded-xl max-h-[540px] overflow-y-auto">
                 {catalogItems.map((item) => (
                   <div
                     key={item.variant_id}
-                    className="p-3 flex items-center justify-between gap-3 hover:bg-gray-50"
+                    className="p-3.5 flex items-center justify-between gap-3 hover:bg-stone-50/80 transition-colors"
                   >
                     <div className="min-w-0">
                       <div className="font-medium text-sm text-gray-900 truncate flex items-center gap-1.5">
@@ -1263,7 +1263,7 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
           </div>
 
           {/* Right: Cart + Payment + Recovery */}
-          <div className="lg:col-span-5 bg-white border border-gray-200 rounded-xl p-4 space-y-4">
+          <div className="lg:col-span-5 lg:sticky lg:top-20 r1-surface p-4 sm:p-5 space-y-4">
             <div className="flex items-center justify-between">
               <div>
                 <h4 className="text-sm font-semibold text-gray-900">
@@ -1552,18 +1552,18 @@ export const POSWorkspace: React.FC<POSWorkspaceProps> = ({
             )}
 
             {/* Totals */}
-            <div className="bg-gray-50 rounded-lg p-3 space-y-1 text-xs">
-              <div className="flex justify-between text-gray-600">
+            <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 space-y-1.5 text-xs r1-tabular">
+              <div className="flex justify-between text-ink-500">
                 <span>Subtotal</span>
                 <span>
                   {shop.currency} {cartTotalNumber.toFixed(2)}
                 </span>
               </div>
-              <div className="flex justify-between text-gray-500">
+              <div className="flex justify-between text-ink-400">
                 <span>Discount / Tax</span>
                 <span>{shop.currency} 0.00 / 0.00</span>
               </div>
-              <div className="flex justify-between text-sm font-bold text-gray-900 pt-1 border-t border-gray-200">
+              <div className="flex justify-between text-base font-bold text-ink-900 pt-1.5 border-t border-stone-200">
                 <span>Total</span>
                 <span>
                   {shop.currency} {cartTotalNumber.toFixed(2)}

@@ -25,12 +25,12 @@ export const PaginationBar: React.FC<PaginationBarProps> = ({
 
   return (
     <div
-      className="flex items-center justify-between gap-3 px-3 py-2 bg-gray-50 border border-gray-200 rounded-lg text-xs text-gray-600"
+      className="flex items-center justify-between gap-3 px-4 py-2.5 bg-stone-50/90 border border-stone-200 rounded-xl text-xs text-ink-500 r1-tabular"
       aria-label={`Pagination for ${label}`}
     >
       <span>
-        Page <strong className="text-gray-900">{page}</strong> of{' '}
-        <strong className="text-gray-900">{totalPages}</strong> ({count} {label})
+        Page <strong className="text-ink-900">{page}</strong> of{' '}
+        <strong className="text-ink-900">{totalPages}</strong> ({count} {label})
       </span>
       <div className="inline-flex items-center gap-1.5">
         <button
@@ -38,7 +38,7 @@ export const PaginationBar: React.FC<PaginationBarProps> = ({
           onClick={() => onPageChange(Math.max(1, page - 1))}
           disabled={disabled || page <= 1}
           aria-label="Previous page"
-          className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-gray-300 rounded font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-45"
+          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-stone-300 rounded-lg font-medium text-ink-700 hover:bg-stone-50 hover:border-stone-400 transition-colors disabled:opacity-45 disabled:pointer-events-none"
         >
           <ChevronLeft className="w-3.5 h-3.5" />
           Prev
@@ -48,7 +48,7 @@ export const PaginationBar: React.FC<PaginationBarProps> = ({
           onClick={() => onPageChange(Math.min(totalPages, page + 1))}
           disabled={disabled || page >= totalPages}
           aria-label="Next page"
-          className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-gray-300 rounded font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-45"
+          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-stone-300 rounded-lg font-medium text-ink-700 hover:bg-stone-50 hover:border-stone-400 transition-colors disabled:opacity-45 disabled:pointer-events-none"
         >
           Next
           <ChevronRight className="w-3.5 h-3.5" />

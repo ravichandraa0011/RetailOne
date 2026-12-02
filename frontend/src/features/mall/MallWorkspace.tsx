@@ -536,24 +536,24 @@ export const MallWorkspace: React.FC<MallWorkspaceProps> = ({
           {loading ? 'Loading malls...' : 'No malls found for this organization.'}
         </div>
       ) : (
-        <div className="bg-white border border-gray-200 rounded-xl p-5 space-y-5 shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 pb-3">
+        <div className="r1-surface p-5 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200/80 pb-4">
             <div>
-              <h3 className="text-base font-bold text-gray-900">
-                {activeMall.name} ({activeMall.code})
+              <h3 className="text-base font-bold text-ink-900">
+                {activeMall.name} <span className="font-mono text-xs text-ink-500">({activeMall.code})</span>
               </h3>
-              <p className="text-xs text-gray-500">
-                Slug: <span className="font-mono">{activeMall.slug}</span> · Status: {activeMall.status}
+              <p className="text-xs text-ink-500 mt-0.5">
+                Slug: <span className="font-mono">{activeMall.slug}</span> · Status: <strong className="text-ink-700">{activeMall.status}</strong>
               </p>
             </div>
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-1.5 bg-stone-100/90 p-1 rounded-xl border border-stone-200/80">
               {(['overview', 'analytics', 'topology', 'leases', 'members'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
                   onClick={() => setActiveTab(tab)}
-                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg capitalize ${
-                    activeTab === tab ? 'bg-brand-600 text-white' : 'text-gray-600 hover:bg-gray-100'
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg capitalize transition-all ${
+                    activeTab === tab ? 'bg-white text-ink-900 shadow-card' : 'text-ink-500 hover:text-ink-900'
                   }`}
                 >
                   {tab === 'topology' ? 'Floors & Units' : tab}
@@ -564,28 +564,28 @@ export const MallWorkspace: React.FC<MallWorkspaceProps> = ({
 
           {/* OVERVIEW & SUMMARY */}
           {activeTab === 'overview' && (
-            <div className="space-y-5">
+            <div className="space-y-5 r1-enter">
               {summary && (
-                <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-                  <div className="p-3 bg-gray-50 border border-gray-200 rounded-lg">
-                    <div className="text-xs text-gray-500">Total Units</div>
-                    <div className="text-lg font-bold text-gray-900">{summary.total_units}</div>
+                <div className="grid grid-cols-2 md:grid-cols-5 gap-3 r1-tabular">
+                  <div className="p-3.5 bg-stone-50 border border-stone-200 rounded-xl">
+                    <div className="text-xs font-medium text-ink-500">Total Units</div>
+                    <div className="text-xl font-bold text-ink-900 mt-1">{summary.total_units}</div>
                   </div>
-                  <div className="p-3 bg-green-50 border border-green-200 rounded-lg">
-                    <div className="text-xs text-green-700">Occupied</div>
-                    <div className="text-lg font-bold text-green-800">{summary.occupied_units}</div>
+                  <div className="p-3.5 bg-emerald-50/70 border border-emerald-200 rounded-xl">
+                    <div className="text-xs font-medium text-emerald-700">Occupied</div>
+                    <div className="text-xl font-bold text-emerald-900 mt-1">{summary.occupied_units}</div>
                   </div>
-                  <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg">
-                    <div className="text-xs text-blue-700">Vacant</div>
-                    <div className="text-lg font-bold text-blue-800">{summary.vacant_units}</div>
+                  <div className="p-3.5 bg-sky-50/70 border border-sky-200 rounded-xl">
+                    <div className="text-xs font-medium text-sky-700">Vacant</div>
+                    <div className="text-xl font-bold text-sky-900 mt-1">{summary.vacant_units}</div>
                   </div>
-                  <div className="p-3 bg-brand-50 border border-brand-200 rounded-lg">
-                    <div className="text-xs text-brand-700">Occupancy Rate</div>
-                    <div className="text-lg font-bold text-brand-800">{summary.occupancy_rate_pct}%</div>
+                  <div className="p-3.5 bg-brand-50/70 border border-brand-200 rounded-xl">
+                    <div className="text-xs font-medium text-brand-700">Occupancy Rate</div>
+                    <div className="text-xl font-bold text-brand-900 mt-1">{summary.occupancy_rate_pct}%</div>
                   </div>
-                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg">
-                    <div className="text-xs text-amber-800">Pending (Req/Inv)</div>
-                    <div className="text-lg font-bold text-amber-900">
+                  <div className="p-3.5 bg-amber-50/70 border border-amber-200 rounded-xl">
+                    <div className="text-xs font-medium text-amber-800">Pending (Req/Inv)</div>
+                    <div className="text-xl font-bold text-amber-950 mt-1">
                       {summary.pending_requests_count} / {summary.pending_invites_count}
                     </div>
                   </div>

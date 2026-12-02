@@ -614,8 +614,8 @@ export const PlatformAdminWorkspace: React.FC = () => {
                 setNotice(null);
                 setTab(item.id);
               }}
-              className={`inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                tab === item.id ? 'bg-brand-600 text-white' : 'text-gray-600 hover:bg-gray-100'
+              className={`inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                tab === item.id ? 'bg-brand-600 text-white shadow-sm' : 'text-ink-500 hover:bg-stone-100 hover:text-ink-900'
               }`}
             >
               <Icon className="w-3.5 h-3.5 mr-1.5" />
@@ -650,52 +650,52 @@ export const PlatformAdminWorkspace: React.FC = () => {
               No health summary metrics available.
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
-              <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-1 shadow-sm">
-                <div className="text-xs font-medium text-gray-500">Organizations</div>
-                <div className="text-2xl font-bold text-gray-900">{summary.organizations.total}</div>
-                <div className="text-xs text-gray-600">
-                  Active: <span className="font-semibold text-green-700">{summary.organizations.active}</span> · Inactive:{' '}
-                  <span className="font-semibold text-red-700">{summary.organizations.inactive}</span>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4 r1-tabular">
+              <div className="r1-surface-interactive p-4 space-y-1">
+                <div className="text-xs font-semibold text-ink-500">Organizations</div>
+                <div className="text-2xl font-bold text-ink-900">{summary.organizations.total}</div>
+                <div className="text-xs text-ink-500">
+                  Active: <span className="font-semibold text-emerald-700">{summary.organizations.active}</span> · Inactive:{' '}
+                  <span className="font-semibold text-rose-700">{summary.organizations.inactive}</span>
                 </div>
               </div>
 
-              <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-1 shadow-sm">
-                <div className="text-xs font-medium text-gray-500">Shops</div>
-                <div className="text-2xl font-bold text-gray-900">{summary.shops.total}</div>
-                <div className="text-xs text-gray-600">
+              <div className="r1-surface-interactive p-4 space-y-1">
+                <div className="text-xs font-semibold text-ink-500">Shops</div>
+                <div className="text-2xl font-bold text-ink-900">{summary.shops.total}</div>
+                <div className="text-xs text-ink-500">
                   Active: {summary.shops.active} · Pending: {summary.shops.pending_setup} · Suspended:{' '}
-                  <span className="font-semibold text-red-700">{summary.shops.suspended}</span>
+                  <span className="font-semibold text-rose-700">{summary.shops.suspended}</span>
                 </div>
-                <div className="text-[11px] text-gray-500">Marketplace Opted-In: {summary.shops.marketplace_enabled}</div>
+                <div className="text-[11px] text-ink-400">Marketplace Opted-In: {summary.shops.marketplace_enabled}</div>
               </div>
 
-              <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-1 shadow-sm">
-                <div className="text-xs font-medium text-gray-500">Malls & Occupancy</div>
-                <div className="text-2xl font-bold text-gray-900">{summary.malls.total}</div>
-                <div className="text-xs text-gray-600">
+              <div className="r1-surface-interactive p-4 space-y-1">
+                <div className="text-xs font-semibold text-ink-500">Malls &amp; Occupancy</div>
+                <div className="text-2xl font-bold text-ink-900">{summary.malls.total}</div>
+                <div className="text-xs text-ink-500">
                   Active: {summary.malls.active} · Suspended:{' '}
-                  <span className="font-semibold text-red-700">{summary.malls.suspended}</span>
+                  <span className="font-semibold text-rose-700">{summary.malls.suspended}</span>
                 </div>
-                <div className="text-[11px] text-gray-500">Active Leases: {summary.malls.active_leases}</div>
+                <div className="text-[11px] text-ink-400">Active Leases: {summary.malls.active_leases}</div>
               </div>
 
-              <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-1 shadow-sm">
-                <div className="text-xs font-medium text-gray-500">Merchant KYC Profiles</div>
-                <div className="text-2xl font-bold text-gray-900">{summary.merchant_kyc.total}</div>
-                <div className="text-xs text-gray-600">
+              <div className="r1-surface-interactive p-4 space-y-1">
+                <div className="text-xs font-semibold text-ink-500">Merchant KYC Profiles</div>
+                <div className="text-2xl font-bold text-ink-900">{summary.merchant_kyc.total}</div>
+                <div className="text-xs text-ink-500">
                   Pending: <span className="font-semibold text-amber-700">{summary.merchant_kyc.pending_kyc}</span> ·
-                  Active: <span className="font-semibold text-green-700">{summary.merchant_kyc.active}</span>
+                  Active: <span className="font-semibold text-emerald-700">{summary.merchant_kyc.active}</span>
                 </div>
-                <div className="text-[11px] text-gray-500">
+                <div className="text-[11px] text-ink-400">
                   Clarification: {summary.merchant_kyc.needs_clarification} · Suspended: {summary.merchant_kyc.suspended}
                 </div>
               </div>
 
-              <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-1 shadow-sm">
-                <div className="text-xs font-medium text-gray-500">Immutable Audit Logs</div>
-                <div className="text-2xl font-bold text-gray-900">{summary.audit_logs_total}</div>
-                <div className="text-xs text-gray-500">Append-only compliance ledger</div>
+              <div className="r1-surface-interactive p-4 space-y-1">
+                <div className="text-xs font-semibold text-ink-500">Immutable Audit Logs</div>
+                <div className="text-2xl font-bold text-ink-900">{summary.audit_logs_total}</div>
+                <div className="text-xs text-ink-400">Append-only compliance ledger</div>
               </div>
             </div>
           )}

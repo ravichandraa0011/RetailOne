@@ -11,7 +11,16 @@ import {
   Star,
   UserCheck,
   Loader2,
+  ShoppingCart,
+  Package,
+  Boxes,
+  BarChart3,
+  TrendingUp,
+  AlertTriangle,
+  ArrowUpRight,
+  ClipboardList,
 } from 'lucide-react';
+import axios from 'axios';
 import { apiClient } from '../../services/api';
 import { useAuthStore } from '../auth/useAuthStore';
 import { CatalogWorkspace } from '../catalog/CatalogWorkspace';
@@ -24,7 +33,13 @@ import { SellerOrdersWorkspace } from '../marketplace/SellerOrdersWorkspace';
 import { SellerPaymentsWorkspace } from '../marketplace/SellerPaymentsWorkspace';
 import { ShopMallLeasesPanel } from '../marketplace/ShopMallLeasesPanel';
 import { ShopAnalyticsDashboard } from '../analytics/ShopAnalyticsDashboard';
+import { KpiCard, TrendBarItem, TrendSvgBarChart } from '../analytics/components/AnalyticsPrimitives';
+import { ShopAnalyticsResponse } from '../analytics/types';
+import { formatCount, formatMoney, getDefaultPastRange } from '../analytics/utils';
 import { SaasNavIntent } from '../notifications/types';
+import { SaasTabKey } from '../../layouts/navigationMeta';
+import { StatusBadge, EmptyState, SkeletonBlock } from '../../components/ui/Primitives';
+import { useToastStore } from '../../components/ui/useToastStore';
 import { useShopStore } from './useShopStore';
 import {
   Branch,
@@ -37,6 +52,8 @@ import {
 } from './types';
 
 interface ShopsWorkspaceProps {
+  activeTab?: SaasTabKey;
+  onTabChange?: (tab: SaasTabKey) => void;
   navIntent?: SaasNavIntent | null;
   onConsumeNavIntent?: () => void;
 }
@@ -50,10 +67,13 @@ const STATUS_BADGE: Record<string, string> = {
 };
 
 export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
+  activeTab: controlledTab,
+  onTabChange,
   navIntent = null,
   onConsumeNavIntent,
 }) => {
   const { user, activeOrganization } = useAuthStore();
+  const toast = useToastStore();
   const {
     shops,
     activeShop,
@@ -69,7 +89,23 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
   const [orgMembers, setOrgMembers] = useState<OrganizationMember[]>([]);
   const [shopMembers, setShopMembers] = useState<ShopMembership[]>([]);
   const [branchStaff, setBranchStaff] = useState<BranchAssignment[]>([]);
-  const [activeTab, setActiveTab] = useState<'overview' | 'analytics' | 'branches' | 'staff' | 'catalog' | 'inventory' | 'purchasing' | 'pos' | 'customers' | 'marketplace' | 'orders' | 'payments' | 'mall-leases'>('overview');
+  const [internalTab, setInternalTab] = useState<SaasTabKey>('overview');
+  const activeTab = controlledTab ?? internalTab;
+  const setActiveTab = useCallback(
+    (next: SaasTabKey) => {
+      if (onTabChange) {
+        onTabChange(next);
+      } else {
+        setInternalTab(next);
+      }
+    },
+    [onTabChange]
+  );
+
+  // Live Shop Overview Analytics (real API data, no fabricated figures)
+  const [overviewStats, setOverviewStats] = useState<ShopAnalyticsResponse | null>(null);
+  const [overviewLoading, setOverviewLoading] = useState(false);
+  const [overviewUnavailable, setOverviewUnavailable] = useState<string | null>(null);
   const [isLoadingShops, setIsLoadingShops] = useState(false);
   const [shopsLoadedOrgId, setShopsLoadedOrgId] = useState<string | null>(null);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
@@ -222,8 +258,52 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
     shops,
     activeShop,
     setActiveShop,
+    setActiveTab,
     onConsumeNavIntent,
   ]);
+
+  useEffect(() => {
+    if (!activeShop || activeTab !== 'overview') return;
+    const controller = new AbortController();
+    let mounted = true;
+    const range = getDefaultPastRange(30);
+    setOverviewLoading(true);
+    setOverviewUnavailable(null);
+
+    apiClient
+      .get<ShopAnalyticsResponse>(`/api/v1/shops/${activeShop.id}/analytics/`, {
+        params: {
+          date_from: range.dateFrom,
+          date_to: range.dateTo,
+          low_stock_threshold: 5,
+          top_limit: 5,
+        },
+        signal: controller.signal,
+      })
+      .then((res) => {
+        if (mounted) {
+          setOverviewStats(res.data);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!mounted || axios.isCancel(err)) return;
+        setOverviewStats(null);
+        const status = (err as { response?: { status?: number } })?.response?.status;
+        if (status === 403) {
+          setOverviewUnavailable('Live sales analytics are restricted to managers/owners.');
+        } else {
+          setOverviewUnavailable('Live summary metrics could not be loaded right now.');
+        }
+      })
+      .finally(() => {
+        if (mounted) setOverviewLoading(false);
+      });
+
+    return () => {
+      mounted = false;
+      controller.abort();
+    };
+  }, [activeShop, activeTab]);
 
   const handleCreateShop = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -453,46 +533,46 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
     : ['BRANCH_STAFF', 'BRANCH_VIEWER'];
 
   return (
-    <div className="space-y-6">
-      {/* Header Row & Create Shop Action */}
-      <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
+    <div className="space-y-5">
+      {/* Header Row & Shop Selector */}
+      <div className="r1-surface p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h3 className="text-lg font-bold text-gray-900 flex items-center">
-              <Store className="w-5 h-5 mr-2 text-brand-600" />
+            <h3 className="text-base sm:text-lg font-bold text-ink-900 flex items-center gap-2">
+              <Store className="w-5 h-5 text-brand-600" />
               Shops &amp; Branches Workspace
             </h3>
-            <p className="text-sm text-gray-500">
-              Manage merchant shops, primary physical branches, and scoped staff assignments.
+            <p className="text-xs text-ink-500 mt-0.5">
+              Select a storefront to manage live operations, catalog, inventory, POS, and fulfillment.
             </p>
           </div>
           {canCreateShop && (
             <button
               onClick={() => setShowCreateShop((v) => !v)}
               disabled={isSubmitting}
-              className="inline-flex items-center px-3.5 py-2 bg-brand-600 hover:bg-brand-700 text-white text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
+              className="r1-btn-primary text-xs"
             >
-              <Plus className="w-4 h-4 mr-1.5" />
+              <Plus className="w-4 h-4" />
               New Shop
             </button>
           )}
         </div>
 
         {error && (
-          <div className="mt-4 p-3 bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg">
+          <div role="alert" className="mt-4 p-3 bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium rounded-xl">
             {error}
           </div>
         )}
         {notice && (
-          <div className="mt-4 p-3 bg-green-50 border border-green-200 text-green-700 text-sm rounded-lg">
+          <div className="mt-4 p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium rounded-xl">
             {notice}
           </div>
         )}
 
         {/* Create Shop Form */}
         {showCreateShop && canCreateShop && (
-          <form onSubmit={handleCreateShop} className="mt-5 p-4 bg-gray-50 rounded-lg border border-gray-200 space-y-3">
-            <div className="text-sm font-semibold text-gray-800">
+          <form onSubmit={handleCreateShop} className="mt-5 p-4 bg-stone-50/80 rounded-xl border border-stone-200 space-y-3 r1-enter">
+            <div className="text-xs font-bold uppercase tracking-wider text-ink-700">
               Create New Shop (Starts in PENDING_SETUP)
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -502,7 +582,7 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
                 value={shopName}
                 onChange={(e) => setShopName(e.target.value)}
                 placeholder="Shop Name (e.g., Apex Casuals)"
-                className="px-3 py-2 border border-gray-300 rounded-lg text-sm"
+                className="r1-input text-sm"
               />
               <input
                 type="text"
@@ -510,12 +590,12 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
                 value={shopCode}
                 onChange={(e) => setShopCode(e.target.value)}
                 placeholder="Shop Code (e.g., APX-CAS)"
-                className="px-3 py-2 border border-gray-300 rounded-lg text-sm uppercase"
+                className="r1-input text-sm uppercase font-mono"
               />
               <select
                 value={ownerMemId}
                 onChange={(e) => setOwnerMemId(e.target.value)}
-                className="px-3 py-2 border border-gray-300 rounded-lg text-sm bg-white"
+                className="r1-input text-sm"
               >
                 <option value="">
                   {isOrgAdmin
@@ -531,19 +611,19 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
                   ))}
               </select>
             </div>
-            <div className="flex justify-end space-x-2">
+            <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setShowCreateShop(false)}
                 disabled={isSubmitting}
-                className="px-3 py-1.5 text-sm text-gray-600 hover:bg-gray-200 rounded-lg disabled:opacity-50"
+                className="r1-btn-secondary text-xs"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={isSubmitting}
-                className="px-4 py-1.5 bg-brand-600 text-white text-sm font-medium rounded-lg hover:bg-brand-700 disabled:opacity-50"
+                className="r1-btn-primary text-xs"
               >
                 {isSubmitting ? 'Creating...' : 'Create Shop'}
               </button>
@@ -551,161 +631,317 @@ export const ShopsWorkspace: React.FC<ShopsWorkspaceProps> = ({
           </form>
         )}
 
-        {/* Shops List */}
+        {/* Shops Selector Cards */}
         {isLoadingShops ? (
-          <div className="mt-5 flex items-center text-sm text-gray-500">
-            <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-            Loading shops...
+          <div className="mt-5 grid grid-cols-1 md:grid-cols-3 gap-3">
+            <SkeletonBlock className="h-20" />
+            <SkeletonBlock className="h-20" />
+            <SkeletonBlock className="h-20" />
+          </div>
+        ) : shops.length === 0 ? (
+          <div className="mt-5">
+            <EmptyState
+              icon={<Store className="w-5 h-5" />}
+              title="No shops created in this organization yet"
+              description="Create your first shop to configure branches, products, inventory, and point-of-sale operations."
+            />
           </div>
         ) : (
-          shops.length > 0 && (
-            <div className="mt-5 grid grid-cols-1 md:grid-cols-3 gap-3">
-              {shops.map((shop) => (
+          <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-3">
+            {shops.map((shop) => {
+              const selected = activeShop?.id === shop.id;
+              return (
                 <button
                   key={shop.id}
                   type="button"
                   onClick={() => setActiveShop(shop)}
-                  className={`text-left p-4 rounded-lg border transition-all ${activeShop?.id === shop.id
-                      ? 'border-brand-600 bg-brand-50/40 ring-1 ring-brand-600'
-                      : 'border-gray-200 hover:border-gray-300 bg-white'
-                    }`}
+                  className={`text-left p-4 rounded-xl border transition-all duration-150 ${
+                    selected
+                      ? 'border-brand-600 bg-brand-50/50 ring-1 ring-brand-600 shadow-card'
+                      : 'border-stone-200 hover:border-stone-300 bg-white hover:shadow-card'
+                  }`}
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-sm text-gray-900">{shop.name}</span>
-                    <span
-                      className={`px-2 py-0.5 text-[11px] font-semibold rounded-full border ${STATUS_BADGE[shop.status] || STATUS_BADGE.INACTIVE
-                        }`}
-                    >
-                      {shop.status}
-                    </span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-sm text-ink-900 truncate">{shop.name}</span>
+                    <StatusBadge status={shop.status} />
                   </div>
-                  <div className="text-xs text-gray-500 mt-1">
-                    Code: <span className="font-mono">{shop.code}</span> · {shop.branches_count} branch(es)
+                  <div className="text-xs text-ink-500 mt-1.5 flex items-center justify-between">
+                    <span>
+                      Code: <span className="font-mono text-ink-700">{shop.code}</span>
+                    </span>
+                    <span className="r1-tabular">{shop.branches_count} branch(es)</span>
                   </div>
                 </button>
-              ))}
-            </div>
-          )
+              );
+            })}
+          </div>
         )}
       </div>
 
-      {/* Selected Shop Management Tabs */}
+      {/* Selected Shop Management Canvas */}
       {activeShop && (
-        <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-gray-200 pb-4">
+        <div className="r1-surface p-5 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-200/80 pb-4">
             <div>
-              <div className="flex items-center space-x-2">
-                <h4 className="text-lg font-bold text-gray-900">{activeShop.name}</h4>
-                <span
-                  className={`px-2.5 py-0.5 text-xs font-semibold rounded-full border ${STATUS_BADGE[activeShop.status] || STATUS_BADGE.INACTIVE
-                    }`}
-                >
-                  {activeShop.status}
-                </span>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h4 className="text-lg font-bold text-ink-900">{activeShop.name}</h4>
+                <StatusBadge status={activeShop.status} />
               </div>
-              <p className="text-xs text-gray-500 mt-0.5">
-                Slug: <span className="font-mono">{activeShop.slug}</span> · Marketplace Opt-In:{' '}
-                {activeShop.is_marketplace_enabled ? 'Enabled' : 'Disabled (Private SaaS)'}
+              <p className="text-xs text-ink-500 mt-1">
+                Slug: <span className="font-mono">{activeShop.slug}</span> ·{' '}
+                {activeShop.is_marketplace_enabled ? 'Marketplace Enabled' : 'Private SaaS Only'}
+                {activeBranch ? (
+                  <>
+                    {' '}
+                    · Active Branch: <strong className="text-ink-700">{activeBranch.name}</strong>
+                  </>
+                ) : null}
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               {(['overview', 'analytics', 'branches', 'staff', 'catalog', 'inventory', 'purchasing', 'pos', 'customers', 'marketplace', 'orders', 'payments', 'mall-leases'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
                   onClick={() => setActiveTab(tab)}
-                  className={`px-3 py-1.5 text-sm font-medium rounded-lg capitalize ${activeTab === tab
-                      ? 'bg-brand-600 text-white'
-                      : 'text-gray-600 hover:bg-gray-100'
-                    }`}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg capitalize transition-all duration-150 ${
+                    activeTab === tab
+                      ? 'bg-brand-600 text-white shadow-sm'
+                      : 'text-ink-500 hover:text-ink-900 hover:bg-stone-100'
+                  }`}
                 >
-                  {tab === 'pos' ? 'POS' : tab === 'orders' ? 'Online Orders' : tab === 'mall-leases' ? 'Mall Leases' : tab}
+                  {tab === 'pos'
+                    ? 'POS'
+                    : tab === 'orders'
+                    ? 'Online Orders'
+                    : tab === 'mall-leases'
+                    ? 'Mall Leases'
+                    : tab}
                 </button>
               ))}
             </div>
           </div>
 
           {activeShop.status === 'SUSPENDED' && (
-            <div className="p-3 bg-red-50 border border-red-200 rounded-lg flex items-center text-sm text-red-800">
+            <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center text-xs font-medium text-rose-800">
               <ShieldAlert className="w-4 h-4 mr-2 shrink-0" />
               This shop is suspended by platform administration and cannot be modified or activated by tenant users.
             </div>
           )}
 
           {isLoadingDetails && (
-            <div className="flex items-center text-xs text-gray-500">
-              <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+            <div className="flex items-center text-xs text-ink-500">
+              <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin text-brand-600" />
               Refreshing shop data...
             </div>
           )}
 
           {activeTab === 'overview' && (
-            <div className="space-y-4">
-              {isOwnerTier && activeShop.status !== 'SUSPENDED' && (
-                <div className="flex flex-wrap gap-2">
-                  {activeShop.status === 'PENDING_SETUP' && (
-                    <button
-                      type="button"
-                      disabled={isSubmitting}
-                      onClick={() => handleShopLifecycle('activate')}
-                      className="inline-flex items-center px-3 py-1.5 bg-green-600 hover:bg-green-700 text-white text-sm font-medium rounded-lg disabled:opacity-50"
-                    >
-                      <CheckCircle2 className="w-4 h-4 mr-1.5" />
-                      Activate Shop
-                    </button>
-                  )}
-                  {activeShop.status === 'ACTIVE' && (
-                    <button
-                      type="button"
-                      disabled={isSubmitting}
-                      onClick={() => handleShopLifecycle('deactivate')}
-                      className="inline-flex items-center px-3 py-1.5 bg-gray-700 hover:bg-gray-800 text-white text-sm font-medium rounded-lg disabled:opacity-50"
-                    >
-                      <PowerOff className="w-4 h-4 mr-1.5" />
-                      Deactivate Shop
-                    </button>
-                  )}
-                  {activeShop.status === 'INACTIVE' && (
-                    <button
-                      type="button"
-                      disabled={isSubmitting}
-                      onClick={() => handleShopLifecycle('reactivate')}
-                      className="inline-flex items-center px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-sm font-medium rounded-lg disabled:opacity-50"
-                    >
-                      <RefreshCw className="w-4 h-4 mr-1.5" />
-                      Reopen for Setup
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {isOwnerTier && activeShop.status !== 'SUSPENDED' && (
-                <form
-                  onSubmit={handleTransferOwnership}
-                  className="p-4 bg-gray-50 rounded-lg border border-gray-200 flex flex-wrap items-center gap-3"
-                >
-                  <span className="text-xs font-semibold text-gray-700">Transfer / Assign SHOP_OWNER:</span>
-                  <select
-                    value={transferTargetId}
-                    onChange={(e) => setTransferTargetId(e.target.value)}
-                    className="px-3 py-1.5 border border-gray-300 rounded-lg text-sm bg-white"
-                  >
-                    <option value="">Select active organization member...</option>
-                    {orgMembers.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.user.email} ({m.role})
-                      </option>
-                    ))}
-                  </select>
+            <div className="space-y-6 r1-enter">
+              {/* Quick Operational Launchpad */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                {[
+                  {
+                    tab: 'pos' as const,
+                    title: 'Open POS Register',
+                    sub: activeBranch ? `Branch ${activeBranch.code}` : 'Checkout & returns',
+                    icon: <ShoppingCart className="w-4 h-4 text-brand-700" />,
+                  },
+                  {
+                    tab: 'catalog' as const,
+                    title: 'Product Catalog',
+                    sub: 'SKUs, barcodes & serials',
+                    icon: <Package className="w-4 h-4 text-brand-700" />,
+                  },
+                  {
+                    tab: 'inventory' as const,
+                    title: 'Stock & Transfers',
+                    sub: 'Receipts & adjustments',
+                    icon: <Boxes className="w-4 h-4 text-brand-700" />,
+                  },
+                  {
+                    tab: 'orders' as const,
+                    title: 'Online Orders',
+                    sub: 'Pack, dispatch & returns',
+                    icon: <ClipboardList className="w-4 h-4 text-brand-700" />,
+                  },
+                ].map((q) => (
                   <button
-                    type="submit"
-                    disabled={!transferTargetId || isSubmitting}
-                    className="px-3 py-1.5 bg-brand-600 text-white text-sm rounded-lg disabled:opacity-50"
+                    key={q.tab}
+                    type="button"
+                    onClick={() => setActiveTab(q.tab)}
+                    className="group p-3.5 rounded-xl border border-stone-200 bg-canvas/50 hover:bg-white hover:border-brand-300 hover:shadow-card text-left transition-all duration-150 flex items-start justify-between gap-2"
                   >
-                    {isSubmitting ? 'Saving...' : 'Grant Owner Role'}
+                    <div className="space-y-1 min-w-0">
+                      <div className="w-8 h-8 rounded-lg bg-brand-50 border border-brand-100 flex items-center justify-center">
+                        {q.icon}
+                      </div>
+                      <div className="text-xs font-bold text-ink-900 pt-1">{q.title}</div>
+                      <div className="text-[11px] text-ink-500 truncate">{q.sub}</div>
+                    </div>
+                    <ArrowUpRight className="w-3.5 h-3.5 text-ink-400 group-hover:text-brand-700 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform shrink-0" />
                   </button>
-                </form>
+                ))}
+              </div>
+
+              {/* Live 30-Day Shop KPIs & Revenue Chart */}
+              {overviewLoading && !overviewStats ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <SkeletonBlock className="h-24" />
+                  <SkeletonBlock className="h-24" />
+                  <SkeletonBlock className="h-24" />
+                  <SkeletonBlock className="h-24" />
+                </div>
+              ) : overviewStats ? (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h5 className="text-xs font-bold uppercase tracking-wider text-ink-500 flex items-center gap-1.5">
+                      <BarChart3 className="w-3.5 h-3.5 text-brand-600" />
+                      Last 30 Days Performance ({overviewStats.period.date_from} → {overviewStats.period.date_to})
+                    </h5>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('analytics')}
+                      className="text-xs font-semibold text-brand-700 hover:underline inline-flex items-center gap-1"
+                    >
+                      Full Analytics
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <KpiCard
+                      label="Net Omnichannel Sales"
+                      value={formatMoney(overviewStats.overview.net_sales_amount, overviewStats.shop.currency || activeShop.currency)}
+                      subtext={`${formatCount(overviewStats.overview.total_transactions_count)} transactions · ${formatCount(overviewStats.overview.total_units_sold)} units`}
+                      tone="brand"
+                      icon={<TrendingUp className="w-4 h-4" />}
+                    />
+                    <KpiCard
+                      label="Gross Realized Sales"
+                      value={formatMoney(overviewStats.overview.realized_sales_amount, overviewStats.shop.currency || activeShop.currency)}
+                      subtext={`POS ${overviewStats.overview.pos_share_pct}% · Online ${overviewStats.overview.marketplace_share_pct}%`}
+                      tone="green"
+                      icon={<ShoppingCart className="w-4 h-4" />}
+                    />
+                    <KpiCard
+                      label="Inventory Retail Value"
+                      value={formatMoney(overviewStats.inventory.retail_valuation_amount, overviewStats.shop.currency || activeShop.currency)}
+                      subtext={`${formatCount(overviewStats.inventory.total_on_hand_units)} on-hand (${formatCount(overviewStats.inventory.total_available_units)} avail)`}
+                      icon={<Boxes className="w-4 h-4" />}
+                    />
+                    <KpiCard
+                      label="Stock Alerts"
+                      value={`${formatCount(overviewStats.inventory.low_stock_variants_count)} low / ${formatCount(overviewStats.inventory.out_of_stock_variants_count)} OOS`}
+                      subtext={`Low stock threshold ≤ ${overviewStats.inventory.low_stock_threshold} units`}
+                      tone={overviewStats.inventory.out_of_stock_variants_count > 0 ? 'red' : overviewStats.inventory.low_stock_variants_count > 0 ? 'amber' : 'default'}
+                      icon={<AlertTriangle className="w-4 h-4" />}
+                    />
+                  </div>
+
+                  <div className="p-4 bg-white border border-stone-200 rounded-xl">
+                    <TrendSvgBarChart
+                      title="30-Day Omnichannel Revenue Trend (POS vs Marketplace)"
+                      items={(overviewStats.daily_sales_trend || []).map((pt): TrendBarItem => ({
+                        label: pt.date,
+                        primaryValue: Number(pt.pos_sales_amount) || 0,
+                        secondaryValue: Number(pt.marketplace_orders_amount) || 0,
+                        tooltip: `${pt.date} · POS ${formatMoney(pt.pos_sales_amount, activeShop.currency)} · Online ${formatMoney(pt.marketplace_orders_amount, activeShop.currency)}`,
+                      }))}
+                      primaryLabel="POS Sales"
+                      secondaryLabel="Marketplace"
+                      valueFormatter={(v) => formatMoney(v, activeShop.currency)}
+                    />
+                  </div>
+                </div>
+              ) : overviewUnavailable ? (
+                <div className="p-3.5 bg-stone-50 border border-stone-200 rounded-xl text-xs text-ink-500">
+                  {overviewUnavailable}
+                </div>
+              ) : null}
+
+              {/* Lifecycle & Ownership Governance */}
+              {isOwnerTier && activeShop.status !== 'SUSPENDED' && (
+                <div className="pt-4 border-t border-stone-200/80 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h5 className="text-xs font-bold uppercase tracking-wider text-ink-700">
+                        Shop Lifecycle &amp; Ownership
+                      </h5>
+                      <p className="text-xs text-ink-500">
+                        Control storefront availability or transfer SHOP_OWNER responsibility.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {activeShop.status === 'PENDING_SETUP' && (
+                        <button
+                          type="button"
+                          disabled={isSubmitting}
+                          onClick={() => {
+                            void handleShopLifecycle('activate').then(() =>
+                              toast.success('Shop activated', `${activeShop.name} is now ACTIVE.`)
+                            );
+                          }}
+                          className="r1-btn-primary text-xs"
+                        >
+                          <CheckCircle2 className="w-4 h-4" />
+                          Activate Shop
+                        </button>
+                      )}
+                      {activeShop.status === 'ACTIVE' && (
+                        <button
+                          type="button"
+                          disabled={isSubmitting}
+                          onClick={() => handleShopLifecycle('deactivate')}
+                          className="r1-btn-secondary text-xs text-rose-700 border-rose-200 hover:bg-rose-50"
+                        >
+                          <PowerOff className="w-4 h-4" />
+                          Deactivate Shop
+                        </button>
+                      )}
+                      {activeShop.status === 'INACTIVE' && (
+                        <button
+                          type="button"
+                          disabled={isSubmitting}
+                          onClick={() => handleShopLifecycle('reactivate')}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg disabled:opacity-50"
+                        >
+                          <RefreshCw className="w-4 h-4" />
+                          Reopen for Setup
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <form
+                    onSubmit={handleTransferOwnership}
+                    className="p-3.5 bg-stone-50/80 rounded-xl border border-stone-200 flex flex-wrap items-center gap-3"
+                  >
+                    <span className="text-xs font-semibold text-ink-700">
+                      Transfer / Assign SHOP_OWNER:
+                    </span>
+                    <select
+                      value={transferTargetId}
+                      onChange={(e) => setTransferTargetId(e.target.value)}
+                      className="r1-input w-auto text-xs py-1.5"
+                    >
+                      <option value="">Select active organization member...</option>
+                      {orgMembers.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.user.email} ({m.role})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="submit"
+                      disabled={!transferTargetId || isSubmitting}
+                      className="r1-btn-primary text-xs py-1.5"
+                    >
+                      {isSubmitting ? 'Saving...' : 'Grant Owner Role'}
+                    </button>
+                  </form>
+                </div>
               )}
             </div>
           )}

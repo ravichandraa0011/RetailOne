@@ -1,66 +1,57 @@
 import React from 'react';
+import { RefreshCw, ShieldAlert } from 'lucide-react';
+
+interface ErrorBoundaryProps {
+  children: React.ReactNode;
+}
 
 interface ErrorBoundaryState {
   hasError: boolean;
-  message: string;
+  errorMessage: string;
 }
 
-export class ErrorBoundary extends React.Component<
-  { children: React.ReactNode },
-  ErrorBoundaryState
-> {
-  constructor(props: { children: React.ReactNode }) {
+export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  constructor(props: ErrorBoundaryProps) {
     super(props);
-    this.state = { hasError: false, message: '' };
+    this.state = { hasError: false, errorMessage: '' };
   }
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return {
       hasError: true,
-      message: error?.message || 'An unexpected interface error occurred.',
+      errorMessage: error?.message || 'An unexpected rendering error occurred.',
     };
   }
 
-  componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    console.error('Unhandled RetailOne UI error:', error, info);
-  }
-
-  handleReload = (): void => {
-    window.location.reload();
+  handleReload = () => {
+    this.setState({ hasError: false, errorMessage: '' });
+    if (typeof window !== 'undefined') {
+      window.location.reload();
+    }
   };
 
-  render(): React.ReactNode {
+  render() {
     if (this.state.hasError) {
       return (
-        <div
-          role="alert"
-          className="min-h-screen bg-slate-50 flex items-center justify-center p-6"
-        >
-          <div className="max-w-md w-full bg-white border border-red-200 rounded-xl shadow-sm p-6 space-y-4">
-            <div className="flex items-center space-x-2">
-              <div className="w-8 h-8 rounded-lg bg-red-100 text-red-700 font-bold flex items-center justify-center">
-                !
-              </div>
-              <h1 className="text-lg font-bold text-gray-900">Something went wrong</h1>
+        <div className="min-h-screen bg-canvas flex items-center justify-center p-6">
+          <div
+            role="alert"
+            className="max-w-md w-full r1-surface border-rose-200 p-7 text-center space-y-4 r1-modal-in"
+          >
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-rose-50 border border-rose-200 flex items-center justify-center">
+              <ShieldAlert className="w-6 h-6 text-rose-600" />
             </div>
-            <p className="text-sm text-gray-600">
-              RetailOne encountered an unexpected rendering error. Reload the workspace to restore
-              your session cleanly.
+            <h1 className="text-lg font-bold text-ink-900">Something went wrong</h1>
+            <p className="text-sm text-ink-500 leading-relaxed">
+              The interface encountered an unexpected error. Your active session remains protected.
             </p>
-            {this.state.message && (
-              <p className="text-xs font-mono bg-red-50 text-red-700 px-3 py-2 rounded border border-red-100 break-words">
-                {this.state.message}
-              </p>
-            )}
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={this.handleReload}
-                className="px-4 py-2 bg-brand-600 hover:bg-brand-700 text-white text-sm font-medium rounded-lg"
-              >
-                Reload Application
-              </button>
+            <div className="p-2.5 bg-stone-50 border border-stone-200 rounded-lg text-xs text-ink-500 font-mono break-words">
+              {this.state.errorMessage}
             </div>
+            <button type="button" onClick={this.handleReload} className="r1-btn-primary">
+              <RefreshCw className="w-4 h-4" />
+              Reload Application
+            </button>
           </div>
         </div>
       );

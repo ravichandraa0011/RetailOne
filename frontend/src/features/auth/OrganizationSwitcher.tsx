@@ -9,33 +9,32 @@ export const OrganizationSwitcher: React.FC = () => {
 
   if (memberships.length === 0) {
     return (
-      <div className="flex items-center text-xs text-gray-500 bg-gray-100 px-3 py-1.5 rounded-lg">
-        <Building2 className="w-4 h-4 mr-1.5 text-gray-400" />
-        No Organization
+      <div className="inline-flex items-center gap-1.5 text-xs text-ink-500 bg-stone-100 border border-stone-200 px-3 py-1.5 rounded-lg">
+        <Building2 className="w-3.5 h-3.5 text-ink-400" />
+        <span>No Organization</span>
       </div>
     );
   }
 
   return (
-    <div className="relative inline-block text-left">
-      <div className="flex items-center space-x-2 bg-white border border-gray-200 px-3 py-1.5 rounded-lg shadow-sm">
-        <Building2 className="w-4 h-4 text-brand-600" />
-        <select
-          value={activeOrganization?.organization_id || ''}
-          onChange={(e) => {
-            const selected = memberships.find((m) => m.organization_id === e.target.value);
-            setActiveOrganization(selected || null);
-          }}
-          className="bg-transparent text-sm font-medium text-gray-800 focus:outline-none cursor-pointer pr-4"
-        >
-          {memberships.map((m) => (
-            <option key={m.organization_id} value={m.organization_id}>
-              {m.organization_name} ({m.role})
-            </option>
-          ))}
-        </select>
-        <ChevronDown className="w-3.5 h-3.5 text-gray-400 pointer-events-none -ml-3" />
-      </div>
+    <div className="relative inline-flex items-center bg-white border border-stone-200 hover:border-stone-300 px-2.5 py-1.5 rounded-lg shadow-card transition-colors">
+      <Building2 className="w-3.5 h-3.5 text-brand-600 mr-2 shrink-0" />
+      <select
+        aria-label="Active Organization"
+        value={activeOrganization?.organization_id || ''}
+        onChange={(e) => {
+          const selected = memberships.find((m) => m.organization_id === e.target.value);
+          setActiveOrganization(selected || null);
+        }}
+        className="appearance-none bg-transparent text-xs font-semibold text-ink-900 focus:outline-none cursor-pointer pr-5 max-w-[180px] truncate"
+      >
+        {memberships.map((m) => (
+          <option key={m.organization_id} value={m.organization_id}>
+            {m.organization_name} ({m.role})
+          </option>
+        ))}
+      </select>
+      <ChevronDown className="w-3.5 h-3.5 text-ink-400 pointer-events-none absolute right-2" />
     </div>
   );
 };

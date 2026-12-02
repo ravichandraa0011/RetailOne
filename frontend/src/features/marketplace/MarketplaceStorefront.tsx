@@ -621,19 +621,26 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
   return (
     <div className="space-y-6">
       {/* Sub-navigation */}
-      <div className="bg-white border border-gray-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 shadow-sm">
+      <div className="r1-surface p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-lg font-bold text-gray-900">RetailOne Marketplace</h2>
-          <p className="text-xs text-gray-500">
-            Browse verified independent apparel shops · Multi-shop cart · COD, Store Pickup &amp; Online Payment
+          <div className="flex items-center gap-2">
+            <h2 className="text-lg font-bold tracking-tight text-ink-900">RetailOne Marketplace</h2>
+            <span className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider rounded-full bg-brand-50 text-brand-800 border border-brand-200">
+              Multi-Vendor
+            </span>
+          </div>
+          <p className="text-xs text-ink-500 mt-0.5">
+            Discover independent apparel brands · Multi-shop cart · COD, Store Pickup &amp; Online Payment
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 bg-stone-100/90 p-1 rounded-xl border border-stone-200/80">
           <button
             type="button"
             onClick={() => setView('browse')}
-            className={`px-3 py-1.5 text-sm font-medium rounded-lg ${
-              view === 'browse' ? 'bg-brand-600 text-white' : 'text-gray-700 hover:bg-gray-100'
+            className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
+              view === 'browse'
+                ? 'bg-white text-ink-900 shadow-card'
+                : 'text-ink-500 hover:text-ink-900'
             }`}
           >
             Browse Catalog
@@ -644,11 +651,13 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
               setSelectedMallDetail(null);
               setView('malls');
             }}
-            className={`inline-flex items-center px-3 py-1.5 text-sm font-medium rounded-lg ${
-              view === 'malls' ? 'bg-brand-600 text-white' : 'text-gray-700 hover:bg-gray-100'
+            className={`inline-flex items-center px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
+              view === 'malls'
+                ? 'bg-white text-ink-900 shadow-card'
+                : 'text-ink-500 hover:text-ink-900'
             }`}
           >
-            <Building2 className="w-4 h-4 mr-1.5" />
+            <Building2 className="w-3.5 h-3.5 mr-1.5" />
             Mall Directory ({malls.length})
           </button>
           <button
@@ -661,11 +670,13 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
               fetchCart();
               setView('cart');
             }}
-            className={`inline-flex items-center px-3 py-1.5 text-sm font-medium rounded-lg ${
-              view === 'cart' ? 'bg-brand-600 text-white' : 'text-gray-700 hover:bg-gray-100'
+            className={`inline-flex items-center px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
+              view === 'cart'
+                ? 'bg-brand-600 text-white shadow-sm'
+                : 'text-ink-700 hover:bg-white/70'
             }`}
           >
-            <ShoppingCart className="w-4 h-4 mr-1.5" />
+            <ShoppingCart className="w-3.5 h-3.5 mr-1.5" />
             Cart ({cart.item_count})
           </button>
           <button
@@ -678,11 +689,13 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
               loadBuyerOrders();
               setView('orders');
             }}
-            className={`inline-flex items-center px-3 py-1.5 text-sm font-medium rounded-lg ${
-              view === 'orders' ? 'bg-brand-600 text-white' : 'text-gray-700 hover:bg-gray-100'
+            className={`inline-flex items-center px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${
+              view === 'orders'
+                ? 'bg-white text-ink-900 shadow-card'
+                : 'text-ink-500 hover:text-ink-900'
             }`}
           >
-            <Package className="w-4 h-4 mr-1.5" />
+            <Package className="w-3.5 h-3.5 mr-1.5" />
             My Orders
           </button>
         </div>
@@ -774,34 +787,42 @@ export const MarketplaceStorefront: React.FC<MarketplaceStorefrontProps> = ({
                 <div
                   key={lst.id}
                   onClick={() => openListingDetail(lst)}
-                  className="bg-white border border-gray-200 rounded-xl overflow-hidden shadow-sm hover:border-brand-400 transition-all cursor-pointer flex flex-col"
+                  className="group r1-surface-interactive overflow-hidden cursor-pointer flex flex-col"
                 >
-                  <div className="h-44 bg-gray-100 flex items-center justify-center overflow-hidden">
+                  <div className="aspect-[4/3] bg-stone-100 flex items-center justify-center overflow-hidden">
                     {lst.primary_image_url ? (
-                      <img src={lst.primary_image_url} alt={lst.title} className="w-full h-full object-cover" />
+                      <img
+                        src={lst.primary_image_url}
+                        alt={lst.title}
+                        className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                      />
                     ) : (
-                      <ShoppingBag className="w-10 h-10 text-gray-300" />
+                      <ShoppingBag className="w-10 h-10 text-stone-300" />
                     )}
                   </div>
-                  <div className="p-4 flex-1 flex flex-col justify-between space-y-2">
+                  <div className="p-4 flex-1 flex flex-col justify-between space-y-2.5">
                     <div>
-                      <div className="flex items-center justify-between text-xs text-gray-500">
-                        <span className="inline-flex items-center font-medium text-brand-700">
+                      <div className="flex items-center justify-between text-xs text-ink-500">
+                        <span className="inline-flex items-center font-semibold text-brand-700">
                           <Store className="w-3.5 h-3.5 mr-1" />
                           {lst.shop_name}
                         </span>
-                        <span>{lst.brand || lst.category_name || 'Apparel'}</span>
+                        <span className="text-[11px]">{lst.brand || lst.category_name || 'Apparel'}</span>
                       </div>
-                      <h3 className="font-bold text-gray-900 mt-1 line-clamp-1">{lst.title}</h3>
+                      <h3 className="font-bold text-ink-900 mt-1 line-clamp-1 group-hover:text-brand-800 transition-colors">
+                        {lst.title}
+                      </h3>
                     </div>
-                    <div className="flex items-center justify-between pt-2 border-t border-gray-100">
-                      <span className="font-bold text-gray-900">
+                    <div className="flex items-center justify-between pt-2.5 border-t border-stone-100 r1-tabular">
+                      <span className="font-bold text-base text-ink-900">
                         {lst.min_price ? `₹${lst.min_price}` : '—'}
                         {lst.max_price && lst.max_price !== lst.min_price ? ` – ₹${lst.max_price}` : ''}
                       </span>
                       <span
-                        className={`px-2 py-0.5 text-[11px] font-medium rounded-full ${
-                          lst.in_stock ? 'bg-green-50 text-green-700' : 'bg-gray-100 text-gray-500'
+                        className={`px-2.5 py-0.5 text-[11px] font-semibold rounded-full border ${
+                          lst.in_stock
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-stone-100 text-ink-500 border-stone-200'
                         }`}
                       >
                         {lst.in_stock ? `${lst.total_available_qty} available` : 'Out of stock'}

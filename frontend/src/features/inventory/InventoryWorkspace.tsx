@@ -885,50 +885,68 @@ export const InventoryWorkspace: React.FC<InventoryWorkspaceProps> = ({
               No matching SKUs found. Create active products/variants in the Catalog tab first.
             </div>
           ) : (
-            <div className="overflow-x-auto border border-gray-200 rounded-xl bg-white">
-              <table className="min-w-full text-xs">
-                <thead className="bg-gray-50 text-gray-600">
+            <div className="overflow-x-auto border border-stone-200 rounded-xl bg-white shadow-card">
+              <table className="min-w-full text-xs r1-tabular">
+                <thead className="bg-stone-50 text-ink-500 border-b border-stone-200">
                   <tr>
-                    <th className="text-left px-3 py-2.5 font-medium">SKU</th>
-                    <th className="text-left px-3 py-2.5 font-medium">Product</th>
-                    <th className="text-left px-3 py-2.5 font-medium">Size / Color</th>
-                    <th className="text-right px-3 py-2.5 font-medium">On Hand</th>
-                    <th className="text-right px-3 py-2.5 font-medium">Reserved</th>
-                    <th className="text-right px-3 py-2.5 font-medium">Available</th>
-                    <th className="text-right px-3 py-2.5 font-medium">Incoming</th>
+                    <th className="text-left px-3.5 py-2.5 font-semibold">SKU</th>
+                    <th className="text-left px-3.5 py-2.5 font-semibold">Product</th>
+                    <th className="text-left px-3.5 py-2.5 font-semibold">Size / Color</th>
+                    <th className="text-left px-3.5 py-2.5 font-semibold">Health</th>
+                    <th className="text-right px-3.5 py-2.5 font-semibold">On Hand</th>
+                    <th className="text-right px-3.5 py-2.5 font-semibold">Reserved</th>
+                    <th className="text-right px-3.5 py-2.5 font-semibold">Available</th>
+                    <th className="text-right px-3.5 py-2.5 font-semibold">Incoming</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-gray-100">
-                  {stockItems.map((item) => (
-                    <tr key={item.variant_id}>
-                      <td className="px-3 py-2 font-mono text-gray-900">
-                        <div className="flex items-center gap-1.5">
-                          <span>{item.sku}</span>
-                          {item.track_serial_numbers && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-sans rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
-                              Serial
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2 text-gray-800">{item.product_name}</td>
-                      <td className="px-3 py-2 text-gray-600">
-                        {item.size} / {item.color}
-                      </td>
-                      <td className="px-3 py-2 text-right font-semibold text-gray-900">
-                        {item.on_hand}
-                      </td>
-                      <td className="px-3 py-2 text-right text-gray-500">{item.reserved}</td>
-                      <td
-                        className={`px-3 py-2 text-right font-semibold ${
-                          item.available > 0 ? 'text-emerald-700' : 'text-gray-400'
-                        }`}
-                      >
-                        {item.available}
-                      </td>
-                      <td className="px-3 py-2 text-right text-blue-600">{item.incoming}</td>
-                    </tr>
-                  ))}
+                <tbody className="divide-y divide-stone-100">
+                  {stockItems.map((item) => {
+                    const healthBadge =
+                      item.available <= 0
+                        ? { label: 'Out of Stock', cls: 'bg-rose-50 text-rose-700 border-rose-200' }
+                        : item.available <= 5
+                        ? { label: 'Low Stock', cls: 'bg-amber-50 text-amber-800 border-amber-200' }
+                        : { label: 'Healthy', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
+                    return (
+                      <tr key={item.variant_id} className="hover:bg-stone-50/70 transition-colors">
+                        <td className="px-3.5 py-2.5 font-mono text-ink-900">
+                          <div className="flex items-center gap-1.5">
+                            <span>{item.sku}</span>
+                            {item.track_serial_numbers && (
+                              <span className="px-1.5 py-0.5 text-[10px] font-sans rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                Serial
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-3.5 py-2.5 font-medium text-ink-900">{item.product_name}</td>
+                        <td className="px-3.5 py-2.5 text-ink-500">
+                          {item.size} / {item.color}
+                        </td>
+                        <td className="px-3.5 py-2.5">
+                          <span className={`inline-flex items-center px-2 py-0.5 text-[10px] font-semibold rounded-full border ${healthBadge.cls}`}>
+                            {healthBadge.label}
+                          </span>
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right font-semibold text-ink-900">
+                          {item.on_hand}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right text-ink-500">{item.reserved}</td>
+                        <td
+                          className={`px-3.5 py-2.5 text-right font-bold ${
+                            item.available > 5
+                              ? 'text-emerald-700'
+                              : item.available > 0
+                              ? 'text-amber-700'
+                              : 'text-rose-600'
+                          }`}
+                        >
+                          {item.available}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right text-sky-700 font-medium">{item.incoming}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

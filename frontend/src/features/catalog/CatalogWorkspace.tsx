@@ -1178,10 +1178,10 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
                   key={product.id}
                   type="button"
                   onClick={() => setSelectedProductId(product.id)}
-                  className={`w-full text-left p-3 rounded-xl border transition flex items-start space-x-3 ${
+                  className={`w-full text-left p-3.5 rounded-xl border transition-all duration-150 flex items-start space-x-3 ${
                     isSelected
-                      ? 'border-brand-500 bg-brand-50/40 ring-1 ring-brand-500'
-                      : 'border-gray-200 bg-white hover:border-gray-300'
+                      ? 'border-brand-600 bg-brand-50/40 ring-1 ring-brand-600 shadow-card'
+                      : 'border-stone-200 bg-white hover:border-stone-300 hover:shadow-card'
                   }`}
                 >
                   <div className="w-14 h-14 rounded-lg bg-gray-100 border border-gray-200 flex items-center justify-center overflow-hidden flex-shrink-0">
@@ -1225,7 +1225,7 @@ export const CatalogWorkspace: React.FC<CatalogWorkspaceProps> = ({
           {/* Selected Product Detail */}
           <div className="lg:col-span-7">
             {selectedProduct && (
-              <div className="bg-white border border-gray-200 rounded-xl p-5 space-y-6">
+              <div className="r1-surface p-5 sm:p-6 space-y-6 r1-enter">
                 <div className="flex flex-wrap items-start justify-between gap-3 border-b border-gray-100 pb-4">
                   <div>
                     <div className="flex items-center space-x-2">

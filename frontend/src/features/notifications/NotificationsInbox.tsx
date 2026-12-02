@@ -220,7 +220,7 @@ export const NotificationsInbox: React.FC<NotificationsInboxProps> = ({
   };
 
   return (
-    <div className="bg-white border border-gray-200 rounded-xl shadow-sm p-6 space-y-5">
+    <div className="r1-surface p-6 space-y-5">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-gray-100 pb-4">
         <div className="flex items-center gap-3">
@@ -270,7 +270,7 @@ export const NotificationsInbox: React.FC<NotificationsInboxProps> = ({
 
       {/* Filters */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 bg-gray-100 p-1 rounded-lg">
+        <div className="flex items-center gap-1.5 bg-stone-100 p-1 rounded-xl">
           {(['all', 'unread', 'read'] as const).map((statusTab) => (
             <button
               key={statusTab}
@@ -279,10 +279,10 @@ export const NotificationsInbox: React.FC<NotificationsInboxProps> = ({
                 setReadFilter(statusTab);
                 setPage(1);
               }}
-              className={`px-3 py-1 text-xs font-semibold rounded-md capitalize transition-colors ${
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg capitalize transition-all ${
                 readFilter === statusTab
-                  ? 'bg-white text-gray-900 shadow-sm'
-                  : 'text-gray-600 hover:text-gray-900'
+                  ? 'bg-white text-ink-900 shadow-card'
+                  : 'text-ink-500 hover:text-ink-900'
               }`}
             >
               {statusTab}

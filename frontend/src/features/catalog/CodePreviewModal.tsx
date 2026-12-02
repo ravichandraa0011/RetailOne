@@ -222,12 +222,12 @@ export const CodePreviewModal: React.FC<CodePreviewModalProps> = ({ target, onCl
 
   return (
     <div
-      className="fixed inset-0 bg-black/45 z-50 flex items-center justify-center p-4"
+      className="fixed inset-0 bg-rail/60 backdrop-blur-[2px] z-50 flex items-center justify-center p-4 r1-fade-in"
       role="dialog"
       aria-modal="true"
       aria-label={target.title}
     >
-      <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 shadow-xl border border-gray-200">
+      <div className="r1-modal-in bg-white rounded-2xl max-w-md w-full p-5 space-y-4 shadow-popover border border-stone-200">
         <div className="flex items-start justify-between gap-3 border-b border-gray-100 pb-3">
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-brand-700">

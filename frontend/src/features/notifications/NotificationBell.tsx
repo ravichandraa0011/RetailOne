@@ -254,15 +254,15 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
           unreadCount > 0 ? `Notifications (${unreadCount} unread)` : 'Notifications'
         }
         title="Notifications"
-        className={`relative inline-flex items-center justify-center p-2 rounded-lg border transition-colors ${
+        className={`relative inline-flex items-center justify-center p-2 rounded-xl border transition-colors ${
           isOpen || isInboxOpen
             ? 'bg-brand-50 text-brand-700 border-brand-200'
-            : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-100 hover:text-gray-900'
+            : 'bg-white text-ink-500 border-stone-200 hover:bg-stone-50 hover:text-ink-900'
         }`}
       >
         <Bell className="w-4 h-4" />
         {badgeText && (
-          <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center leading-none shadow-sm">
+          <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center leading-none shadow-sm r1-tabular">
             {badgeText}
           </span>
         )}
@@ -272,7 +272,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
         <div
           role="menu"
           aria-label="Recent notifications"
-          className="absolute right-0 mt-2 w-80 sm:w-96 max-w-[calc(100vw-2rem)] bg-white border border-gray-200 rounded-xl shadow-lg z-50 overflow-hidden"
+          className="r1-modal-in absolute right-0 mt-2 w-80 sm:w-96 max-w-[calc(100vw-2rem)] bg-white border border-stone-200 rounded-2xl shadow-popover z-50 overflow-hidden"
         >
           <div className="px-4 py-3 border-b border-gray-100 flex items-center justify-between gap-2 bg-gray-50/70">
             <div className="flex items-center gap-2">

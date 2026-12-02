@@ -2,19 +2,11 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { CreditCard, Loader2, RefreshCw, ShieldAlert } from 'lucide-react';
 import { apiClient } from '../../services/api';
 import { TenantSubscriptionSummary } from '../platform-admin/types';
+import { StatusBadge } from '../../components/ui/Primitives';
 
 interface TenantSubscriptionPanelProps {
   organizationId: string;
 }
-
-const SUB_STATUS_BADGE: Record<string, string> = {
-  ACTIVE: 'bg-green-50 text-green-700 border-green-200',
-  TRIALING: 'bg-blue-50 text-blue-700 border-blue-200',
-  PAST_DUE: 'bg-amber-50 text-amber-800 border-amber-200',
-  SUSPENDED: 'bg-red-50 text-red-700 border-red-200',
-  EXPIRED: 'bg-gray-100 text-gray-600 border-gray-300',
-  CANCELLED: 'bg-gray-100 text-gray-600 border-gray-300',
-};
 
 const POLICY_LABEL: Record<string, string> = {
   SUBSCRIPTION_PLAN: 'Plan Quota Enforced',
@@ -22,7 +14,9 @@ const POLICY_LABEL: Record<string, string> = {
   UNSUBSCRIBED_BLOCKED: 'Subscription Required',
 };
 
-export const TenantSubscriptionPanel: React.FC<TenantSubscriptionPanelProps> = ({ organizationId }) => {
+export const TenantSubscriptionPanel: React.FC<TenantSubscriptionPanelProps> = ({
+  organizationId,
+}) => {
   const [data, setData] = useState<TenantSubscriptionSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -68,29 +62,36 @@ export const TenantSubscriptionPanel: React.FC<TenantSubscriptionPanelProps> = (
     const pct = !isUnlimited && limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
 
     return (
-      <div className="p-3 bg-gray-50 border border-gray-200 rounded-lg space-y-1.5">
+      <div className="p-3.5 bg-canvas border border-stone-200 rounded-xl space-y-2">
         <div className="flex items-center justify-between">
-          <span className="text-xs font-semibold text-gray-700">{label}</span>
+          <span className="text-xs font-semibold text-ink-700">{label}</span>
           <span
-            className={`px-2 py-0.5 text-[10px] font-semibold rounded-full ${
-              canCreate ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-700'
+            className={`px-2 py-0.5 text-[10px] font-semibold rounded-full border ${
+              canCreate
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                : 'bg-rose-50 text-rose-700 border-rose-200'
             }`}
           >
-            {canCreate ? 'Can Create' : 'Blocked'}
+            {canCreate ? 'Available' : 'Limit Reached'}
           </span>
         </div>
-        <div className="flex items-baseline justify-between">
-          <span className="text-base font-bold text-gray-900">
-            {used} <span className="text-xs font-normal text-gray-500">/ {isUnlimited ? 'Unlimited' : limit}</span>
+        <div className="flex items-baseline justify-between r1-tabular">
+          <span className="text-lg font-bold text-ink-900">
+            {used}{' '}
+            <span className="text-xs font-normal text-ink-500">
+              / {isUnlimited ? 'Unlimited' : limit}
+            </span>
           </span>
-          <span className={`text-xs font-medium ${isZeroRemaining ? 'text-red-600' : 'text-gray-600'}`}>
+          <span className={`text-xs font-medium ${isZeroRemaining ? 'text-rose-600' : 'text-ink-500'}`}>
             {isUnlimited ? 'Unlimited' : `${remaining} remaining`}
           </span>
         </div>
         {!isUnlimited && (
-          <div className="w-full h-1.5 bg-gray-200 rounded-full overflow-hidden">
+          <div className="w-full h-1.5 bg-stone-200 rounded-full overflow-hidden">
             <div
-              className={`h-full ${isZeroRemaining ? 'bg-red-500' : 'bg-brand-600'}`}
+              className={`h-full transition-all duration-300 ${
+                isZeroRemaining ? 'bg-rose-500' : 'bg-brand-600'
+              }`}
               style={{ width: `${pct}%` }}
             />
           </div>
@@ -100,13 +101,15 @@ export const TenantSubscriptionPanel: React.FC<TenantSubscriptionPanelProps> = (
   };
 
   return (
-    <div className="mt-5 pt-4 border-t border-gray-100 space-y-3">
+    <div className="mt-4 pt-4 border-t border-stone-100 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <CreditCard className="w-4 h-4 text-brand-600" />
-          <h3 className="text-sm font-bold text-gray-900">Subscription Plan & Quotas</h3>
+          <h3 className="text-xs font-bold uppercase tracking-wider text-ink-700">
+            Subscription Plan &amp; Quotas
+          </h3>
           {data && (
-            <span className="px-2 py-0.5 text-[11px] font-medium bg-gray-100 text-gray-700 rounded-full">
+            <span className="px-2 py-0.5 text-[11px] font-medium bg-stone-100 text-ink-700 rounded-full">
               {POLICY_LABEL[data.enforcement_policy] || data.enforcement_policy}
             </span>
           )}
@@ -115,53 +118,48 @@ export const TenantSubscriptionPanel: React.FC<TenantSubscriptionPanelProps> = (
           type="button"
           onClick={loadSubscription}
           disabled={loading}
-          className="inline-flex items-center px-2.5 py-1 text-xs font-medium text-gray-600 border border-gray-200 rounded-lg hover:bg-gray-50 disabled:opacity-50"
+          className="r1-btn-secondary text-xs py-1 px-2.5"
         >
-          <RefreshCw className={`w-3.5 h-3.5 mr-1 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           Refresh
         </button>
       </div>
 
       {loading && !data ? (
-        <div className="flex items-center text-xs text-gray-500 py-2">
-          <Loader2 className="w-4 h-4 mr-2 animate-spin" /> Loading subscription & usage...
+        <div className="flex items-center text-xs text-ink-500 py-2">
+          <Loader2 className="w-4 h-4 mr-2 animate-spin text-brand-600" /> Loading subscription &amp;
+          usage...
         </div>
       ) : error ? (
-        <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-lg flex items-center">
+        <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 text-xs rounded-xl flex items-center">
           <ShieldAlert className="w-4 h-4 mr-2 shrink-0" />
           {error}
         </div>
       ) : !data ? (
-        <div className="p-3 bg-gray-50 border border-dashed border-gray-200 rounded-lg text-xs text-gray-500">
+        <div className="p-3 bg-stone-50 border border-dashed border-stone-300 rounded-xl text-xs text-ink-500">
           No subscription metadata available for this organization.
         </div>
       ) : (
         <div className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-gray-50 border border-gray-200 rounded-lg text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-stone-50/80 border border-stone-200 rounded-xl text-xs">
             <div>
-              <span className="text-gray-500 mr-1.5">Current Plan:</span>
-              <span className="font-bold text-gray-900">
-                {data.subscription ? `${data.subscription.plan.name} (${data.subscription.plan.code})` : 'No Plan Assigned'}
+              <span className="text-ink-500 mr-1.5">Current Plan:</span>
+              <span className="font-bold text-ink-900">
+                {data.subscription
+                  ? `${data.subscription.plan.name} (${data.subscription.plan.code})`
+                  : 'No Plan Assigned'}
               </span>
               {data.subscription && (
-                <span className="text-gray-500 ml-2">
+                <span className="text-ink-500 ml-2 r1-tabular">
                   Start: {data.subscription.start_date}
                   {data.subscription.end_date ? ` · Ends: ${data.subscription.end_date}` : ''}
                 </span>
               )}
             </div>
             {data.subscription ? (
-              <span
-                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
-                  SUB_STATUS_BADGE[data.subscription.status] || 'bg-gray-100 text-gray-700 border-gray-300'
-                }`}
-              >
-                {data.subscription.status}
-              </span>
+              <StatusBadge status={data.subscription.status} />
             ) : (
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                UNSUBSCRIBED
-              </span>
+              <StatusBadge status="UNSUBSCRIBED" />
             )}
           </div>
 
